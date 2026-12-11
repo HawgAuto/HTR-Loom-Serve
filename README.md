@@ -25,7 +25,7 @@ Measured on a Strix Halo box at 54 W sustained package power, one request at a t
 | | HTR-vllm | `--mode strix-gpu` | `--mode strix-fullbox` |
 |---|---:|---:|---:|
 | Cold boot | 192 s | about 41 s | about 44 s |
-| Peak RAM | 119.5 GiB | about 107 GiB | about 109 GiB |
+| Memory in use | 119.5 GiB | roughly 107 GiB (estimated) | roughly 111 GiB (estimated) |
 | Cold prefill 4K (tok/s) | 655.7 | 843.7 | **863.2** |
 | Cold prefill 16K (tok/s) | 678.9 | 747.7 * | **824.0** |
 | Cold prefill 32K (tok/s) | 679.4 | 732.1 * | **811.8** |
@@ -35,7 +35,7 @@ Measured on a Strix Halo box at 54 W sustained package power, one request at a t
 
 \* `strix-gpu` 16K/32K figures predate the latest DSA indexer kernel and have not been re-measured.
 
-Decode is the open work item. Numbers are from internal benchmark runs, not a published benchmark suite; treat them as indicative.
+Memory figures are estimated from the load logs (101.6 GiB of weights plus the drafter, KV cache and scratch), not separately measured. Decode is the open work item. Numbers are from internal benchmark runs, not a published benchmark suite; treat them as indicative.
 
 ## Build
 
@@ -49,9 +49,17 @@ Some kernels use `v_sad_u8` / `v_sad_hi_u8`, so `loom-compile` must include thos
 
 ## Run
 
+Download the weights (the same checkpoint vLLM HTR uses; the 44 root shards, `draft/` and `flashindexer/` are all read):
+
+```bash
+hf download hstolte/ERNIE-5.5-Flash-Preview-HTR --local-dir models/ERNIE-5.5-Flash-Preview-HTR
+```
+
+Then start the server:
+
 ```bash
 build/htr-loom-serve \
-  --model /path/to/ERNIE-5.5-Flash-Preview-HTR-v3 \
+  --model models/ERNIE-5.5-Flash-Preview-HTR \
   --kernels build \
   --mode strix-fullbox \
   --dspark-k 5 --repack-b128 \
