@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "serve_metrics.hpp"
 #include "tool_calls.hpp"
 
 #include <arpa/inet.h>
@@ -307,6 +308,11 @@ void OpenAiHttpServer::handle_client(int fd) {
 
   if (method == "GET" && path == "/health") {
     send_json_response(fd, 200, "OK", "{\"status\":\"ok\"}");
+  } else if (method == "GET" && path == "/metrics") {
+    const std::string m = ServeMetrics::get().render(json_escape(model_id_));
+    const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: " +
+                             std::to_string(m.size()) + "\r\nConnection: close\r\n\r\n" + m;
+    send_str(fd, resp);
   } else if (method == "GET" && path == "/v1/models") {
     std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_id_) +
                     "\",\"object\":\"model\",\"owned_by\":\"htr-loom-serve\"}]}";

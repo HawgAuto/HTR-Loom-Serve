@@ -10,6 +10,7 @@
 
 #include "ernie55_engine.hpp"
 #include "dual_sam.hpp"
+#include "serve_metrics.hpp"
 
 namespace htr {
 
@@ -43,6 +44,7 @@ class Ernie55Scheduler {
     SamplerRng rng{0};
     bool is_prob() const { return sp.temperature > 1e-6f; }
     std::chrono::steady_clock::time_point t_decode_start;
+    std::chrono::steady_clock::time_point t_last_emit;  // /metrics decode-time accounting
     std::unique_ptr<SuffixDraftMatcher> sam;
     int sam_cooldown = 0;
     int hi_cooldown = 0;

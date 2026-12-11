@@ -11,7 +11,7 @@ LDFLAGS   := -L$(HRX_LIB) -Wl,-rpath,$(HRX_LIB) -lhrx -lpthread -lm
 BUILD     := build
 RT_SRCS   := src/hrx_ctx.cpp src/safetensors.cpp src/ernie55_weights.cpp
 RT_OBJS := $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/ernie55_weights.o $(BUILD)/tokenizer.o $(BUILD)/sampler.o $(BUILD)/prefix_cache.o $(BUILD)/http_server.o $(BUILD)/ernie55_kv.o $(BUILD)/ernie55_engine.o $(BUILD)/fullbox_shared_expert.o $(BUILD)/fullbox_attn_offload.o $(BUILD)/fullbox_routed_moe.o $(BUILD)/ernie55_scheduler.o $(BUILD)/tool_calls.o
-RT_HDRS   := src/hrx_ctx.hpp src/safetensors.hpp src/ernie55_config.hpp src/ernie55_weights.hpp src/ernie55_kv.hpp src/ernie55_engine.hpp src/ernie55_scheduler.hpp src/sampler.hpp src/prefix_cache.hpp src/fullbox_shared_expert.hpp src/fullbox_attn_offload.hpp src/fullbox_routed_moe.hpp src/dual_sam.hpp src/tool_calls.hpp src/unicode_tables.inc
+RT_HDRS   := src/hrx_ctx.hpp src/safetensors.hpp src/ernie55_config.hpp src/ernie55_weights.hpp src/ernie55_kv.hpp src/ernie55_engine.hpp src/ernie55_scheduler.hpp src/sampler.hpp src/prefix_cache.hpp src/fullbox_shared_expert.hpp src/fullbox_attn_offload.hpp src/fullbox_routed_moe.hpp src/dual_sam.hpp src/tool_calls.hpp src/unicode_tables.inc src/serve_metrics.hpp
 
 .PHONY: all clean kernels tests
 

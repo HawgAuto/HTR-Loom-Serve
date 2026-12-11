@@ -38,6 +38,9 @@ GenerationStats Ernie55Scheduler::generate(const GenerationRequest& req, const T
   job->sp.conf_trunc_thresh = (req.conf_trunc_thresh > 0.0f) ? req.conf_trunc_thresh : env_conf_trunc;
   job->rng = SamplerRng(req.seed);
   {
+    auto& sm = ServeMetrics::get();
+    sm.requests_total.fetch_add(1, std::memory_order_relaxed);
+    sm.queued.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(q_mu_);
     pending_.push(job);
   }
@@ -52,6 +55,13 @@ void Ernie55Scheduler::finish_job(const std::shared_ptr<Job>& job, const char* r
   auto t_end = std::chrono::steady_clock::now();
   job->stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - job->t_decode_start).count();
   job->stats.finish_reason = reason;
+  {
+    auto& sm = ServeMetrics::get();
+    sm.active.fetch_sub(1, std::memory_order_relaxed);
+    const std::string r(reason);
+    (r == "stop" ? sm.requests_finished_stop : r == "length" ? sm.requests_finished_length : sm.requests_finished_abort)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
   {
     std::lock_guard<std::mutex> lk(job->mu);
     job->done = true;
@@ -69,6 +79,14 @@ bool Ernie55Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) 
     return false;
   }
   ++job->stats.completion_tokens;
+  {
+    auto& sm = ServeMetrics::get();
+    const auto now = std::chrono::steady_clock::now();
+    sm.output_tokens.fetch_add(1, std::memory_order_relaxed);
+    sm.decode_ns.fetch_add(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - job->t_last_emit).count()), std::memory_order_relaxed);
+    job->t_last_emit = now;
+  }
   if (job->stats.completion_tokens >= job->req.max_tokens) {
     finish_job(job, "length");
     return false;
@@ -98,11 +116,14 @@ void Ernie55Scheduler::worker_loop() {
         job->seq_id = free_seqs.back();
         free_seqs.pop_back();
         lk.unlock();
+        ServeMetrics::get().queued.fetch_sub(1, std::memory_order_relaxed);
+        ServeMetrics::get().active.fetch_add(1, std::memory_order_relaxed);
 
         // Prefill this newly admitted sequence
         const bool use_ds = eng_.dspark_enabled() && (job->req.max_tokens > 1);
         auto t0 = std::chrono::steady_clock::now();
-        int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds);
+        int prefix_hit = 0;
+        int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds, &prefix_hit);
         if (job->is_prob() || !job->req.first_token_ban.empty()) {
           std::vector<float> p_logits, p_probs;
           eng_.copy_target_logits_f32(1, p_logits);
@@ -120,6 +141,17 @@ void Ernie55Scheduler::worker_loop() {
         auto t1 = std::chrono::steady_clock::now();
         job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         job->t_decode_start = t1;
+        job->t_last_emit = t1;
+        {
+          auto& sm = ServeMetrics::get();
+          const uint64_t n_prompt = job->req.prompt_ids.size();
+          const uint64_t n_hit = static_cast<uint64_t>(std::clamp<int64_t>(prefix_hit, 0, static_cast<int64_t>(n_prompt)));
+          sm.input_tokens.fetch_add(n_prompt, std::memory_order_relaxed);
+          sm.prefix_cached.fetch_add(n_hit, std::memory_order_relaxed);
+          sm.prefill_computed.fetch_add(n_prompt - n_hit, std::memory_order_relaxed);
+          sm.prefill_ns.fetch_add(static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
+        }
         job->cur_pos = job->stats.prompt_tokens;
         job->next_tok = first_tok;
         if (!std::getenv("HTR_DUAL_SAM") || std::atoi(std::getenv("HTR_DUAL_SAM")) != 0) {
@@ -213,6 +245,7 @@ void Ernie55Scheduler::worker_loop() {
         int n_acc = 0;
         while (n_acc < k_eff && target_pred[n_acc] == draft_toks[n_acc]) ++n_acc;
         int32_t bonus = target_pred[n_acc];
+        ServeMetrics::get().note_draft(k_eff, n_acc);
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(draft_toks[i]);
           job->sam->push(bonus);
@@ -297,6 +330,7 @@ void Ernie55Scheduler::worker_loop() {
           (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, t_probs);
           bonus = sample_from_probs(t_probs.data(), V, job->rng);
         }
+        ServeMetrics::get().note_draft(k_eff, n_acc);
 
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(draft_toks[i]);
@@ -516,6 +550,7 @@ void Ernie55Scheduler::worker_loop() {
           }
         }
         batch_acc_sum += n_acc; ++batch_req_sum;
+        ServeMetrics::get().note_draft(kb, n_acc);
         bool alive = true;
         for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(active[b], drafts[b][i]);
         if (alive) alive = emit_token(active[b], bonus);
