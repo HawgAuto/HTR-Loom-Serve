@@ -8,16 +8,25 @@
 
 namespace htr {
 
+struct ToolCallSpec {
+  std::string name;
+  std::string arguments_json;  // JSON object text
+};
+
 struct ChatMessage {
   std::string role;               // "system", "user", "assistant", "tool"
   std::string content;
   std::string reasoning_content;  // optional assistant reasoning
+  std::vector<ToolCallSpec> tool_calls;  // assistant tool calls (rendered as <ernie:tool_call> blocks)
 };
 
 struct ChatRenderOptions {
   bool add_generation_prompt = true;
   bool enable_thinking = true;
   std::string reasoning_effort = "high";
+  bool has_tools = false;
+  bool parallel_tool_calls = true;  // only rendered when has_tools
+  std::string tool_list;            // pre-rendered ", "-joined tool schemas (sorted-key JSON)
 };
 
 // Zero-dependency C++20 GPT-2 ByteLevel BPE tokenizer tailored for ERNIE-5.5 tokenizer.json.
@@ -49,6 +58,8 @@ class ErnieTokenizer {
   int32_t im_end_id() const { return im_end_id_; }
   int32_t think_start_id() const { return think_start_id_; }
   int32_t think_end_id() const { return think_end_id_; }
+  int32_t tool_call_id() const { return tool_call_id_; }
+  int32_t tool_call_end_id() const { return tool_call_end_id_; }
 
  private:
   void init_byte_tables();
@@ -75,6 +86,8 @@ class ErnieTokenizer {
   int32_t im_end_id_ = 8;
   int32_t think_start_id_ = -1;
   int32_t think_end_id_ = -1;
+  int32_t tool_call_id_ = -1;
+  int32_t tool_call_end_id_ = -1;
 };
 
 }  // namespace htr

@@ -1,5 +1,8 @@
 #include "tokenizer.hpp"
 
+#include <cstdlib>
+#include "tool_calls.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -200,37 +203,39 @@ inline uint32_t next_utf8(std::string_view s, size_t& i) {
   return c0;
 }
 
-inline bool is_ascii_digit(uint32_t cp) { return cp >= '0' && cp <= '9'; }
+#include "unicode_tables.inc"
+
+template <size_t N>
+inline bool in_table(const uint32_t (&t)[N][2], uint32_t cp) {
+  size_t lo = 0, hi = N;
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    if (cp < t[mid][0]) hi = mid;
+    else if (cp > t[mid][1]) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
 inline bool is_ascii_alpha(uint32_t cp) {
   return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
 }
-inline bool is_ascii_punct(uint32_t cp) {
+inline bool is_ascii_punct(uint32_t cp) {  // == ASCII \p{P}|\p{S}
   return (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) ||
          (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126);
 }
-inline bool is_cjk_or_kana(uint32_t cp) {
+inline bool is_cjk_or_kana(uint32_t cp) {  // [一-龥぀-ゟ゠-ヿ]
   return (cp >= 0x4E00u && cp <= 0x9FA5u) ||
          (cp >= 0x3040u && cp <= 0x309Fu) ||
          (cp >= 0x30A0u && cp <= 0x30FFu);
 }
-inline bool is_space(uint32_t cp) {
-  return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
-         cp == 0xA0u || cp == 0x3000u;
-}
-inline bool is_letter_unicode(uint32_t cp) {
-  if (is_ascii_alpha(cp)) return true;
-  if (cp >= 0xC0u && cp <= 0x02AFu && cp != 0xD7u && cp != 0xF7u) return true;
-  if (cp >= 0x0370u && cp <= 0x1FFFu) return true;
-  if (cp >= 0x3040u && cp <= 0x9FFFu) return true;
-  if (cp >= 0xAC00u && cp <= 0xD7AFu) return true;
-  return false;
-}
-inline bool is_punct_or_sym_unicode(uint32_t cp) {
-  if (is_ascii_punct(cp)) return true;
-  if ((cp >= 0x2000u && cp <= 0x2BFFu) || (cp >= 0x3001u && cp <= 0x303Fu) ||
-      (cp >= 0xFF01u && cp <= 0xFF65u)) return true;
-  return false;
-}
+// Unicode classes of the tokenizer.json pre_tokenizer (tables from scripts/gen_unicode_tables.py).
+inline bool u_letter(uint32_t cp) { return cp < 0x80 ? is_ascii_alpha(cp) : in_table(kUniL, cp); }        // \p{L}
+inline bool u_mark(uint32_t cp) { return cp >= 0x300 && in_table(kUniM, cp); }                            // \p{M}
+inline bool u_letter_or_mark(uint32_t cp) { return u_letter(cp) || u_mark(cp); }
+inline bool u_punct_sym(uint32_t cp) { return cp < 0x80 ? is_ascii_punct(cp) : in_table(kUniPS, cp); }    // \p{P}|\p{S}
+inline bool u_numeric(uint32_t cp) { return cp < 0x80 ? (cp >= '0' && cp <= '9') : in_table(kUniNUM, cp); }  // Rust is_numeric
+inline bool u_nd(uint32_t cp) { return cp < 0x80 ? (cp >= '0' && cp <= '9') : in_table(kUniND, cp); }     // \p{Nd}
+inline bool u_space(uint32_t cp) { return in_table(kUniWS, cp); }                                          // \s
 
 }  // namespace
 
@@ -415,6 +420,8 @@ bool ErnieTokenizer::load(const std::string& path) {
   eos_id_ = (im_end_id_ >= 0) ? im_end_id_ : 2;
   think_start_id_ = token_to_id("<ernie:think>");
   think_end_id_ = token_to_id("</ernie:think>");
+  tool_call_id_ = token_to_id("<ernie:tool_call>");
+  tool_call_end_id_ = token_to_id("</ernie:tool_call>");
   return !id_to_token_.empty();
 }
 
@@ -423,165 +430,158 @@ int32_t ErnieTokenizer::token_to_id(std::string_view tok) const {
   return it == token_to_id_.end() ? -1 : it->second;
 }
 
-// Match ERNIE-5.5 pre_tokenizer pipeline:
-//   1) Digits grouped (then right-aligned 3-digit splits: e.g. 12345 -> "12", "345")
-//   2) CJK/Kana contiguous runs isolated
-//   3) Punct+ASCII-word | [non-ws/letter/punct]?[letter]+ | space?[punct]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+// Faithful port of the tokenizer.json pre_tokenizer Sequence (HF tokenizers semantics; every stage
+// splits the pieces produced by the previous stage, and unmatched spans stay whole):
+//   1) Digits(individual_digits=false): isolate contiguous char::is_numeric runs (Nd|Nl|No)
+//   2) \p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510}   -> remainder chunk first, then 510s
+//   3) \A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)  4) \A\p{Nd}{3}|\G\p{Nd}{3}     -> right-aligned 3-digit groups
+//   5) [一-龥぀-ゟ゠-ヿ]+ isolated
+//   6) [ASCII punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ' '?[\p{P}\p{S}]+[\r\n]* |
+//      \s*[\r\n]+ | \s+(?!\S) | \s+
 void ErnieTokenizer::pretokenize(std::string_view text, std::vector<std::string>& out) const {
-  // Helper: split a non-digit, non-CJK chunk using step (3)
-  auto split_step3 = [&](std::string_view chunk) {
-    size_t i = 0, n = chunk.size();
-    while (i < n) {
-      size_t start = i;
-      size_t j = i;
-      uint32_t cp0 = next_utf8(chunk, j);
+  constexpr size_t npos = std::string::npos;
 
+  // Stage 6 on one piece.
+  auto split_main = [&](std::string_view chunk) {
+    const size_t n = chunk.size();
+    auto run_end = [&](size_t p, bool (*pred)(uint32_t)) {
+      while (p < n) {
+        size_t k = p;
+        if (!pred(next_utf8(chunk, k))) break;
+        p = k;
+      }
+      return p;
+    };
+    size_t i = 0, gap = npos;
+    while (i < n) {
+      size_t j = i;
+      const uint32_t cp0 = next_utf8(chunk, j);
+      size_t end = npos;
       // Alt 1: [ASCII punct][A-Za-z]+
       if (is_ascii_punct(cp0) && j < n) {
         size_t j2 = j;
-        uint32_t cp1 = next_utf8(chunk, j2);
-        if (is_ascii_alpha(cp1)) {
-          i = j2;
-          while (i < n) {
-            size_t k = i;
-            if (!is_ascii_alpha(next_utf8(chunk, k))) break;
-            i = k;
-          }
-          out.emplace_back(chunk.substr(start, i - start));
-          continue;
-        }
+        if (is_ascii_alpha(next_utf8(chunk, j2))) end = run_end(j2, is_ascii_alpha);
       }
-
-      // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}]+
-      if (is_letter_unicode(cp0)) {
-        i = j;
-        while (i < n) {
-          size_t k = i;
-          if (!is_letter_unicode(next_utf8(chunk, k))) break;
-          i = k;
+      // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+      if (end == npos) {
+        if (cp0 != '\r' && cp0 != '\n' && !u_letter(cp0) && !u_punct_sym(cp0) && j < n) {
+          size_t j2 = j;
+          if (u_letter_or_mark(next_utf8(chunk, j2))) end = run_end(j2, u_letter_or_mark);
         }
-        out.emplace_back(chunk.substr(start, i - start));
-        continue;
+        if (end == npos && u_letter_or_mark(cp0)) end = run_end(j, u_letter_or_mark);
       }
-      if (cp0 != '\r' && cp0 != '\n' && !is_punct_or_sym_unicode(cp0) && j < n) {
-        size_t j2 = j;
-        uint32_t cp1 = next_utf8(chunk, j2);
-        if (is_letter_unicode(cp1)) {
-          i = j2;
-          while (i < n) {
-            size_t k = i;
-            if (!is_letter_unicode(next_utf8(chunk, k))) break;
-            i = k;
-          }
-          out.emplace_back(chunk.substr(start, i - start));
-          continue;
-        }
-      }
-
       // Alt 3: ' '?[\p{P}\p{S}]+[\r\n]*
-      if (is_punct_or_sym_unicode(cp0)) {
-        i = j;
-        while (i < n) {
-          size_t k = i;
-          if (!is_punct_or_sym_unicode(next_utf8(chunk, k))) break;
-          i = k;
+      if (end == npos) {
+        size_t p = npos;
+        if (u_punct_sym(cp0)) {
+          p = j;
+        } else if (cp0 == ' ' && j < n) {
+          size_t j2 = j;
+          if (u_punct_sym(next_utf8(chunk, j2))) p = j2;
         }
-        while (i < n && (chunk[i] == '\r' || chunk[i] == '\n')) ++i;
-        out.emplace_back(chunk.substr(start, i - start));
-        continue;
-      }
-      if (cp0 == ' ' && j < n) {
-        size_t j2 = j;
-        uint32_t cp1 = next_utf8(chunk, j2);
-        if (is_punct_or_sym_unicode(cp1)) {
-          i = j2;
-          while (i < n) {
-            size_t k = i;
-            if (!is_punct_or_sym_unicode(next_utf8(chunk, k))) break;
-            i = k;
-          }
-          while (i < n && (chunk[i] == '\r' || chunk[i] == '\n')) ++i;
-          out.emplace_back(chunk.substr(start, i - start));
-          continue;
+        if (p != npos) {
+          p = run_end(p, u_punct_sym);
+          while (p < n && (chunk[p] == '\r' || chunk[p] == '\n')) ++p;
+          end = p;
         }
       }
-
-      // Alt 4/5/6: whitespace (\s*[\r\n]+ | \s+(?!\S) | \s+)
-      if (is_space(cp0)) {
-        size_t last_nl = (cp0 == '\r' || cp0 == '\n') ? j : std::string::npos;
-        size_t k = j;
+      // Alt 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
+      if (end == npos && u_space(cp0)) {
+        size_t k = j, last_start = i, last_nl = npos, ncp = 1;
+        if (cp0 == '\r' || cp0 == '\n') last_nl = j;
         while (k < n) {
-          size_t k_prev = k;
-          uint32_t cpk = next_utf8(chunk, k);
-          if (!is_space(cpk)) { k = k_prev; break; }
-          if (cpk == '\r' || cpk == '\n') last_nl = k;
+          size_t k2 = k;
+          const uint32_t c = next_utf8(chunk, k2);
+          if (!u_space(c)) break;
+          last_start = k;
+          if (c == '\r' || c == '\n') last_nl = k2;
+          k = k2;
+          ++ncp;
         }
-        if (last_nl != std::string::npos) {
-          i = last_nl;
-        } else if (k < n && k > j) {
-          // \s+(?!\S): leave the final space for the next word/punct!
-          i = k - 1;
-        } else {
-          i = k;
-        }
-        out.emplace_back(chunk.substr(start, i - start));
+        if (last_nl != npos) end = last_nl;                 // \s*[\r\n]+ (ends after the last newline)
+        else if (k < n && ncp > 1) end = last_start;        // \s+(?!\S): leave one space for the next token
+        else end = k;                                       // run reaches the piece end, or a single \s
+      }
+      if (end == npos) {  // no alternative matches here: part of an unmatched span
+        if (gap == npos) gap = i;
+        i = j;
         continue;
       }
+      if (gap != npos) { out.emplace_back(chunk.substr(gap, i - gap)); gap = npos; }
+      out.emplace_back(chunk.substr(i, end - i));
+      i = end;
+    }
+    if (gap != npos) out.emplace_back(chunk.substr(gap));
+  };
 
-      // Fallback single codepoint
-      i = j;
-      out.emplace_back(chunk.substr(start, i - start));
+  // Stage 5 then 6 on one piece.
+  auto split_cjk = [&](std::string_view piece) {
+    size_t i = 0, n = piece.size(), s = 0;
+    while (i < n) {
+      size_t j = i;
+      if (!is_cjk_or_kana(next_utf8(piece, j))) { i = j; continue; }
+      if (i > s) split_main(piece.substr(s, i - s));
+      size_t e = j;
+      while (e < n) {
+        size_t k = e;
+        if (!is_cjk_or_kana(next_utf8(piece, k))) break;
+        e = k;
+      }
+      split_main(piece.substr(i, e - i));
+      s = i = e;
+    }
+    if (s < n) split_main(piece.substr(s));
+  };
+
+  // Stages 2-4 on one numeric run: \p{Nd} sub-runs are chunked/grouped, other numerics stay whole.
+  auto split_numeric = [&](std::string_view run) {
+    size_t i = 0, n = run.size();
+    std::vector<size_t> offs;
+    while (i < n) {
+      size_t j = i;
+      const bool nd = u_nd(next_utf8(run, j));
+      size_t e = j;
+      offs.assign(1, i);
+      while (e < n) {
+        size_t k = e;
+        if (u_nd(next_utf8(run, k)) != nd) break;
+        offs.push_back(e);
+        e = k;
+      }
+      if (!nd) {
+        split_cjk(run.substr(i, e - i));
+      } else {
+        offs.push_back(e);  // offs[c] = byte offset of codepoint c, offs.back() = end
+        const size_t L = offs.size() - 1;
+        size_t c = 0;
+        size_t first = L % 510;
+        while (c < L) {
+          const size_t chunk = (c == 0 && first) ? first : 510;
+          const size_t ce = c + chunk;
+          size_t g = c + chunk % 3;
+          if (g > c) out.emplace_back(run.substr(offs[c], offs[g] - offs[c]));
+          for (; g < ce; g += 3) out.emplace_back(run.substr(offs[g], offs[g + 3] - offs[g]));
+          c = ce;
+        }
+      }
+      i = e;
     }
   };
 
-  // Step 1 + Step 2: isolate digit runs (split right-aligned by 3s) and CJK/Kana runs
+  // Stage 1: numeric runs vs everything else.
   size_t i = 0, n = text.size();
   while (i < n) {
     size_t j = i;
-    uint32_t cp = next_utf8(text, j);
-    if (is_ascii_digit(cp)) {
-      size_t s = i;
-      i = j;
-      while (i < n && text[i] >= '0' && text[i] <= '9') ++i;
-      // Split into <=510 chunks, then right-aligned 3-digit groups!
-      size_t pos = s;
-      while (pos < i) {
-        size_t len = std::min<size_t>(510, i - pos);
-        size_t rem = len % 3;
-        size_t off = 0;
-        if (rem > 0) {
-          out.emplace_back(text.substr(pos, rem));
-          off = rem;
-        }
-        while (off < len) {
-          out.emplace_back(text.substr(pos + off, 3));
-          off += 3;
-        }
-        pos += len;
-      }
-      continue;
+    const bool num = u_numeric(next_utf8(text, j));
+    size_t e = j;
+    while (e < n) {
+      size_t k = e;
+      if (u_numeric(next_utf8(text, k)) != num) break;
+      e = k;
     }
-    if (is_cjk_or_kana(cp)) {
-      size_t s = i;
-      i = j;
-      while (i < n) {
-        size_t k = i;
-        if (!is_cjk_or_kana(next_utf8(text, k))) break;
-        i = k;
-      }
-      out.emplace_back(text.substr(s, i - s));
-      continue;
-    }
-    // Accumulate until next digit or CJK/Kana
-    size_t s = i;
-    i = j;
-    while (i < n) {
-      size_t k = i;
-      uint32_t ck = next_utf8(text, k);
-      if (is_ascii_digit(ck) || is_cjk_or_kana(ck)) break;
-      i = k;
-    }
-    split_step3(text.substr(s, i - s));
+    if (num) split_numeric(text.substr(i, e - i));
+    else split_cjk(text.substr(i, e - i));
+    i = e;
   }
 }
 
@@ -718,7 +718,14 @@ std::vector<int32_t> ErnieTokenizer::encode_chat(const std::vector<ChatMessage>&
     emit_ctrl("\nreasoning_effort=");
     emit_txt(eff);
   }
-  emit_ctrl("\n</ernie:global_setting><|ernie:im_end|>\n");
+  if (opts.has_tools && opts.parallel_tool_calls) emit_ctrl("\nparallel_tool_calls=True");
+  emit_ctrl("\n</ernie:global_setting>");
+  if (opts.has_tools) {
+    emit_ctrl("\n<ernie:tool_list>\n[");
+    emit_txt(opts.tool_list);
+    emit_ctrl("]\n</ernie:tool_list>");
+  }
+  emit_ctrl("<|ernie:im_end|>\n");
 
   std::vector<Seg> msg_segs;
   auto push_mseg = [&](std::string s, bool allow_special) {
@@ -734,16 +741,52 @@ std::vector<int32_t> ErnieTokenizer::encode_chat(const std::vector<ChatMessage>&
     if (m.role == "system" && i == 0) continue;
     if (m.role == "assistant") {
       push_mseg("<|ernie:im_start|>assistant\n", true);
-      push_mseg("<ernie:think>", true);
       bool has_reason = false;
       if (opts.enable_thinking) {
         for (unsigned char c : m.reasoning_content) {
           if (c > ' ') { has_reason = true; break; }
         }
       }
+      // Reference template (encoding_ernie.render_chat, as served by vLLM-HTR) always emits the
+      // think pair; that is the default. Opt-in HTR_HIST_THINK=omit drops it on history turns that
+      // carry no reasoning: ERNIE-5.5 imitates history think blocks, and a run of empty pairs
+      // collapses its own reasoning to zero for the rest of the session (measured, 2026-12).
+      // Off by default because it deviates from the reference prompt; see the Obsidian note
+      // "ERNIE-5.5 HTR Loom Serve - Reasoning Policy Options".
+      static const bool omit_empty_think = [] {
+        const char* e = std::getenv("HTR_HIST_THINK");
+        return e && std::string(e) == "omit";  // default: reference template
+      }();
+      const bool emit_think_pair = !omit_empty_think || has_reason;
+      if (emit_think_pair) push_mseg("<ernie:think>", true);
       if (has_reason) push_mseg(m.reasoning_content, false);
-      push_mseg("</ernie:think>", true);
+      if (emit_think_pair) push_mseg("</ernie:think>", true);
       push_mseg(m.content, false);
+      if (!m.tool_calls.empty()) {
+        push_mseg("<ernie:tool_call>\n", true);
+        for (const auto& call : m.tool_calls) {
+          push_mseg("<invoke name=\"", true);
+          push_mseg(call.name, false);
+          push_mseg("\">", true);
+          JsonValue args;
+          if (!json_parse(call.arguments_json, args, nullptr) || !args.is_object()) {
+            args = JsonValue{};
+            args.type = JsonValue::Type::Object;
+          }
+          std::vector<const std::pair<std::string, JsonValue>*> items;
+          for (const auto& kv : args.obj) items.push_back(&kv);
+          std::stable_sort(items.begin(), items.end(), [](const auto* x, const auto* y) { return x->first < y->first; });
+          for (const auto* kv : items) {
+            push_mseg("<parameter name=\"", true);
+            push_mseg(kv->first, false);
+            push_mseg("\">", true);
+            push_mseg(kv->second.is_string() ? kv->second.s : json_dump(kv->second, true), false);
+            push_mseg("</parameter>", true);
+          }
+          push_mseg("</invoke>\n", true);
+        }
+        push_mseg("</ernie:tool_call>", true);
+      }
       push_mseg("<|ernie:im_end|>\n", true);
     } else if (m.role == "tool") {
       if (i == 0 || messages[i - 1].role != "tool") {
@@ -786,11 +829,45 @@ std::vector<int32_t> ErnieTokenizer::encode_chat(const std::vector<ChatMessage>&
     }
   }
 
+  // Same as the reference encoder: ordinary text (including control-segment text that is not an added
+  // token) is buffered across segment boundaries and BPE-encoded as one run; an added token ends the run.
   std::vector<int32_t> ids;
-  for (const auto& seg : segs) {
-    auto sub = seg.allow_special ? encode(seg.text) : encode_text(seg.text);
+  std::string buf;
+  auto flush = [&]() {
+    if (buf.empty()) return;
+    auto sub = encode_text(buf);
     ids.insert(ids.end(), sub.begin(), sub.end());
+    buf.clear();
+  };
+  for (const auto& seg : segs) {
+    if (!seg.allow_special) {
+      buf += seg.text;
+      continue;
+    }
+    const std::string& text = seg.text;
+    size_t pos = 0;
+    while (pos < text.size()) {
+      int32_t matched_id = -1;
+      size_t matched_len = 0;
+      if (text[pos] == '<') {
+        for (const auto& kv : added_sorted_) {
+          if (pos + kv.first.size() <= text.size() && text.compare(pos, kv.first.size(), kv.first) == 0) {
+            matched_id = kv.second;
+            matched_len = kv.first.size();
+            break;
+          }
+        }
+      }
+      if (matched_id >= 0) {
+        flush();
+        ids.push_back(matched_id);
+        pos += matched_len;
+      } else {
+        buf.push_back(text[pos++]);
+      }
+    }
   }
+  flush();
   return ids;
 }
 

@@ -21,6 +21,9 @@ struct GenerationRequest {
   float conf_trunc_thresh = 0.0f;  // >0: drop low-confidence draft tail before target verify
   bool stream = false;
   bool enable_thinking = true;
+  // Token ids masked out of the FIRST sampled token only (logit -> -inf). Used by the min-think
+  // policy so a thinking turn cannot open with an immediately closed (empty) think block.
+  std::vector<int32_t> first_token_ban;
 };
 
 // Called for each generated token id. Return false to abort generation (client disconnect).
@@ -43,6 +46,8 @@ class OpenAiHttpServer {
   ~OpenAiHttpServer();
 
   bool start(const std::string& host, int port);
+  // Default generation budget when the client omits max_tokens: remaining context (vLLM-like).
+  void set_context_limit(int64_t tokens) { context_limit_ = tokens; }
   void stop();
   int port() const { return bound_port_; }
   bool is_running() const { return running_.load(); }
@@ -56,6 +61,7 @@ class OpenAiHttpServer {
   const ErnieTokenizer& tok_;
   std::string model_id_;
   GenerateFn gen_fn_;
+  int64_t context_limit_ = 0;
   int listen_fd_ = -1;
   int bound_port_ = 0;
   std::atomic<bool> running_{false};

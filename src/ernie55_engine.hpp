@@ -30,7 +30,7 @@ struct EngineConfig {
   int max_batch_tokens = 256;
   int max_layers = Ernie55Config::NUM_LAYERS;
   bool load_experts = true;
-  bool repack_b128 = false;
+  bool repack_b128 = true;   // Wave32-SoA-B128 weight repack: required by all fast prefill/decode/full-box kernels
   bool use_decode_graph = true;
   int dspark_k = 0;            // 0 = disabled, 5 = ERNIE-5.5 DSpark 3L K=2 speculation
   bool dspark_shortlist = true; // Adaptive 65K draft lm_head+Markov shortlist (auto-full 201K on tok>=65536)

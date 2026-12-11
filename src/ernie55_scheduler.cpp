@@ -1,6 +1,7 @@
 #include "ernie55_scheduler.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -102,11 +103,19 @@ void Ernie55Scheduler::worker_loop() {
         const bool use_ds = eng_.dspark_enabled() && (job->req.max_tokens > 1);
         auto t0 = std::chrono::steady_clock::now();
         int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds);
-        if (job->is_prob()) {
+        if (job->is_prob() || !job->req.first_token_ban.empty()) {
           std::vector<float> p_logits, p_probs;
           eng_.copy_target_logits_f32(1, p_logits);
-          (void)compute_filtered_probs(p_logits.data(), V, job->sp, p_probs);
-          first_tok = sample_from_probs(p_probs.data(), V, job->rng);
+          // min-think policy: first token only (see GenerationRequest::first_token_ban)
+          for (int32_t b : job->req.first_token_ban) {
+            if (b >= 0 && b < V) p_logits[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
+          }
+          if (job->is_prob()) {
+            (void)compute_filtered_probs(p_logits.data(), V, job->sp, p_probs);
+            first_tok = sample_from_probs(p_probs.data(), V, job->rng);
+          } else {
+            first_tok = static_cast<int32_t>(std::max_element(p_logits.begin(), p_logits.begin() + V) - p_logits.begin());
+          }
         }
         auto t1 = std::chrono::steady_clock::now();
         job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

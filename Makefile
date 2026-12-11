@@ -10,8 +10,8 @@ LDFLAGS   := -L$(HRX_LIB) -Wl,-rpath,$(HRX_LIB) -lhrx -lpthread -lm
 
 BUILD     := build
 RT_SRCS   := src/hrx_ctx.cpp src/safetensors.cpp src/ernie55_weights.cpp
-RT_OBJS := $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/ernie55_weights.o $(BUILD)/tokenizer.o $(BUILD)/sampler.o $(BUILD)/prefix_cache.o $(BUILD)/http_server.o $(BUILD)/ernie55_kv.o $(BUILD)/ernie55_engine.o $(BUILD)/fullbox_shared_expert.o $(BUILD)/fullbox_attn_offload.o $(BUILD)/fullbox_routed_moe.o $(BUILD)/ernie55_scheduler.o
-RT_HDRS   := src/hrx_ctx.hpp src/safetensors.hpp src/ernie55_config.hpp src/ernie55_weights.hpp src/ernie55_kv.hpp src/ernie55_engine.hpp src/ernie55_scheduler.hpp src/sampler.hpp src/prefix_cache.hpp src/fullbox_shared_expert.hpp src/fullbox_attn_offload.hpp src/fullbox_routed_moe.hpp src/dual_sam.hpp
+RT_OBJS := $(BUILD)/hrx_ctx.o $(BUILD)/safetensors.o $(BUILD)/ernie55_weights.o $(BUILD)/tokenizer.o $(BUILD)/sampler.o $(BUILD)/prefix_cache.o $(BUILD)/http_server.o $(BUILD)/ernie55_kv.o $(BUILD)/ernie55_engine.o $(BUILD)/fullbox_shared_expert.o $(BUILD)/fullbox_attn_offload.o $(BUILD)/fullbox_routed_moe.o $(BUILD)/ernie55_scheduler.o $(BUILD)/tool_calls.o
+RT_HDRS   := src/hrx_ctx.hpp src/safetensors.hpp src/ernie55_config.hpp src/ernie55_weights.hpp src/ernie55_kv.hpp src/ernie55_engine.hpp src/ernie55_scheduler.hpp src/sampler.hpp src/prefix_cache.hpp src/fullbox_shared_expert.hpp src/fullbox_attn_offload.hpp src/fullbox_routed_moe.hpp src/dual_sam.hpp src/tool_calls.hpp src/unicode_tables.inc
 
 .PHONY: all clean kernels tests
 
@@ -48,6 +48,9 @@ $(BUILD)/test_dequant_parity: tests/test_dequant_parity.cpp $(BUILD)/ernie55_kv.
 
 $(BUILD)/test_tokenizer: tests/test_tokenizer.cpp $(BUILD)/tokenizer.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/tokenizer.o -o $@
+
+$(BUILD)/test_tool_calls: tests/test_tool_calls.cpp $(BUILD)/tokenizer.o $(BUILD)/tool_calls.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/tokenizer.o $(BUILD)/tool_calls.o -o $@
 
 $(BUILD)/test_ernie_ops_attn_moe: tests/test_ernie_ops_attn_moe.cpp $(RT_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(RT_OBJS) $(LDFLAGS) -o $@

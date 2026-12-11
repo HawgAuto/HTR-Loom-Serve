@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
     else if (arg("--draft-dir")) cfg.draft_dir = argv[++i];
     else if (arg("--dspark-k")) cfg.dspark_k = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--repack-b128") == 0) cfg.repack_b128 = true;
+    else if (std::strcmp(argv[i], "--no-repack-b128") == 0) cfg.repack_b128 = false;
     else if (std::strcmp(argv[i], "--no-graph") == 0) cfg.use_decode_graph = false;
   }
 
@@ -52,6 +53,7 @@ int main(int argc, char** argv) {
       [&](const htr::GenerationRequest& req, const htr::TokenEmitFn& emit) {
         return scheduler.generate(req, emit);
       });
+  server.set_context_limit(cfg.max_seq_len);
   if (!server.start(host, port)) {
     std::fprintf(stderr, "Failed to bind HTTP server on %s:%d\n", host.c_str(), port);
     return 1;

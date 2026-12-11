@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "tool_calls.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -7,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -292,6 +294,17 @@ void OpenAiHttpServer::handle_client(int fd) {
   }
   std::string body = req.substr(header_end + 4, content_len);
 
+  // Debug audit hook: dump the raw request body when HTR_DUMP_DIR is set (wire-format forensics).
+  if (const char* dump_dir = std::getenv("HTR_DUMP_DIR"); dump_dir && !body.empty()) {
+    static std::atomic<uint64_t> dump_seq{0};
+    std::string path = std::string(dump_dir) + "/req-" + std::to_string(unix_now()) + "-" +
+                       std::to_string(dump_seq.fetch_add(1)) + ".json";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+      std::fwrite(body.data(), 1, body.size(), f);
+      std::fclose(f);
+    }
+  }
+
   if (method == "GET" && path == "/health") {
     send_json_response(fd, 200, "OK", "{\"status\":\"ok\"}");
   } else if (method == "GET" && path == "/v1/models") {
@@ -309,125 +322,156 @@ void OpenAiHttpServer::handle_client(int fd) {
 }
 
 void OpenAiHttpServer::handle_chat_completions(int fd, const std::string& body) {
-  std::vector<ChatMessage> messages;
-  GenerationRequest greq;
-  greq.temperature = 1.0f;  // Baidu generation_config.json defaults (override per request)
-  greq.top_p = 0.95f;
-  ChatRenderOptions ropts;
-
-  MiniJson j{body.data(), body.data() + body.size()};
-  if (!j.ch('{')) {
+  JsonValue req;
+  if (!json_parse(body, req, nullptr) || !req.is_object()) {
     send_json_response(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
     return;
   }
-  std::string key;
-  while (j.p < j.end) {
-    if (j.ch('}')) break;
-    if (!j.str(key) || !j.ch(':')) break;
-    if (key == "messages") {
-      if (j.ch('[')) {
-        while (j.p < j.end && !j.ch(']')) {
-          if (j.ch('{')) {
-            ChatMessage m;
-            std::string mk;
-            while (j.p < j.end && !j.ch('}')) {
-              if (!j.str(mk) || !j.ch(':')) break;
-              if (mk == "role") j.str(m.role);
-              else if (mk == "content") j.str(m.content);
-              else if (mk == "reasoning_content") j.str(m.reasoning_content);
-              else j.skip();
-              j.ch(',');
-            }
-            messages.push_back(std::move(m));
-          }
-          j.ch(',');
-        }
-      }
-    } else if (key == "max_tokens" || key == "max_completion_tokens") {
-      double v = 256;
-      if (j.num(v)) greq.max_tokens = std::max(1, static_cast<int>(v));
-    } else if (key == "temperature") {
-      double v = 0.0;
-      if (j.num(v)) greq.temperature = static_cast<float>(v);
-    } else if (key == "top_p") {
-      double v = 1.0;
-      if (j.num(v)) greq.top_p = static_cast<float>(v);
-    } else if (key == "top_k") {
-      double v = 0.0;
-      if (j.num(v)) greq.top_k = std::max(0, static_cast<int>(v));
-    } else if (key == "seed") {
-      double v = 0.0;
-      if (j.num(v)) greq.seed = static_cast<uint64_t>(std::max(0.0, v));
-    } else if (key == "conf_trunc_thresh") {
-      double v = 0.0;
-      if (j.num(v)) greq.conf_trunc_thresh = static_cast<float>(std::max(0.0, v));
-    } else if (key == "stream") {
-      j.boolean(greq.stream);
-    } else if (key == "chat_template_kwargs") {
-      if (j.ch('{')) {
-        std::string ck;
-        while (j.p < j.end && !j.ch('}')) {
-          if (!j.str(ck) || !j.ch(':')) break;
-          if (ck == "enable_thinking") {
-            bool et = true;
-            if (j.boolean(et)) { ropts.enable_thinking = et; greq.enable_thinking = et; }
-          } else {
-            j.skip();
-          }
-          j.ch(',');
-        }
-      }
-    } else {
-      j.skip();
-    }
-    j.ch(',');
+  ParsedChatRequest parsed;
+  std::string perr;
+  if (!parse_chat_request(req, parsed, perr)) {
+    send_json_response(fd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"" + json_escape(perr) + "\",\"type\":\"invalid_request_error\"}}");
+    return;
   }
+  const std::vector<ChatMessage>& messages = parsed.messages;
+  const ChatRenderOptions& ropts = parsed.ropts;
+
+  GenerationRequest greq;
+  greq.max_tokens = 0;  // sentinel: client omitted it -> resolved from context after prompt encode
+  greq.temperature = 1.0f;  // Baidu generation_config.json defaults (override per request)
+  greq.top_p = 0.95f;
+  greq.enable_thinking = ropts.enable_thinking;
+  // Min-think policy (HTR_MIN_THINK=1, or per request "min_think": true|false). ERNIE-5.5 often
+  // closes </ernie:think> as its very first token on large agent prompts (~75-80% on a 30k Hermes
+  // turn 1, measured 2026-12-11); with nothing to preserve, the history turns think-less and every
+  // later turn copies that. Masking the close tag (and turn/call terminators) on the first token
+  // only makes the model start its own reasoning; it may still close it at any later token.
+  // Off by default (vLLM-HTR does not do this); see the Obsidian note
+  // "ERNIE-5.5 HTR Loom Serve - Reasoning Policy Options".
+  {
+    static const bool env_min_think = [] {
+      const char* e = std::getenv("HTR_MIN_THINK");
+      return e && std::atoi(e) != 0;
+    }();
+    bool min_think = env_min_think;
+    if (const JsonValue* mt = req.get("min_think"); mt && mt->type == JsonValue::Type::Bool) min_think = mt->b;
+    if (min_think && ropts.enable_thinking) {
+      greq.first_token_ban = {tok_.think_end_id(), tok_.im_end_id(), tok_.eos_id(), tok_.tool_call_id()};
+    }
+  }
+  auto num = [&](const char* k, double& v) {
+    const JsonValue* x = req.get(k);
+    if (!x || x->type != JsonValue::Type::Number) return false;
+    v = std::strtod(x->s.c_str(), nullptr);
+    return true;
+  };
+  double v = 0.0;
+  if (num("max_tokens", v) || num("max_completion_tokens", v)) greq.max_tokens = std::max(1, static_cast<int>(v));
+  if (num("temperature", v)) greq.temperature = static_cast<float>(v);
+  if (num("top_p", v)) greq.top_p = static_cast<float>(v);
+  if (num("top_k", v)) greq.top_k = std::max(0, static_cast<int>(v));
+  if (num("seed", v)) greq.seed = static_cast<uint64_t>(std::max(0.0, v));
+  if (num("conf_trunc_thresh", v)) greq.conf_trunc_thresh = static_cast<float>(std::max(0.0, v));
+  if (const JsonValue* st = req.get("stream"); st && st->type == JsonValue::Type::Bool) greq.stream = st->b;
 
   greq.prompt_ids = tok_.encode_chat(messages, ropts);
+  if (greq.max_tokens <= 0) {
+    const int64_t used = static_cast<int64_t>(greq.prompt_ids.size());
+    // Remaining context, matching vLLM. The engine stops at max_seq_len (finish=length), so an
+    // uncapped budget cannot write past the KV bound; HTR_DEFAULT_MAX_TOKENS adds an optional ceiling.
+    static const int64_t cap = [] {
+      const char* e = std::getenv("HTR_DEFAULT_MAX_TOKENS");
+      return e ? std::atoll(e) : static_cast<int64_t>(0);  // 0 = uncapped: model decides (EOS or context limit)
+    }();
+    const int64_t remaining = context_limit_ > 0 ? std::max<int64_t>(1, context_limit_ - used) : 4096;
+    greq.max_tokens = static_cast<int>(std::min(remaining, cap > 0 ? cap : remaining));
+    if (std::getenv("HTR_TRACE_GEN")) std::fprintf(stderr, "[req] default max_tokens=%d (prompt=%lld ctx_limit=%lld)\n",
+                                 greq.max_tokens, static_cast<long long>(used), static_cast<long long>(context_limit_));
+  }
   const int64_t created = unix_now();
   const std::string cid = "chatcmpl-" + std::to_string(created);
 
-  bool in_think = ropts.enable_thinking;
+  // Output state machine: <think> reasoning </think> content [<ernie:tool_call> ... </ernie:tool_call>] <im_end>
+  enum class Mode { Think, Content, Call, Done };
+  Mode mode = ropts.enable_thinking ? Mode::Think : Mode::Content;
+  bool call_seen = false, call_closed = false;
+  std::string call_text;
+  const bool trace_gen_ = std::getenv("HTR_TRACE_GEN") != nullptr;
+  auto on_token = [&](int32_t tid, std::string& reasoning_piece, std::string& content_piece) -> bool {
+    const bool keep = [&]() -> bool {
+    if (tid == tok_.im_end_id() || tid == tok_.eos_id()) return false;
+    if (tid == tok_.think_start_id()) { if (mode != Mode::Call && mode != Mode::Done) mode = Mode::Think; return true; }
+    if (tid == tok_.think_end_id()) { if (mode == Mode::Think) mode = Mode::Content; return true; }
+    if (tid == tok_.tool_call_id() && mode == Mode::Content) { mode = Mode::Call; call_seen = true; return true; }
+    if (tid == tok_.tool_call_end_id() && mode == Mode::Call) { mode = Mode::Done; call_closed = true; return true; }
+    if (mode == Mode::Call) { call_text += tok_.decode_token(tid, false); return true; }
+    if (mode == Mode::Done) return true;
+    std::string piece = tok_.decode_token(tid, true);
+    if (mode == Mode::Think) reasoning_piece += piece;
+    else content_piece += piece;
+    return true;
+    }();
+    if (trace_gen_) std::fprintf(stderr, "[gen] tid=%d mode=%d keep=%d r=%zu c=%zu call=%zu\n", tid, static_cast<int>(mode),
+                                 static_cast<int>(keep), reasoning_piece.size(), content_piece.size(), call_text.size());
+    return keep;
+  };
+  auto finish_calls = [&](std::vector<ParsedToolCall>& calls, std::string& fallback_content) {
+    if (!(call_seen && call_closed)) return;
+    std::string err;
+    if (!parse_tool_call_block(call_text, parsed.tools, calls, err) || calls.empty()) {
+      calls.clear();
+      fallback_content = "<ernie:tool_call>" + call_text + "</ernie:tool_call>";  // surface unparsable output as text
+    }
+  };
+  auto calls_json = [&](const std::vector<ParsedToolCall>& calls) {
+    std::string out = "[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+      if (i) out += ",";
+      out += "{\"index\":" + std::to_string(i) + ",\"id\":\"" + calls[i].id + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+             json_escape(calls[i].name) + "\",\"arguments\":\"" + json_escape(calls[i].arguments_json) + "\"}}";
+    }
+    return out + "]";
+  };
+
   if (greq.stream) {
     send_sse_headers(fd);
+    const std::string head = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                             std::to_string(created) + ",\"model\":\"" + json_escape(model_id_) + "\",\"choices\":[{\"index\":0,\"delta\":";
     auto stats = gen_fn_(greq, [&](int32_t tid) -> bool {
-      if (tid == tok_.im_end_id() || tid == tok_.eos_id()) return false;
-      if (tid == tok_.think_start_id()) { in_think = true; return true; }
-      if (tid == tok_.think_end_id()) { in_think = false; return true; }
-      std::string piece = tok_.decode_token(tid, true);
-      if (piece.empty()) return true;
-      const char* field = in_think ? "reasoning_content" : "content";
-      std::string chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                          std::to_string(created) + ",\"model\":\"" + json_escape(model_id_) +
-                          "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" +
-                          json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
-      return send_str(fd, chunk);
+      std::string rp, cp;
+      if (!on_token(tid, rp, cp)) return false;
+      if (!rp.empty() && !send_str(fd, head + "{\"reasoning_content\":\"" + json_escape(rp) + "\"},\"finish_reason\":null}]}\n\n")) return false;
+      if (!cp.empty() && !send_str(fd, head + "{\"content\":\"" + json_escape(cp) + "\"},\"finish_reason\":null}]}\n\n")) return false;
+      return true;
     });
-    std::string tail = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                       std::to_string(created) + ",\"model\":\"" + json_escape(model_id_) +
-                       "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
-                       stats.finish_reason + "\"}],\"usage\":{\"prompt_tokens\":" +
+    std::vector<ParsedToolCall> calls;
+    std::string fallback;
+    finish_calls(calls, fallback);
+    if (!fallback.empty()) send_str(fd, head + "{\"content\":\"" + json_escape(fallback) + "\"},\"finish_reason\":null}]}\n\n");
+    if (!calls.empty()) send_str(fd, head + "{\"tool_calls\":" + calls_json(calls) + "},\"finish_reason\":null}]}\n\n");
+    const std::string finish = calls.empty() ? stats.finish_reason : "tool_calls";
+    std::string tail = head + "{},\"finish_reason\":\"" + finish + "\"}],\"usage\":{\"prompt_tokens\":" +
                        std::to_string(stats.prompt_tokens) + ",\"completion_tokens\":" +
                        std::to_string(stats.completion_tokens) + ",\"total_tokens\":" +
                        std::to_string(stats.prompt_tokens + stats.completion_tokens) + "}}\n\ndata: [DONE]\n\n";
     send_str(fd, tail);
   } else {
     std::string reasoning, content;
-    auto stats = gen_fn_(greq, [&](int32_t tid) -> bool {
-      if (tid == tok_.im_end_id() || tid == tok_.eos_id()) return false;
-      if (tid == tok_.think_start_id()) { in_think = true; return true; }
-      if (tid == tok_.think_end_id()) { in_think = false; return true; }
-      std::string piece = tok_.decode_token(tid, true);
-      if (in_think) reasoning += piece;
-      else content += piece;
-      return true;
-    });
+    auto stats = gen_fn_(greq, [&](int32_t tid) -> bool { return on_token(tid, reasoning, content); });
+    std::vector<ParsedToolCall> calls;
+    std::string fallback;
+    finish_calls(calls, fallback);
+    content += fallback;
+    const std::string finish = calls.empty() ? stats.finish_reason : "tool_calls";
     std::ostringstream oss;
     oss << "{\"id\":\"" << cid << "\",\"object\":\"chat.completion\",\"created\":" << created
-        << ",\"model\":\"" << json_escape(model_id_) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-        << json_escape(content) << "\"";
+        << ",\"model\":\"" << json_escape(model_id_) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+    if (content.empty() && !calls.empty()) oss << "null";
+    else oss << "\"" << json_escape(content) << "\"";
     if (!reasoning.empty()) oss << ",\"reasoning_content\":\"" << json_escape(reasoning) << "\"";
-    oss << "},\"finish_reason\":\"" << stats.finish_reason << "\"}],\"usage\":{\"prompt_tokens\":"
+    if (!calls.empty()) oss << ",\"tool_calls\":" << calls_json(calls);
+    oss << "},\"finish_reason\":\"" << finish << "\"}],\"usage\":{\"prompt_tokens\":"
         << stats.prompt_tokens << ",\"completion_tokens\":" << stats.completion_tokens
         << ",\"total_tokens\":" << (stats.prompt_tokens + stats.completion_tokens) << "}}";
     send_json_response(fd, 200, "OK", oss.str());

@@ -2,6 +2,7 @@
 #include "dual_sam.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -4002,11 +4003,18 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
 
   auto t0 = std::chrono::steady_clock::now();
   int32_t next_tok = prefill_prompt(0, req.prompt_ids, use_dspark);
-  if (prob_mode) {
+  if (prob_mode || !req.first_token_ban.empty()) {
     std::vector<float> lg, pr;
     copy_target_logits_f32(1, lg);
-    compute_filtered_probs(lg.data(), V, sp, pr);
-    next_tok = sample_from_probs(pr.data(), V, rng);
+    for (int32_t b : req.first_token_ban) {
+      if (b >= 0 && b < V) lg[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
+    }
+    if (prob_mode) {
+      compute_filtered_probs(lg.data(), V, sp, pr);
+      next_tok = sample_from_probs(pr.data(), V, rng);
+    } else {
+      next_tok = static_cast<int32_t>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
+    }
   }
   auto t1 = std::chrono::steady_clock::now();
   st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -4025,6 +4033,10 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
       }
       ++st.completion_tokens;
       if (step + 1 >= req.max_tokens) {
+        st.finish_reason = "length";
+        break;
+      }
+      if (pos >= kv_.max_seq_len) {  // context exhausted: stop instead of writing past the KV bound
         st.finish_reason = "length";
         break;
       }
@@ -4100,6 +4112,10 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
     sam.push(next_tok);
   }
   while (st.completion_tokens < req.max_tokens) {
+    if (cur_pos >= kv_.max_seq_len) {  // context exhausted: stop instead of writing past the KV bound
+      st.finish_reason = "length";
+      break;
+    }
     auto td0 = std::chrono::steady_clock::now();
     int k_eff = K;
     bool used_sam = false;
