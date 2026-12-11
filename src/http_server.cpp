@@ -311,6 +311,8 @@ void OpenAiHttpServer::handle_client(int fd) {
 void OpenAiHttpServer::handle_chat_completions(int fd, const std::string& body) {
   std::vector<ChatMessage> messages;
   GenerationRequest greq;
+  greq.temperature = 1.0f;  // Baidu generation_config.json defaults (override per request)
+  greq.top_p = 0.95f;
   ChatRenderOptions ropts;
 
   MiniJson j{body.data(), body.data() + body.size()};
@@ -435,6 +437,8 @@ void OpenAiHttpServer::handle_chat_completions(int fd, const std::string& body) 
 void OpenAiHttpServer::handle_completions(int fd, const std::string& body) {
   std::string prompt;
   GenerationRequest greq;
+  greq.temperature = 1.0f;  // Baidu generation_config.json defaults (override per request)
+  greq.top_p = 0.95f;
   MiniJson j{body.data(), body.data() + body.size()};
   if (!j.ch('{')) {
     send_json_response(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
@@ -446,8 +450,8 @@ void OpenAiHttpServer::handle_completions(int fd, const std::string& body) {
     if (!j.str(key) || !j.ch(':')) break;
     if (key == "prompt") j.str(prompt);
     else if (key == "max_tokens") { double v = 128; if (j.num(v)) greq.max_tokens = std::max(1, static_cast<int>(v)); }
-    else if (key == "temperature") { double v = 0; if (j.num(v)) greq.temperature = static_cast<float>(v); }
-    else if (key == "top_p") { double v = 1.0; if (j.num(v)) greq.top_p = static_cast<float>(v); }
+    else if (key == "temperature") { double v = 1.0; if (j.num(v)) greq.temperature = static_cast<float>(v); }
+    else if (key == "top_p") { double v = 0.95; if (j.num(v)) greq.top_p = static_cast<float>(v); }
     else if (key == "top_k") { double v = 0.0; if (j.num(v)) greq.top_k = std::max(0, static_cast<int>(v)); }
     else if (key == "seed") { double v = 0.0; if (j.num(v)) greq.seed = static_cast<uint64_t>(std::max(0.0, v)); }
     else if (key == "conf_trunc_thresh") { double v = 0.0; if (j.num(v)) greq.conf_trunc_thresh = static_cast<float>(std::max(0.0, v)); }

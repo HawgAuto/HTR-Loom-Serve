@@ -69,6 +69,8 @@ build/htr-loom-serve \
 
 Then use any OpenAI client against `http://host:8000/v1`.
 
+Default sampling follows Baidu's `generation_config.json` (`temperature=1.0`, `top_p=0.95`, no `top_k`); any request can override it.
+
 Useful flags: `--no-graph` (disable decode graphs), `--draft-dir`, `--max-layers`, `--no-experts` (debug).
 Useful env vars: `HTR_FB_MOE_CHUNKS` (NPU routed-MoE chunks, default 6 in fullbox, 0 in gpu), `HTR_P35_DSA_IDX=0` / `HTR_P33_MOE=0` (fall back to older kernels), `HTR_PREFIX_CACHE_MB`.
 

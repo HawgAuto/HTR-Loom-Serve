@@ -87,7 +87,16 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.idx_head_ids    = alloc(size_t(T) * 8 * 4, false);
   s.idx_w_sel       = alloc(size_t(T) * 8 * 4, false);
   s.idx_key_lens    = alloc(size_t(T) * 4, true);
-  s.idx_scores      = alloc(size_t(std::min(T, IDX_SCORE_TILE)) * size_t(max_seq_len) * 4, false);
+  // Indexer score scratch: sized for the largest tile the active kernels use at this context length
+  //   P35 (u16): 320 x L x 2 B | P27/P22 (f32): 160 x L x 4 B (L > 8192) | tile-512 f32 at L <= 8192
+  //   | small-batch decode/verify (<= 64 tokens) f32. Legacy f32 paths clamp their tile to this size.
+  {
+    const size_t L = static_cast<size_t>(max_seq_len);
+    size_t need = std::max<size_t>(160 * L * 4, 320 * L * 2);
+    need = std::max<size_t>(need, size_t(512) * std::min<size_t>(L, 8192) * 4);
+    need = std::max<size_t>(need, size_t(std::min(T, 64)) * L * 4);
+    s.idx_scores = alloc(std::min<size_t>(need, size_t(std::min(T, IDX_SCORE_TILE)) * L * 4), false);
+  }
   const int T_dec = std::min(T, 64);
   s.attn_part_o   = alloc(size_t(T_dec) * 64 * 4 * 512 * 4, false);
   s.attn_part_m   = alloc(size_t(T_dec) * 64 * 4 * 4, false);
@@ -2491,8 +2500,12 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
       const bool do_p35_idx = (do_p13_idx && has_p35_idx_ && use_p35_idx &&
                                size_t(std::min(T, p35_tile)) * size_t(sc_str35) * 2ULL <= scratch_.idx_scores.size());
       const bool do_p27_idx = (!do_p35_idx && do_p13_idx && has_p27_idx_ && use_p27_idx);
-      const int score_tile = do_p35_idx ? p35_tile
-                                        : ((do_p27_idx && idx_max_keys > 8192) ? 160 : Ernie55Scratchpad::IDX_SCORE_TILE);
+      int score_tile = do_p35_idx ? p35_tile
+                                  : ((do_p27_idx && idx_max_keys > 8192) ? 160 : Ernie55Scratchpad::IDX_SCORE_TILE);
+      if (!do_p35_idx) {  // f32 score tiles must fit the (right-sized) scratch buffer
+        const size_t fit = scratch_.idx_scores.size() / (size_t(std::max(idx_max_keys, 1)) * 4ULL);
+        score_tile = static_cast<int>(std::max<size_t>(1, std::min<size_t>(score_tile, fit)));
+      }
       for (int t0 = 0; t0 < T; t0 += score_tile) {
         const int tb = std::min(score_tile, T - t0);
         const size_t toff = static_cast<size_t>(t0);
