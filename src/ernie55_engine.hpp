@@ -1,0 +1,415 @@
+#pragma once
+
+#include "paths.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ernie55_config.hpp"
+#include "ernie55_kv.hpp"
+#include "ernie55_weights.hpp"
+#include "hrx_ctx.hpp"
+#include "http_server.hpp"
+#include "tokenizer.hpp"
+#include "sampler.hpp"
+#include "prefix_cache.hpp"
+#include "fullbox_shared_expert.hpp"
+#include "fullbox_attn_offload.hpp"
+#include "fullbox_routed_moe.hpp"
+
+namespace htr {
+
+struct EngineConfig {
+  std::string model_dir = htr::model_dir();
+  std::string draft_dir = "";  // auto-detected as model_dir + "/draft" when dspark_k > 0
+  std::string kernel_dir = "build";
+  std::string mode = "strix-gpu";  // "strix-gpu" or "strix-fullbox"
+  int max_seqs = 8;
+  int max_seq_len = 8192;
+  int max_batch_tokens = 256;
+  int max_layers = Ernie55Config::NUM_LAYERS;
+  bool load_experts = true;
+  bool repack_b128 = false;
+  bool use_decode_graph = true;
+  int dspark_k = 0;            // 0 = disabled, 5 = ERNIE-5.5 DSpark 3L K=2 speculation
+  bool dspark_shortlist = true; // Adaptive 65K draft lm_head+Markov shortlist (auto-full 201K on tok>=65536)
+  int io_threads = 8;
+};
+
+// Pre-allocated GPU scratchpad (zero per-step allocations; HrxGraph-friendly).
+struct Ernie55Scratchpad {
+  int max_tokens = 256;
+  HrxBuffer tok_ids;       // [T] i32
+  HrxBuffer positions;     // [T] i32
+  HrxBuffer x_bf16;        // [T, 4096] bf16
+  HrxBuffer res_a;         // [T, 4, 4096] bf16
+  HrxBuffer res_b;         // [T, 4, 4096] bf16
+  HrxBuffer ss_buf;        // [T] f32
+  HrxBuffer mhc_part;      // [T, 32, 25] f32 (mhc_proj / mhc_post_proj partial sums)
+  HrxBuffer post_mix;      // [T, 4] f32
+  HrxBuffer comb_mix;      // [T, 16] f32
+  HrxBuffer layer_in;      // [T, 4096] bf16
+  HrxBuffer sub_out;       // [T, 4096] bf16
+  HrxBuffer xt_f16;        // [T, 16384] f16 (shared FWHT-128 prologue buffer, slot 0)
+  HrxBuffer xt_ascale;     // [T] f32 (Bundle P16 per-row INT8 scale = 4.0 * amax / 127)
+  HrxBuffer xt_abias;      // [T] f32 (Bundle P16 per-row INT8 bias  = -127.5 * sum_s8)
+  HrxBuffer xt_f16_dec[3]; // [64, 16384] f16 x 3 (slots 1..3 for parallel DAG branches!)
+  // Attention scratch
+  HrxBuffer q_c;           // [T, 1024] bf16
+  HrxBuffer q_full;        // [T, 32768] bf16
+  HrxBuffer kv_c;          // [T, 576] bf16
+  HrxBuffer attn_out;      // [T, 32768] bf16
+  HrxBuffer vha_out;       // [T, 32768] bf16
+  HrxBuffer o_gate;        // [T, 16384] bf16
+  HrxBuffer wo_a;          // [T, 8192] bf16
+  HrxBuffer wo_a_in_t;     // [8, T, 4096] bf16 (transposed VHA out for 8-group wo_a)
+  HrxBuffer wo_a_out_t;    // [8, T, 1024] bf16
+  HrxBuffer dsa_q_nope;    // [T, 64, 192] bf16
+  HrxBuffer dsa_q_pe;      // [T, 64, 64] bf16
+  HrxBuffer dsa_q_abs_np;  // [T, 64, 512] bf16
+  HrxBuffer dsa_q_abs_f16; // [T, 64, 576] f16
+  HrxBuffer dsa_attn_abs;  // [T, 64, 512] bf16
+  HrxBuffer dsa_kv_norm;   // [T, 512] bf16
+  HrxBuffer dsa_k_pe;      // [T, 64] bf16
+  // HCA & DSA Split-KV + slot metadata scratch
+  HrxBuffer swa_slots;     // [T] i32
+  HrxBuffer swa_beg;       // [T] i32
+  HrxBuffer swa_len;       // [T] i32
+  HrxBuffer comp_len;      // [T] i32
+  HrxBuffer seq_ids;       // [T] i32 (per-token sequence id for batched HCA)
+  HrxBuffer dsa_slots;     // [T] i32
+  HrxBuffer dsa_lens;      // [T] i32
+  static constexpr int DSA_IDX_STRIDE = 2176;  // 2048 top-k + 128 SWA (multiple of 16)
+  static constexpr int C128_MAX_SAVE_T = 64;
+  static constexpr int IDX_SCORE_TILE = 512;
+  HrxBuffer dsa_idx;       // [T, 2176] i32
+  // HCA c128 compressor scratch (37 target HCA layers)
+  HrxBuffer comp_kv_in;        // [T, 512] bf16
+  HrxBuffer comp_gate_in;      // [T, 512] bf16
+  HrxBuffer comp_out;          // [T, 512] bf16
+  HrxBuffer comp_prefill_slots;// [T/128 + 4] i32 (host-visible chunk indices)
+  HrxBuffer comp_emit_slots;   // [T] i32 (device scratch)
+  HrxBuffer c128_kv_save;      // [37, C128_MAX_SAVE_T, 512] bf16 (deferred accepted-token commit)
+  HrxBuffer c128_gate_save;    // [37, C128_MAX_SAVE_T, 512] bf16
+  HrxBuffer c128_b_seq;        // [64] i32 (batched c128 decode metadata)
+  HrxBuffer c128_b_pos;        // [64] i32
+  HrxBuffer c128_b_off;        // [64] i32
+  HrxBuffer c128_b_cnt;        // [64] i32
+  HrxBuffer c128_tok_seq;      // [C128_MAX_SAVE_T] i32
+  HrxBuffer draft_ctx_pos;     // [256] i32 (async draft ctx KV precompute metadata)
+  HrxBuffer draft_ctx_slots;   // [256] i32
+  HrxBuffer draft_ctx_seq;     // [256] i32
+  // DSA FlashIndexer scratch (6 DSA layers)
+  HrxBuffer idx_q;             // [T, 64, 128] bf16
+  HrxBuffer idx_k;             // [T, 128] bf16
+  HrxBuffer idx_w;             // [T, 64] bf16
+  HrxBuffer idx_fi_gates;      // [T, 64] bf16
+  HrxBuffer idx_head_ids;      // [T, 8] i32
+  HrxBuffer idx_w_sel;         // [T, 8] f32
+  HrxBuffer idx_key_lens;      // [T] i32 (host-visible)
+  HrxBuffer idx_scores;        // [T, max_seq_len] f32
+  int max_seq_len_alloc = 8192;
+  HrxBuffer attn_part_o;   // [T, 64, 4, 512] f32
+  HrxBuffer attn_part_m;   // [T, 64, 4] f32
+  HrxBuffer attn_part_l;   // [T, 64, 4] f32
+  // Dense MLP / MoE scratch
+  HrxBuffer mlp_g;         // [T, 14336] bf16
+  HrxBuffer mlp_u;         // [T, 14336] bf16
+  HrxBuffer mlp_act;       // [T, 14336] bf16
+  HrxBuffer router_logits; // [T, 1024] f32
+  HrxBuffer topk_ids;      // [T, 10] i32
+  HrxBuffer topk_w;        // [T, 10] f32
+  HrxBuffer moe_lat;       // [T, 2048] bf16
+  HrxBuffer moe_w1_out;    // [T * 10, 2048] bf16
+  HrxBuffer moe_w3_out;    // [T * 10, 2048] bf16
+  HrxBuffer moe_act;       // [T * 10, 2048] bf16
+  HrxBuffer moe_w2_out;    // [T * 10, 2048] bf16
+  HrxBuffer moe_red;       // [T, 2048] bf16
+  HrxBuffer moe_normed;    // [T, 2048] bf16
+  HrxBuffer moe_sh_g;      // [T, 2048] bf16
+  HrxBuffer moe_sh_u;      // [T, 2048] bf16
+  HrxBuffer moe_sh_act;    // [T, 2048] bf16
+  // MoE WMMA prefill grouping buffers
+  HrxBuffer moe_xt_f16;    // [T * 10, 2048] f16
+  HrxBuffer moe_grp_e;     // [512 + T*10] i32
+  HrxBuffer moe_grp_off;   // [512 + T*10] i32
+  HrxBuffer moe_grp_cnt;   // [512 + T*10] i32
+  HrxBuffer moe_sorted;    // [T * 10] i32
+  HrxBuffer moe_sorted_tk; // [T * 10] i32
+  HrxBuffer moe_num_grp;   // [16] i32
+  HrxBuffer moe_ascale;    // [T * 10] f32 (Bundle P28 INT8 MoE per-slot scale)
+  HrxBuffer moe_abias;     // [T * 10] f32 (Bundle P28 INT8 MoE per-slot bias)
+  // Final head + argmax
+  HrxBuffer final_h;       // [T, 4096] bf16
+  HrxBuffer logits_bf16;   // [T, 201216] bf16
+  HrxBuffer logits_f32;    // [T, 201216] f32
+  HrxBuffer argmax_pv;     // [T, 786] f32
+  HrxBuffer argmax_pi;     // [T, 786] i32
+  HrxBuffer out_tok;       // [T] i32
+  // DSpark 3L speculative decoding scratch
+  HrxBuffer dspark_aux_cat;   // [T, 3 * 4096] bf16 (captured at target layers 40, 41, 42)
+  HrxBuffer dspark_main_x;    // [T, 4096] bf16
+  HrxBuffer dspark_tok_buf;   // [16] i32 ([0]=anchor, [1..K]=drafted tokens)
+  uint64_t total_bytes = 0;
+
+  static Ernie55Scratchpad allocate(const HrxContext& ctx, int max_tokens, int max_seq_len = 8192);
+};
+
+struct BatchSeqSpec {
+  int seq_id = 0;
+  int start_pos = 0;
+  int tok_off = 0;
+  int t_len = 0;
+  std::vector<int32_t> tokens;
+};
+
+struct BatchGraphKey {
+  int B = 0;
+  int T_total = 0;
+  bool capture_aux = false;
+  bool all_logits = false;
+  bool use_indexer = false;
+  int idx_max_keys = 0;
+  int vocab_v = 0;
+  std::vector<int> seq_ids;
+  std::vector<int> t_lens;
+  bool operator==(const BatchGraphKey& o) const = default;
+};
+
+class Ernie55Engine {
+ public:
+  explicit Ernie55Engine(EngineConfig cfg);
+
+  bool init();
+  const ErnieTokenizer& tokenizer() const { return tok_; }
+  const HrxContext& context() const { return *ctx_; }
+  const Ernie55Weights& weights() const { return weights_; }
+  Ernie55Scratchpad& scratch() { return scratch_; }
+  const Ernie55Scratchpad& scratch() const { return scratch_; }
+
+  // Verified Priority 1 + glue building blocks
+  void run_embed(const int32_t* token_ids, int T);
+  void run_mhc_broadcast(int T);
+  void run_mhc_proj_and_pre(const MhcWeights& hc, const HrxBuffer& norm_w,
+                            const HrxBuffer& res_in, int T);
+  void run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBuffer& res_in,
+                              const HrxBuffer& res_out, const MhcWeights& hc,
+                              const HrxBuffer& norm_w, int T);
+  void run_mhc_post_only(const HrxBuffer& sub_out, const HrxBuffer& res_in,
+                         const HrxBuffer& res_out, int T);
+  void run_mhc_head_contract(const HrxBuffer& res_in, const HrxBuffer& out_bf16, int T);
+  void run_mhc_head_contract_w(const HrxBuffer& res_in, const HrxBuffer& fn_f32,
+                               const HrxBuffer& base_f32, const HrxBuffer& scale_f32,
+                               const HrxBuffer& out_bf16, int T);
+
+  void run_htr_k5_linear_ref(const HtrLinearWeight& w, hrx_buffer_ref_t x_bf16,
+                             hrx_buffer_ref_t out_bf16, int T, bool add_out = false, int m_override = 0, int xt_slot = 0, bool pre_rotated = false, bool pre_rotated_i8 = false);
+  void run_htr_k5_linear(const HtrLinearWeight& w, const HrxBuffer& x_bf16,
+                         const HrxBuffer& out_bf16, int T, bool add_out = false, int m_override = 0, int xt_slot = 0, bool pre_rotated = false, bool pre_rotated_i8 = false);
+  void run_dense_mlp(int layer_idx, const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T);
+  void run_router(int layer_idx, const HrxBuffer& x_bf16, int T);
+  void run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16, int T);
+  void run_moe_block(int layer_idx, const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T);
+  void run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T, int fullbox_layer = -1);
+
+  void run_situ_and_mul(const HrxBuffer& gate, const HrxBuffer& up, const HrxBuffer& out, int n_elems);
+  void run_rmsnorm(const HrxBuffer& x, const HrxBuffer& w, const HrxBuffer& out, int T, int dim);
+  void run_argmax_logits(int T);
+  void run_lm_head_and_argmax(const HrxBuffer& res_in, int T);
+  void run_hca_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int T);
+  void run_hca_post_proj(int layer_idx, const HrxBuffer& attn_out_bf16, const HrxBuffer& out_bf16, int T);
+  void run_dsa_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int T);
+  void run_dsa_post_proj(int layer_idx, const HrxBuffer& attn_abs_bf16, const HrxBuffer& out_bf16, int T, bool fb_ogate = false);
+  void run_hca_post_proj_w(const HcaAttnWeights& hca, const HrxBuffer& attn_out_bf16, const HrxBuffer& out_bf16, int T, int fullbox_layer = -1);
+  void run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& lkv, int seq_id,
+                     const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T, int start_pos,
+                     bool force_decode_path = false, int hca_idx = -1, bool defer_c128 = false, int fullbox_layer = -1);
+  void run_hca_full(int layer_idx, int seq_id, const HrxBuffer& x_bf16, const HrxBuffer& out_bf16,
+                    int T, int start_pos, bool defer_c128 = false);
+  void run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_bf16, const HrxBuffer& out_bf16,
+                    int T, int start_pos, int idx_stride, bool use_indexer = false, int idx_max_keys = 0);
+  void commit_c128_tokens(int seq_id, int start_pos, int tok_off, int count);
+  void commit_c128_batch(const std::vector<BatchSeqSpec>& batch, const std::vector<int>& valid_lens);
+  void run_lm_head_last_token(const HrxBuffer& res_in, int T);
+
+  int32_t forward_step(int seq_id, const std::vector<int32_t>& token_ids, int start_pos);
+  // Block-128 Prefix-Cached prompt prefill (100% bit-exact!). Returns first predicted token & populates draft SWA KV if use_dspark.
+  int32_t prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark, int* out_prefix_hit = nullptr);
+  Ernie55PrefixCache& prefix_cache() { return prefix_cache_; }
+  int32_t forward_step_ex(int seq_id, const std::vector<int32_t>& token_ids, int start_pos,
+                          bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks = nullptr);
+  void precompute_draft_context_kv(int seq_id, int start_pos, int num_ctx, int aux_src_offset = 0);
+  void precompute_draft_anchor_kv(int seq_id, int n_anc);
+  void refresh_draft_anchor_comp_kv(int seq_id, int cur_pos, int K, int n_anc, int batch_slot = 0);
+  void run_dspark_draft(int seq_id, int32_t anchor_tok, int cur_pos, int K, std::vector<int32_t>& out_draft, bool allow_shortlist = true, bool run_markov_argmax = true);
+  // Exact T>0 probabilistic DSpark draft + optional confidence-based verify tail truncation.
+  void run_dspark_draft_prob(int seq_id, int32_t anchor_tok, int cur_pos, int K,
+                             const SamplingParams& sp, SamplerRng& rng,
+                             std::vector<int32_t>& out_draft,
+                             std::vector<std::vector<float>>& out_probs,
+                             int& out_k_eff);
+  void run_dspark_draft_step_logits_gpu(const std::vector<int32_t>& prev_toks,
+                                        int step, int K, int B,
+                                        std::vector<float>& out_logits_f32);
+  // Copy post-MultiMax target FP32 logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
+  void copy_target_logits_f32(int T, std::vector<float>& out_logits) const;
+  // Copy raw draft BF16 base logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
+  void copy_draft_base_logits_bf16(int T, std::vector<uint16_t>& out_logits) const;
+  const Ernie55DraftWeights& draft_weights() const { return draft_; }
+  const Ernie55Weights& target_weights() const { return weights_; }
+  void run_hca_layer_batch(const HcaAttnWeights& hca, const HcaLayerKv& lkv,
+                           const std::vector<BatchSeqSpec>& batch,
+                           const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T_total,
+                           int hca_idx = -1);
+  void run_dsa_full_batch(int layer_idx, const std::vector<BatchSeqSpec>& batch,
+                          const HrxBuffer& x_bf16, const HrxBuffer& out_bf16,
+                          int T_total, int idx_stride, bool use_indexer = false, int idx_max_keys = 0);
+  int last_prefill_chunk_len() const { return last_prefill_chunk_len_; }
+  void forward_batch_step(std::vector<BatchSeqSpec>& batch, bool capture_aux, bool all_logits,
+                          std::vector<int32_t>& out_toks);
+  void precompute_draft_context_kv_batch(const std::vector<BatchSeqSpec>& batch,
+                                         const std::vector<int>& valid_lens);
+  void run_dspark_draft_batch(const std::vector<int>& seq_ids,
+                              const std::vector<int32_t>& anchor_toks,
+                              const std::vector<int>& cur_pos, int K,
+                              std::vector<std::vector<int32_t>>& out_drafts,
+                              bool allow_shortlist = true, bool run_markov_argmax = true);
+  bool dspark_enabled() const { return cfg_.dspark_k > 0 && draft_.loaded && has_dspark_ops_; }
+  bool has_dspark_conf_head() const { return !draft_.conf_head_w.empty(); }
+  void compute_dspark_confidence_head(int B, int K, const int32_t* prev_toks,
+                                      std::vector<float>& out_conf) const;
+  void set_dspark_k(int k) { cfg_.dspark_k = k; }
+  void profile_decode_t1(int seq_id, int32_t token_id, int pos);
+  void profile_t(int T, int start_pos = 0);
+  void profile_layer1_subops(int T);
+  void profile_dsa_and_moe_hist(int T, int pos);
+  void test_fullbox_routed_l1_parity();
+  GenerationStats generate(const GenerationRequest& req, const TokenEmitFn& emit);
+
+  bool has_core_kernels() const {
+    return has_mhc_prod_ && has_k5_prod_ && has_moe_prod_ && has_hca_prod_ && has_dsa_prod_;
+  }
+
+ private:
+  bool try_load_module(const std::string& filename, HrxModule& out);
+
+  EngineConfig cfg_;
+  std::unique_ptr<HrxContext> ctx_;
+  ErnieTokenizer tok_;
+  Ernie55Weights weights_;
+  Ernie55DraftWeights draft_;
+  Ernie55KvCache kv_;
+  Ernie55Scratchpad scratch_;
+
+  HrxModule mod_basic_;
+  HrxModule mod_glue_;
+  HrxModule mod_attn_moe_;
+  HrxModule mod_misc_;
+  HrxModule mod_attn_helpers_;
+
+  HrxModule mod_mhc_prod_;
+  HrxModule mod_k5_prod_;
+  HrxModule mod_moe_prod_;
+  HrxModule mod_hca_prod_;
+  HrxModule mod_dsa_prod_;
+  HrxModule mod_dspark_ops_;
+  HrxModule mod_bf16_mt_;
+  HrxModule mod_moe_dedup_;
+  HrxModule mod_c128_idx_;
+  HrxModule mod_bf16_wmma_;
+  HrxModule mod_vha_wmma_;
+  HrxModule mod_mhc_prefill_;
+  HrxModule mod_p12_;
+  HrxModule mod_dsa_f16_;
+  HrxModule mod_hca_f16_p13_;
+  HrxModule mod_dsa_idx_p13_;
+  HrxModule mod_mhc_p14_;
+  HrxModule mod_p15a_;
+  HrxModule mod_p16_iu8_;
+  HrxModule mod_hca_p17_;
+  HrxModule mod_p18_woa8g_;
+  HrxModule mod_p19_dsa_;
+  HrxModule mod_p21_moe_;
+  HrxModule mod_p22_topk_;
+  HrxModule mod_p23_dsa_;
+  HrxModule mod_p27_idx_;
+  HrxModule mod_p28_moe_;
+  HrxModule mod_p29_dspark_;
+  HrxModule mod_p30_moe_;
+  HrxModule mod_hca_p31_;
+  HrxModule mod_p33_moe_;
+  HrxModule mod_p35_idx_;
+  bool has_mhc_prod_ = false;
+  bool has_k5_prod_ = false;
+  bool has_moe_prod_ = false;
+  bool has_hca_prod_ = false;
+  bool has_dsa_prod_ = false;
+  bool has_dspark_ops_ = false;
+  bool has_bf16_mt_ = false;
+  bool has_moe_dedup_ = false;
+  bool has_c128_idx_ = false;
+  bool has_bf16_wmma_ = false;
+  bool has_vha_wmma_ = false;
+  bool has_mhc_prefill_ = false;
+  bool has_p12_ = false;
+  bool has_dsa_f16_ = false;
+  bool has_hca_f16_p13_ = false;
+  bool has_dsa_idx_p13_ = false;
+  bool has_mhc_p14_ = false;
+  bool has_p15a_ = false;
+  bool has_p16_iu8_ = false;
+  bool has_hca_p17_ = false;
+  bool has_p18_woa8g_ = false;
+  bool has_p19_dsa_ = false;
+  bool has_p21_moe_ = false;
+  bool has_p22_topk_ = false;
+  bool has_p23_dsa_ = false;
+  bool has_p27_idx_ = false;
+  bool has_p28_moe_ = false;
+  bool has_p29_dspark_ = false;
+  bool has_p30_moe_ = false;
+  bool has_hca_p31_ = false;
+  bool has_p33_moe_ = false;
+  bool has_p35_idx_ = false;
+  int hca_layer_ord_[Ernie55Config::NUM_LAYERS]{};
+  std::vector<int> hca_layer_ids_;
+  int last_prefill_chunk_len_ = 0;
+  std::vector<int> draft_anchor_len_;
+  HrxGraph decode_graph_t1_;
+  bool decode_graph_ready_ = false;
+  bool decode_graph_idx_ = false;
+  int decode_graph_mk_ = 0;
+  struct VerifyGraphKey {
+    int T = 0;
+    bool use_indexer = false;
+    int idx_max_keys = 0;
+    bool operator==(const VerifyGraphKey& o) const = default;
+  };
+  struct VerifyGraphEntry {
+    VerifyGraphKey key;
+    std::unique_ptr<HrxGraph> graph;
+  };
+  static constexpr size_t MAX_CACHED_VERIFY_GRAPHS = 12;
+  std::vector<VerifyGraphEntry> verify_graph_cache_;
+  struct DraftGraphSlot {
+    HrxGraph graph;
+    int K = 0;
+    int V = 0;
+    bool argmax = true;
+  };
+  DraftGraphSlot draft_graphs_[2];  // 2-slot cache: [0]=shortlist(65536), [1]=full(201216)
+  Ernie55PrefixCache prefix_cache_{0};
+  struct BatchGraphEntry {
+    BatchGraphKey key;
+    std::unique_ptr<HrxGraph> graph;
+  };
+  static constexpr size_t MAX_CACHED_BATCH_GRAPHS = 16;
+  std::vector<BatchGraphEntry> batch_verify_cache_;
+  std::vector<BatchGraphEntry> batch_draft_cache_;
+  std::unique_ptr<FullBoxSharedExpert> fullbox_sh_;
+  std::unique_ptr<FullBoxAttnOffload> fullbox_attn_;
+  std::unique_ptr<FullBoxRoutedMoE> fullbox_routed_;
+};
+
+}  // namespace htr

@@ -1,0 +1,6 @@
+build/
+*.o
+*.hsaco
+*.log
+__pycache__/
+.vscode/

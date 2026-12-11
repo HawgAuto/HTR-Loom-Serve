@@ -1,0 +1,64 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
+
+#include "ernie55_engine.hpp"
+#include "dual_sam.hpp"
+
+namespace htr {
+
+// Continuous-batching B=1..8 scheduler with dynamic DSpark K tiers:
+//   B == 1 -> K = min(cfg_k, 5)
+//   B == 2 -> K = min(cfg_k, 3)
+//   B >= 3 -> K = min(cfg_k, 2)
+class Ernie55Scheduler {
+ public:
+  explicit Ernie55Scheduler(Ernie55Engine& engine, int max_seqs = 8);
+  ~Ernie55Scheduler();
+
+  void start();
+  void stop();
+
+  // Thread-safe GenerationFn target for OpenAiHttpServer (blocks caller until completion, streaming via emit).
+  GenerationStats generate(const GenerationRequest& req, const TokenEmitFn& emit);
+
+ private:
+  struct Job {
+    GenerationRequest req;
+    TokenEmitFn emit;
+    GenerationStats stats;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    int seq_id = -1;
+    int cur_pos = 0;
+    int32_t next_tok = 0;
+    SamplingParams sp;
+    SamplerRng rng{0};
+    bool is_prob() const { return sp.temperature > 1e-6f; }
+    std::chrono::steady_clock::time_point t_decode_start;
+    std::unique_ptr<SuffixDraftMatcher> sam;
+    int sam_cooldown = 0;
+    int hi_cooldown = 0;
+  };
+
+  void worker_loop();
+  void finish_job(const std::shared_ptr<Job>& job, const char* reason);
+  bool emit_token(const std::shared_ptr<Job>& job, int32_t tok);
+
+  Ernie55Engine& eng_;
+  int max_seqs_ = 8;
+  std::atomic<bool> running_{false};
+  std::thread worker_;
+  std::mutex q_mu_;
+  std::condition_variable q_cv_;
+  std::queue<std::shared_ptr<Job>> pending_;
+};
+
+}  // namespace htr

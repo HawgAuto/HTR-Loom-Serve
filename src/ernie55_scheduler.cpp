@@ -1,0 +1,542 @@
+#include "ernie55_scheduler.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+namespace htr {
+
+Ernie55Scheduler::Ernie55Scheduler(Ernie55Engine& engine, int max_seqs)
+    : eng_(engine), max_seqs_(std::max(1, max_seqs)) {}
+
+Ernie55Scheduler::~Ernie55Scheduler() { stop(); }
+
+void Ernie55Scheduler::start() {
+  if (running_.exchange(true)) return;
+  worker_ = std::thread(&Ernie55Scheduler::worker_loop, this);
+}
+
+void Ernie55Scheduler::stop() {
+  if (!running_.exchange(false)) return;
+  q_cv_.notify_all();
+  if (worker_.joinable()) worker_.join();
+}
+
+GenerationStats Ernie55Scheduler::generate(const GenerationRequest& req, const TokenEmitFn& emit) {
+  auto job = std::make_shared<Job>();
+  job->req = req;
+  job->emit = emit;
+  job->stats.prompt_tokens = static_cast<int>(req.prompt_ids.size());
+  job->sp.temperature = req.temperature;
+  job->sp.top_p = req.top_p;
+  job->sp.top_k = req.top_k;
+  job->sp.seed = req.seed;
+  static const float env_conf_trunc = std::getenv("HTR_DSPARK_CONF_TRUNC")
+                                          ? static_cast<float>(std::atof(std::getenv("HTR_DSPARK_CONF_TRUNC")))
+                                          : 0.0f;
+  job->sp.conf_trunc_thresh = (req.conf_trunc_thresh > 0.0f) ? req.conf_trunc_thresh : env_conf_trunc;
+  job->rng = SamplerRng(req.seed);
+  {
+    std::lock_guard<std::mutex> lk(q_mu_);
+    pending_.push(job);
+  }
+  q_cv_.notify_one();
+
+  std::unique_lock<std::mutex> lk(job->mu);
+  job->cv.wait(lk, [&]() { return job->done; });
+  return job->stats;
+}
+
+void Ernie55Scheduler::finish_job(const std::shared_ptr<Job>& job, const char* reason) {
+  auto t_end = std::chrono::steady_clock::now();
+  job->stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - job->t_decode_start).count();
+  job->stats.finish_reason = reason;
+  {
+    std::lock_guard<std::mutex> lk(job->mu);
+    job->done = true;
+  }
+  job->cv.notify_one();
+}
+
+bool Ernie55Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) {
+  if (tok == eng_.tokenizer().eos_id() || tok == eng_.tokenizer().im_end_id()) {
+    finish_job(job, "stop");
+    return false;
+  }
+  if (!job->emit(tok)) {
+    finish_job(job, "abort");
+    return false;
+  }
+  ++job->stats.completion_tokens;
+  if (job->stats.completion_tokens >= job->req.max_tokens) {
+    finish_job(job, "length");
+    return false;
+  }
+  return true;
+}
+
+void Ernie55Scheduler::worker_loop() {
+  constexpr int V = Ernie55Config::VOCAB_SIZE;
+  std::vector<int> free_seqs;
+  for (int i = max_seqs_ - 1; i >= 0; --i) free_seqs.push_back(i);
+  std::vector<std::shared_ptr<Job>> active;
+  int batch_steps = 0, batch_acc_sum = 0, batch_req_sum = 0;
+  double batch_draft_ms = 0, batch_verify_ms = 0, batch_ctx_ms = 0;
+
+  while (true) {
+    // 1) Admit pending requests into free seq_id slots
+    {
+      std::unique_lock<std::mutex> lk(q_mu_);
+      if (active.empty()) {
+        q_cv_.wait(lk, [&]() { return !pending_.empty() || !running_.load(); });
+      }
+      if (!running_.load() && active.empty() && pending_.empty()) break;
+      while (!pending_.empty() && !free_seqs.empty()) {
+        auto job = pending_.front();
+        pending_.pop();
+        job->seq_id = free_seqs.back();
+        free_seqs.pop_back();
+        lk.unlock();
+
+        // Prefill this newly admitted sequence
+        const bool use_ds = eng_.dspark_enabled() && (job->req.max_tokens > 1);
+        auto t0 = std::chrono::steady_clock::now();
+        int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds);
+        if (job->is_prob()) {
+          std::vector<float> p_logits, p_probs;
+          eng_.copy_target_logits_f32(1, p_logits);
+          (void)compute_filtered_probs(p_logits.data(), V, job->sp, p_probs);
+          first_tok = sample_from_probs(p_probs.data(), V, job->rng);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        job->t_decode_start = t1;
+        job->cur_pos = job->stats.prompt_tokens;
+        job->next_tok = first_tok;
+        if (!std::getenv("HTR_DUAL_SAM") || std::atoi(std::getenv("HTR_DUAL_SAM")) != 0) {
+          job->sam = std::make_unique<SuffixDraftMatcher>();
+          job->sam->push_many(job->req.prompt_ids.data(), job->req.prompt_ids.size());
+          job->sam->push(first_tok);
+        }
+        {
+          const int n_chk = std::min(32, static_cast<int>(job->req.prompt_ids.size()));
+          for (int i = static_cast<int>(job->req.prompt_ids.size()) - n_chk; i < static_cast<int>(job->req.prompt_ids.size()); ++i) {
+            if (job->req.prompt_ids[i] >= 65536) { job->hi_cooldown = 32; break; }
+          }
+          if (first_tok >= 65536) job->hi_cooldown = 32;
+        }
+
+        if (emit_token(job, first_tok)) {
+          active.push_back(job);
+        } else {
+          free_seqs.push_back(job->seq_id);
+        }
+
+        lk.lock();
+      }
+    }
+
+    if (active.empty()) continue;
+
+    const int B = static_cast<int>(active.size());
+    const bool use_ds = eng_.dspark_enabled();
+    int K = 0;
+    if (use_ds) {
+      static const int k_b2 = std::getenv("HTR_K_B2") ? std::atoi(std::getenv("HTR_K_B2")) : 3;
+      static const int k_b4 = std::getenv("HTR_K_B4") ? std::atoi(std::getenv("HTR_K_B4")) : 2;
+      static const int k_b8 = std::getenv("HTR_K_B8") ? std::atoi(std::getenv("HTR_K_B8")) : 2;
+      if (B == 1) K = 5;
+      else if (B <= 2) K = k_b2;
+      else if (B <= 4) K = k_b4;
+      else K = k_b8;
+    }
+
+    // 2) Single-sequence fast path (uses HrxGraph when seq_id == 0!)
+    if (B == 1 && active[0]->seq_id == 0) {
+      auto& job = active[0];
+      if (K == 0) {
+        int32_t tok = eng_.forward_step(0, {job->next_tok}, job->cur_pos++);
+        if (job->is_prob()) {
+          std::vector<float> p_logits, p_probs;
+          eng_.copy_target_logits_f32(1, p_logits);
+          (void)compute_filtered_probs(p_logits.data(), V, job->sp, p_probs);
+          tok = sample_from_probs(p_probs.data(), V, job->rng);
+        }
+        job->next_tok = tok;
+        if (!emit_token(job, tok)) {
+          free_seqs.push_back(job->seq_id);
+          active.clear();
+        }
+      } else if (!job->is_prob()) {
+        std::vector<int32_t> draft_toks, target_pred;
+        int k_eff = K;
+        bool used_sam = false;
+        static const int sam_min_m = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
+        if (job->sam && job->sam_cooldown == 0) {
+          int n_sam = job->sam->propose(K, sam_min_m, draft_toks);
+          if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
+        }
+        if (!used_sam) {
+          eng_.run_dspark_draft(0, job->next_tok, job->cur_pos, K, draft_toks, /*allow_shortlist=*/(job->hi_cooldown == 0));
+          static const float b1_conf_tau = []() {
+            const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU");
+            return ev ? std::strtof(ev, nullptr) : 0.35f;
+          }();
+          static const int b1_conf_min_k = []() {
+            const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
+            return ev ? std::max(0, std::atoi(ev)) : 0;
+          }();
+          if (b1_conf_tau > 0.0f && eng_.has_dspark_conf_head()) {
+            std::vector<int32_t> prev_toks(K);
+            prev_toks[0] = job->next_tok;
+            for (int i = 1; i < K; ++i) prev_toks[i] = draft_toks[i - 1];
+            std::vector<float> confs;
+            eng_.compute_dspark_confidence_head(1, K, prev_toks.data(), confs);
+            for (int i = b1_conf_min_k; i < K; ++i) {
+              if (confs[i] < b1_conf_tau) { k_eff = i; break; }
+            }
+          }
+        }
+        std::vector<int32_t> vin(k_eff + 1);
+        vin[0] = job->next_tok;
+        for (int i = 0; i < k_eff; ++i) vin[i + 1] = draft_toks[i];
+        eng_.forward_step_ex(0, vin, job->cur_pos, true, true, &target_pred);
+        int n_acc = 0;
+        while (n_acc < k_eff && target_pred[n_acc] == draft_toks[n_acc]) ++n_acc;
+        int32_t bonus = target_pred[n_acc];
+        if (job->sam) {
+          for (int i = 0; i < n_acc; ++i) job->sam->push(draft_toks[i]);
+          job->sam->push(bonus);
+          if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
+          else if (job->sam_cooldown > 0) --job->sam_cooldown;
+        }
+        if (bonus >= 65536) job->hi_cooldown = 32;
+        else if (job->hi_cooldown > 0) job->hi_cooldown = std::max(0, job->hi_cooldown - (n_acc + 1));
+        bool alive = true;
+        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, draft_toks[i]);
+        if (alive) alive = emit_token(job, bonus);
+        if (alive) {
+          eng_.commit_c128_tokens(0, job->cur_pos, 0, n_acc + 1);
+          eng_.precompute_draft_context_kv(0, job->cur_pos, n_acc + 1, 0);
+          // Disjoint draft_ctx_{pos,slots} buffers + same in-order stream -> no sync before next draft_graph!
+          job->cur_pos += (n_acc + 1);
+          job->next_tok = bonus;
+        } else {
+          free_seqs.push_back(job->seq_id);
+          active.clear();
+        }
+      } else {
+        // Exact T > 0 probabilistic rejection sampling + optional confidence-based verify truncation
+        std::vector<int32_t> draft_toks, target_pred;
+        std::vector<std::vector<float>> draft_probs;
+        int k_eff = 0;
+        bool used_sam = false;
+        static const int sam_min_mp = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
+        if (job->sam && job->sam_cooldown == 0) {
+          int n_sam = job->sam->propose(K, sam_min_mp, draft_toks);
+          if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
+        }
+        if (!used_sam) {
+          eng_.run_dspark_draft_prob(0, job->next_tok, job->cur_pos, K, job->sp, job->rng,
+                                     draft_toks, draft_probs, k_eff);
+        }
+        std::vector<int32_t> vin(k_eff + 1);
+        vin[0] = job->next_tok;
+        for (int i = 0; i < k_eff; ++i) vin[i + 1] = draft_toks[i];
+        eng_.forward_step_ex(0, vin, job->cur_pos, true, true, &target_pred);
+
+        std::vector<float> t_logits, t_probs;
+        eng_.copy_target_logits_f32(k_eff + 1, t_logits);
+
+        int n_acc = 0;
+        int32_t bonus = 0;
+        bool rejected = false;
+        for (int i = 0; i < k_eff; ++i) {
+          (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, t_probs);
+          const int32_t x = draft_toks[i];
+          const float px = t_probs[x];
+          if (used_sam) {
+            if (job->rng.next_f32() < px) {
+              ++n_acc;
+            } else {
+              t_probs[x] = 0.0f;
+              float sum = 0.0f;
+              for (int v = 0; v < V; ++v) sum += t_probs[v];
+              if (sum > 0.0f) {
+                float inv = 1.0f / sum;
+                for (int v = 0; v < V; ++v) t_probs[v] *= inv;
+                bonus = sample_from_probs(t_probs.data(), V, job->rng);
+              } else {
+                bonus = x;
+              }
+              rejected = true;
+              break;
+            }
+          } else {
+            const float qx = draft_probs[i][x];
+            const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
+            if (job->rng.next_f32() < acc_p) {
+              ++n_acc;
+            } else {
+              bonus = sample_residual_probs(t_probs.data(), draft_probs[i].data(), V, job->rng);
+              rejected = true;
+              break;
+            }
+          }
+        }
+        if (!rejected) {
+          (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, t_probs);
+          bonus = sample_from_probs(t_probs.data(), V, job->rng);
+        }
+
+        if (job->sam) {
+          for (int i = 0; i < n_acc; ++i) job->sam->push(draft_toks[i]);
+          job->sam->push(bonus);
+          if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
+          else if (job->sam_cooldown > 0) --job->sam_cooldown;
+        }
+        bool alive = true;
+        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, draft_toks[i]);
+        if (alive) alive = emit_token(job, bonus);
+        if (alive) {
+          eng_.commit_c128_tokens(0, job->cur_pos, 0, n_acc + 1);
+          eng_.precompute_draft_context_kv(0, job->cur_pos, n_acc + 1, 0);
+          job->cur_pos += (n_acc + 1);
+          job->next_tok = bonus;
+        } else {
+          free_seqs.push_back(job->seq_id);
+          active.clear();
+        }
+      }
+      if (active.empty() && batch_steps > 0) {
+        std::printf("  [BATCH-DSpark] steps=%d mean_acc=%.2f (+1=%.2f) | draft=%.1f ms verify=%.1f ms ctx=%.1f ms\n",
+                    batch_steps, double(batch_acc_sum) / std::max(1, batch_req_sum),
+                    1.0 + double(batch_acc_sum) / std::max(1, batch_req_sum),
+                    batch_draft_ms / batch_steps, batch_verify_ms / batch_steps, batch_ctx_ms / batch_steps);
+        batch_steps = batch_acc_sum = batch_req_sum = 0;
+        batch_draft_ms = batch_verify_ms = batch_ctx_ms = 0;
+      }
+      continue;
+    }
+
+    // 3) Multi-sequence continuous batch step (B >= 2, or B==1 on seq_id > 0)
+    bool any_prob = false;
+    for (int b = 0; b < B; ++b) {
+      if (active[b]->is_prob()) { any_prob = true; break; }
+    }
+
+    if (K == 0) {
+      std::vector<BatchSeqSpec> batch(B);
+      for (int b = 0; b < B; ++b) {
+        batch[b].seq_id = active[b]->seq_id;
+        batch[b].start_pos = active[b]->cur_pos;
+        batch[b].tokens = {active[b]->next_tok};
+      }
+      std::vector<int32_t> out_toks;
+      eng_.forward_batch_step(batch, false, true, out_toks);
+      if (any_prob) {
+        std::vector<float> t_logits, t_probs;
+        eng_.copy_target_logits_f32(B, t_logits);
+        for (int b = 0; b < B; ++b) {
+          if (active[b]->is_prob()) {
+            (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(batch[b].tok_off) * V,
+                                         V, active[b]->sp, t_probs);
+            out_toks[batch[b].tok_off] = sample_from_probs(t_probs.data(), V, active[b]->rng);
+          }
+        }
+      }
+      std::vector<int> ones(B, 1);
+      eng_.commit_c128_batch(batch, ones);
+      std::vector<std::shared_ptr<Job>> next_active;
+      for (int b = 0; b < B; ++b) {
+        int32_t tok = out_toks[batch[b].tok_off];
+        active[b]->cur_pos += 1;
+        active[b]->next_tok = tok;
+        if (emit_token(active[b], tok)) next_active.push_back(active[b]);
+        else free_seqs.push_back(active[b]->seq_id);
+      }
+      active.swap(next_active);
+    } else {
+      std::vector<int> sids(B), cpos(B);
+      std::vector<int32_t> anchors(B);
+      for (int b = 0; b < B; ++b) {
+        sids[b] = active[b]->seq_id;
+        cpos[b] = active[b]->cur_pos;
+        anchors[b] = active[b]->next_tok;
+      }
+      std::vector<std::vector<int32_t>> drafts;
+      std::vector<std::vector<std::vector<float>>> batch_draft_probs;
+      std::vector<int> k_effs(B, K);
+
+      auto bt0 = std::chrono::steady_clock::now();
+      eng_.run_dspark_draft_batch(sids, anchors, cpos, K, drafts, /*allow_shortlist=*/!any_prob, /*run_markov_argmax=*/!any_prob);
+      if (any_prob) {
+        // Batched GPU Markov+MultiMax F32 logits (~0.3 ms/step for all B sequences!) + fast O(V) CPU sampling!
+        batch_draft_probs.resize(B);
+        std::vector<int32_t> prev_vec(B);
+        std::vector<bool> seq_done(B, false);
+        for (int b = 0; b < B; ++b) {
+          prev_vec[b] = anchors[b];
+          drafts[b].clear();
+          batch_draft_probs[b].clear();
+          drafts[b].reserve(K);
+          if (active[b]->is_prob()) batch_draft_probs[b].reserve(K);
+        }
+        std::vector<float> step_logits;
+        for (int i = 0; i < K; ++i) {
+          bool any_alive = false;
+          for (int b = 0; b < B; ++b) if (!seq_done[b]) { any_alive = true; break; }
+          if (!any_alive) break;
+          eng_.run_dspark_draft_step_logits_gpu(prev_vec, i, K, B, step_logits);
+          for (int b = 0; b < B; ++b) {
+            if (seq_done[b]) continue;
+            const float* row = step_logits.data() + static_cast<size_t>(b) * V;
+            if (!active[b]->is_prob()) {
+              int32_t best_id = 0;
+              float best_v = row[0];
+              for (int v = 1; v < V; ++v) {
+                if (row[v] > best_v) { best_v = row[v]; best_id = v; }
+              }
+              drafts[b].push_back(best_id);
+              prev_vec[b] = best_id;
+            } else {
+              std::vector<float> q_probs;
+              (void)compute_filtered_probs(row, V, active[b]->sp, q_probs);
+              int32_t tok = sample_from_probs(q_probs.data(), V, active[b]->rng);
+              float tok_conf = q_probs[tok];
+              drafts[b].push_back(tok);
+              batch_draft_probs[b].push_back(std::move(q_probs));
+              prev_vec[b] = tok;
+              if (active[b]->sp.conf_trunc_thresh > 0.0f && (i + 1) < K &&
+                  tok_conf < active[b]->sp.conf_trunc_thresh) {
+                seq_done[b] = true;
+              }
+            }
+          }
+        }
+        for (int b = 0; b < B; ++b) {
+          k_effs[b] = static_cast<int>(drafts[b].size());
+        }
+      }
+      // Trained DSparkConfidenceHead per-sequence truncation (works on BOTH T=0 greedy AND T>0 prob!)
+      const float conf_head_tau = []() {
+        const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU");
+        return ev ? std::strtof(ev, nullptr) : 0.35f;
+      }();
+      const int conf_min_k = []() {
+        const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
+        return ev ? std::max(0, std::atoi(ev)) : 0;
+      }();
+      if (conf_head_tau > 0.0f && eng_.has_dspark_conf_head()) {
+        std::vector<int32_t> prev_all(static_cast<size_t>(B) * K, 0);
+        for (int b = 0; b < B; ++b) {
+          prev_all[static_cast<size_t>(b) * K + 0] = anchors[b];
+          for (int i = 1; i < K; ++i) {
+            prev_all[static_cast<size_t>(b) * K + i] = (i - 1 < k_effs[b]) ? drafts[b][i - 1] : 0;
+          }
+        }
+        std::vector<float> confs;
+        eng_.compute_dspark_confidence_head(B, K, prev_all.data(), confs);
+        // Compute mean confidence at each draft position i across the batch -> uniform k_eff_batch
+        // so HrxGraph cache has ONLY K+1 entries (ZERO graph thrashing!) and 100% uniform batch shapes!
+        int k_min_cur = K;
+        for (int b = 0; b < B; ++b) k_min_cur = std::min(k_min_cur, k_effs[b]);
+        int k_uniform = k_min_cur;
+        for (int i = conf_min_k; i < k_min_cur; ++i) {
+          float sum_c = 0.0f;
+          for (int b = 0; b < B; ++b) sum_c += confs[static_cast<size_t>(b) * K + i];
+          if (sum_c / float(B) < conf_head_tau) { k_uniform = i; break; }
+        }
+        for (int b = 0; b < B; ++b) k_effs[b] = k_uniform;
+      }
+      auto bt1 = std::chrono::steady_clock::now();
+      batch_draft_ms += std::chrono::duration<double, std::milli>(bt1 - bt0).count();
+
+      std::vector<BatchSeqSpec> vbatch(B);
+      int T_total = 0;
+      for (int b = 0; b < B; ++b) {
+        vbatch[b].seq_id = sids[b];
+        vbatch[b].start_pos = cpos[b];
+        vbatch[b].tokens.resize(k_effs[b] + 1);
+        vbatch[b].tokens[0] = anchors[b];
+        for (int i = 0; i < k_effs[b]; ++i) vbatch[b].tokens[i + 1] = drafts[b][i];
+        T_total += (k_effs[b] + 1);
+      }
+      std::vector<int32_t> out_toks;
+      auto bv0 = std::chrono::steady_clock::now();
+      eng_.forward_batch_step(vbatch, true, true, out_toks);
+      auto bv1 = std::chrono::steady_clock::now();
+      batch_verify_ms += std::chrono::duration<double, std::milli>(bv1 - bv0).count();
+
+      std::vector<float> t_logits, t_probs;
+      if (any_prob) {
+        eng_.copy_target_logits_f32(T_total, t_logits);
+      }
+
+      std::vector<int> valid_lens(B, 0);
+      std::vector<std::shared_ptr<Job>> next_active;
+      for (int b = 0; b < B; ++b) {
+        const int off = vbatch[b].tok_off;
+        const int kb = k_effs[b];
+        int n_acc = 0;
+        int32_t bonus = 0;
+        if (!active[b]->is_prob()) {
+          while (n_acc < kb && out_toks[off + n_acc] == drafts[b][n_acc]) ++n_acc;
+          bonus = out_toks[off + n_acc];
+        } else {
+          bool rejected = false;
+          for (int i = 0; i < kb; ++i) {
+            (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(off + i) * V,
+                                         V, active[b]->sp, t_probs);
+            const int32_t x = drafts[b][i];
+            const float px = t_probs[x];
+            const float qx = batch_draft_probs[b][i][x];
+            const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
+            if (active[b]->rng.next_f32() < acc_p) {
+              ++n_acc;
+            } else {
+              bonus = sample_residual_probs(t_probs.data(), batch_draft_probs[b][i].data(), V, active[b]->rng);
+              rejected = true;
+              break;
+            }
+          }
+          if (!rejected) {
+            (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(off + kb) * V,
+                                         V, active[b]->sp, t_probs);
+            bonus = sample_from_probs(t_probs.data(), V, active[b]->rng);
+          }
+        }
+        batch_acc_sum += n_acc; ++batch_req_sum;
+        bool alive = true;
+        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(active[b], drafts[b][i]);
+        if (alive) alive = emit_token(active[b], bonus);
+        if (alive) {
+          valid_lens[b] = n_acc + 1;
+          active[b]->cur_pos += (n_acc + 1);
+          active[b]->next_tok = bonus;
+          next_active.push_back(active[b]);
+        } else {
+          valid_lens[b] = 0;
+          free_seqs.push_back(active[b]->seq_id);
+        }
+      }
+      ++batch_steps;
+      if (!next_active.empty()) {
+        auto bc0 = std::chrono::steady_clock::now();
+        eng_.commit_c128_batch(vbatch, valid_lens);
+        eng_.precompute_draft_context_kv_batch(vbatch, valid_lens);
+        batch_ctx_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bc0).count();
+      } else if (batch_steps > 0) {
+        std::printf("  [BATCH-DSpark] steps=%d mean_acc=%.2f (+1=%.2f) | draft=%.1f ms verify=%.1f ms ctx=%.1f ms\n",
+                    batch_steps, double(batch_acc_sum) / std::max(1, batch_req_sum),
+                    1.0 + double(batch_acc_sum) / std::max(1, batch_req_sum),
+                    batch_draft_ms / batch_steps, batch_verify_ms / batch_steps, batch_ctx_ms / batch_steps);
+        batch_steps = batch_acc_sum = batch_req_sum = 0;
+        batch_draft_ms = batch_verify_ms = batch_ctx_ms = 0;
+      }
+      active.swap(next_active);
+    }
+  }
+}
+
+}  // namespace htr

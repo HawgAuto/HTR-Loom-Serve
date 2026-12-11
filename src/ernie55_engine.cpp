@@ -1,0 +1,4833 @@
+#include "ernie55_engine.hpp"
+#include "dual_sam.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+
+namespace htr {
+
+namespace {
+inline uint32_t f32_bits(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  return u;
+}
+}  // namespace
+
+Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int max_seq_len) {
+  Ernie55Scratchpad s;
+  s.max_tokens = T;
+  auto alloc = [&](size_t bytes, bool host = false) {
+    s.total_bytes += bytes;
+    return ctx.alloc_buffer(bytes, host, false);
+  };
+  s.tok_ids       = alloc(size_t(T) * 4, true);
+  s.positions     = alloc(size_t(T) * 4, true);
+  s.x_bf16        = alloc(size_t(T) * 4096 * 2, true);
+  s.res_a         = alloc(size_t(T) * 4 * 4096 * 2, true);
+  s.res_b         = alloc(size_t(T) * 4 * 4096 * 2, true);
+  s.ss_buf        = alloc(size_t(T) * 4, true);
+  s.mhc_part      = alloc(size_t(T) * 32 * 25 * 4, false);
+  s.post_mix      = alloc(size_t(T) * 4 * 4, true);
+  s.comb_mix      = alloc(size_t(T) * 16 * 4, true);
+  s.layer_in      = alloc(size_t(T) * 4096 * 2, true);
+  s.sub_out       = alloc(size_t(T) * 4096 * 2, true);
+  s.xt_f16        = alloc(size_t(T) * 16384 * 2, false);  // max N_in = dsa.o_proj (16384)!
+  s.xt_ascale     = alloc(size_t(T) * 8 * 4, false);
+  s.xt_abias      = alloc(size_t(T) * 8 * 4, false);
+  for (int i = 0; i < 3; ++i) s.xt_f16_dec[i] = alloc(size_t(std::min(T, 64)) * 16384 * 2, false);
+  s.q_c           = alloc(size_t(T) * 1024 * 2, false);
+  s.q_full        = alloc(size_t(T) * 32768 * 2, false);
+  s.kv_c          = alloc(size_t(T) * 576 * 2, false);
+  s.attn_out      = alloc(size_t(T) * 32768 * 2, false);
+  s.vha_out       = alloc(size_t(T) * 32768 * 2, false);
+  s.o_gate        = alloc(size_t(T) * 16384 * 2, false);
+  s.wo_a          = alloc(size_t(T) * 8192 * 2, false);
+  s.wo_a_in_t     = alloc(size_t(std::min(T, 64)) * 8 * 4096 * 2, false);  // repack_b128 aliases attn_out!
+  s.wo_a_out_t    = alloc(size_t(std::min(T, 64)) * 8 * 1024 * 2, false);
+  s.dsa_q_nope    = alloc(size_t(T) * 64 * 192 * 2, false);
+  s.dsa_q_pe      = alloc(size_t(T) * 64 * 64 * 2, false);
+  s.dsa_q_abs_np  = alloc(4096, false);  // aliases attn_out
+  s.dsa_q_abs_f16 = alloc(size_t(T) * 64 * 576 * 2, false);
+  s.dsa_attn_abs  = alloc(4096, false);  // aliases vha_out
+  s.dsa_kv_norm   = alloc(size_t(T) * 512 * 2, false);
+  s.dsa_k_pe      = alloc(size_t(T) * 64 * 2, false);
+  s.swa_slots     = alloc(size_t(T) * 4, true);
+  s.swa_beg       = alloc(size_t(T) * 4, true);
+  s.swa_len       = alloc(size_t(T) * 4, true);
+  s.comp_len      = alloc(size_t(T) * 4, true);
+  s.seq_ids       = alloc(size_t(T) * 4, true);
+  s.dsa_slots     = alloc(size_t(T) * 4, true);
+  s.dsa_lens      = alloc(size_t(T) * 4, true);
+  s.max_seq_len_alloc = max_seq_len;
+  s.dsa_idx         = alloc(size_t(T) * DSA_IDX_STRIDE * 4, true);
+  s.comp_kv_in      = alloc(size_t(T) * 512 * 2, false);
+  s.comp_gate_in    = alloc(size_t(T) * 512 * 2, false);
+  s.comp_out        = alloc(size_t(T) * 512 * 2, false);
+  s.comp_prefill_slots = alloc(size_t(T / 128 + 8) * 4, true);
+  s.comp_emit_slots = alloc(size_t(T) * 4, true);
+  s.c128_kv_save    = alloc(size_t(37) * C128_MAX_SAVE_T * 512 * 2, false);
+  s.c128_gate_save  = alloc(size_t(37) * C128_MAX_SAVE_T * 512 * 2, false);
+  s.c128_b_seq      = alloc(64ULL * 4ULL, true);
+  s.c128_b_pos      = alloc(64ULL * 4ULL, true);
+  s.c128_b_off      = alloc(64ULL * 4ULL, true);
+  s.c128_b_cnt      = alloc(64ULL * 4ULL, true);
+  s.c128_tok_seq    = alloc(size_t(C128_MAX_SAVE_T) * 4ULL, true);
+  s.draft_ctx_pos   = alloc(512ULL * 4ULL, true);
+  s.draft_ctx_slots = alloc(512ULL * 4ULL, true);
+  s.draft_ctx_seq   = alloc(256ULL * 4ULL, true);
+  s.idx_q           = alloc(size_t(T) * 64 * 128 * 2, false);
+  s.idx_k           = alloc(size_t(T) * 128 * 2, false);
+  s.idx_w           = alloc(size_t(T) * 64 * 2, false);
+  s.idx_fi_gates    = alloc(size_t(T) * 64 * 2, false);
+  s.idx_head_ids    = alloc(size_t(T) * 8 * 4, false);
+  s.idx_w_sel       = alloc(size_t(T) * 8 * 4, false);
+  s.idx_key_lens    = alloc(size_t(T) * 4, true);
+  s.idx_scores      = alloc(size_t(std::min(T, IDX_SCORE_TILE)) * size_t(max_seq_len) * 4, false);
+  const int T_dec = std::min(T, 64);
+  s.attn_part_o   = alloc(size_t(T_dec) * 64 * 4 * 512 * 4, false);
+  s.attn_part_m   = alloc(size_t(T_dec) * 64 * 4 * 4, false);
+  s.attn_part_l   = alloc(size_t(T_dec) * 64 * 4 * 4, false);
+  s.mlp_g         = alloc(size_t(T) * 14336 * 2, false);
+  s.mlp_u         = alloc(size_t(T) * 14336 * 2, false);
+  s.mlp_act       = alloc(size_t(T) * 14336 * 2, false);
+  s.router_logits = alloc(size_t(T) * 1024 * 4, false);
+  s.topk_ids      = alloc(size_t(T) * 10 * 4, true);
+  s.topk_w        = alloc(size_t(T) * 10 * 4, true);
+  s.moe_lat       = alloc(size_t(T) * 2048 * 2, false);
+  s.moe_w1_out    = alloc(4096, false);  // aliases attn_out
+  s.moe_w3_out    = alloc(4096, false);  // aliases vha_out
+  s.moe_act       = alloc(4096, false);  // aliases attn_out (in-place situ)
+  s.moe_w2_out    = alloc(4096, false);  // aliases vha_out
+  s.moe_red       = alloc(size_t(T) * 2048 * 2, false);
+  s.moe_normed    = alloc(size_t(T) * 2048 * 2, false);
+  s.moe_sh_g      = alloc(size_t(T) * 2048 * 2, false);
+  s.moe_sh_u      = alloc(size_t(T) * 2048 * 2, false);
+  s.moe_sh_act    = alloc(size_t(T) * 2048 * 2, false);
+  s.moe_xt_f16    = alloc(4096, false);  // aliases q_full
+  s.moe_grp_e     = alloc(size_t(512 + T * 10) * 4, true);
+  s.moe_grp_off   = alloc(size_t(512 + T * 10) * 4, true);
+  s.moe_grp_cnt   = alloc(size_t(512 + T * 10) * 4, true);
+  s.moe_sorted    = alloc(size_t(T) * 10 * 4, true);
+  s.moe_sorted_tk = alloc(size_t(T) * 10 * 4, false);
+  s.moe_num_grp   = alloc(64, true);
+  s.moe_ascale    = alloc(size_t(T) * 10 * 4, false);
+  s.moe_abias     = alloc(size_t(T) * 10 * 4, false);
+  s.final_h       = alloc(size_t(T) * 4096 * 2, false);
+  s.logits_bf16   = alloc(size_t(T_dec) * 201216 * 2, false);
+  s.logits_f32    = alloc(size_t(T_dec) * 201216 * 4, false);
+  s.argmax_pv     = alloc(size_t(T_dec) * 786 * 4, false);
+  s.argmax_pi     = alloc(size_t(T_dec) * 786 * 4, false);
+  s.out_tok       = alloc(size_t(T) * 4, true);
+  s.dspark_aux_cat = alloc(size_t(T) * 3 * 4096 * 2, false);
+  s.dspark_main_x  = alloc(size_t(T) * 4096 * 2, false);
+  s.dspark_tok_buf = alloc(256 * 4, true);
+  return s;
+}
+
+Ernie55Engine::Ernie55Engine(EngineConfig cfg) : cfg_(std::move(cfg)) {}
+
+bool Ernie55Engine::try_load_module(const std::string& filename, HrxModule& out) {
+  std::filesystem::path p = std::filesystem::path(cfg_.kernel_dir) / filename;
+  if (!std::filesystem::exists(p)) return false;
+  out = ctx_->load_hsaco(p.string());
+  return true;
+}
+
+bool Ernie55Engine::init() {
+  if (const char* m = std::getenv("HTR_MODE")) cfg_.mode = m;
+  if (const char* sl = std::getenv("HTR_DSPARK_SHORTLIST")) cfg_.dspark_shortlist = (std::atoi(sl) != 0);
+  const bool enable_npu = (cfg_.mode == "strix-fullbox");
+  ctx_ = std::make_unique<HrxContext>(HrxContext::create({.enable_npu = enable_npu}));
+  if (!tok_.load(cfg_.model_dir + "/tokenizer.json")) return false;
+
+  mod_basic_    = ctx_->load_hsaco(cfg_.kernel_dir + "/ernie_ops_basic.hsaco");
+  mod_glue_     = ctx_->load_hsaco(cfg_.kernel_dir + "/ernie_ops_glue.hsaco");
+  mod_attn_moe_ = ctx_->load_hsaco(cfg_.kernel_dir + "/ernie_ops_attn_moe.hsaco");
+  mod_misc_         = ctx_->load_hsaco(cfg_.kernel_dir + "/ernie_ops_misc.hsaco");
+  mod_attn_helpers_ = ctx_->load_hsaco(cfg_.kernel_dir + "/ernie_ops_attn_helpers.hsaco");
+
+  has_mhc_prod_ = try_load_module("ernie_mhc_prod.hsaco", mod_mhc_prod_);
+  has_k5_prod_  = try_load_module("htr_k5_prod.hsaco", mod_k5_prod_);
+  has_moe_prod_ = try_load_module("htr_k3_k2_moe_prod.hsaco", mod_moe_prod_);
+  has_hca_prod_ = try_load_module("ernie_hca_attn_gfx1151.hsaco", mod_hca_prod_);
+  has_dsa_prod_   = try_load_module("ernie_dsa_prod.hsaco", mod_dsa_prod_);
+  has_dspark_ops_ = try_load_module("ernie_ops_dspark.hsaco", mod_dspark_ops_);
+  has_bf16_mt_    = try_load_module("ernie_ops_bf16_mt.hsaco", mod_bf16_mt_);
+  has_moe_dedup_  = try_load_module("ernie_ops_moe_dedup.hsaco", mod_moe_dedup_);
+  has_c128_idx_   = try_load_module("ernie_ops_c128_indexer.hsaco", mod_c128_idx_);
+  has_bf16_wmma_  = try_load_module("ernie_ops_bf16_wmma.hsaco", mod_bf16_wmma_);
+  has_vha_wmma_    = try_load_module("ernie_ops_vha_wmma.hsaco", mod_vha_wmma_);
+  has_mhc_prefill_ = try_load_module("ernie_ops_mhc_prefill.hsaco", mod_mhc_prefill_);
+  has_p12_         = try_load_module("ernie_ops_p12.hsaco", mod_p12_);
+  has_dsa_f16_     = try_load_module("ernie_dsa_f16_p12.hsaco", mod_dsa_f16_);
+  has_hca_f16_p13_ = try_load_module("ernie_hca_f16_p13.hsaco", mod_hca_f16_p13_);
+  has_dsa_idx_p13_ = try_load_module("ernie_dsa_idx_p13.hsaco", mod_dsa_idx_p13_);
+  has_mhc_p14_     = try_load_module("ernie_mhc_fused_p14.hsaco", mod_mhc_p14_);
+  has_p15a_        = try_load_module("ernie_ops_p15a.hsaco", mod_p15a_);
+  has_p16_iu8_     = try_load_module("ernie_ops_p16_iu8.hsaco", mod_p16_iu8_);
+  has_hca_p17_     = try_load_module("ernie_hca_p17.hsaco", mod_hca_p17_);
+  has_p18_woa8g_   = try_load_module("ernie_ops_p18_woa8g.hsaco", mod_p18_woa8g_);
+  has_p19_dsa_     = try_load_module("ernie_ops_p19_dsa.hsaco", mod_p19_dsa_);
+  has_p21_moe_     = try_load_module("ernie_ops_p21_moe_t64.hsaco", mod_p21_moe_);
+  has_p22_topk_    = try_load_module("ernie_ops_p22_topk.hsaco", mod_p22_topk_);
+  has_p23_dsa_     = try_load_module("ernie_dsa_f16_p23.hsaco", mod_p23_dsa_);
+  has_p27_idx_     = try_load_module("ernie_dsa_idx_p27.hsaco", mod_p27_idx_);
+  has_p28_moe_     = try_load_module("ernie_ops_p28_moe_iu8.hsaco", mod_p28_moe_);
+  has_p29_dspark_  = try_load_module("ernie_ops_p29_dspark.hsaco", mod_p29_dspark_);
+  has_p30_moe_     = try_load_module("ernie_ops_p30_moe_v2.hsaco", mod_p30_moe_);
+  has_hca_p31_     = try_load_module("ernie_hca_p31.hsaco", mod_hca_p31_);
+  has_p33_moe_     = try_load_module("ernie_ops_p33_moe.hsaco", mod_p33_moe_);
+  has_p35_idx_     = try_load_module("ernie_dsa_idx_p35.hsaco", mod_p35_idx_);
+  hca_layer_ids_.clear();
+  for (int l = 0; l < Ernie55Config::NUM_LAYERS; ++l) {
+    if (!Ernie55Config::is_dsa_layer(l)) {
+      hca_layer_ord_[l] = static_cast<int>(hca_layer_ids_.size());
+      hca_layer_ids_.push_back(l);
+    } else {
+      hca_layer_ord_[l] = -1;
+    }
+  }
+
+  std::printf("[Ernie55Engine] mode=%s core_modules={mhc:%d k5:%d moe:%d hca:%d dsa:%d c128_idx:%d bf16_wmma:%d}\n",
+              cfg_.mode.c_str(), int(has_mhc_prod_), int(has_k5_prod_), int(has_moe_prod_),
+              int(has_hca_prod_), int(has_dsa_prod_), int(has_c128_idx_), int(has_bf16_wmma_));
+
+  Ernie55LoadOptions lopts;
+  lopts.max_layers = cfg_.max_layers;
+  lopts.load_experts = cfg_.load_experts;
+  lopts.io_threads = cfg_.io_threads;
+  lopts.repack_b128 = cfg_.repack_b128;
+  weights_ = Ernie55Weights::load(*ctx_, cfg_.model_dir, lopts);
+  if (cfg_.dspark_k > 0 || !cfg_.draft_dir.empty()) {
+    std::string ddir = cfg_.draft_dir.empty() ? (cfg_.model_dir + "/draft") : cfg_.draft_dir;
+    if (std::filesystem::exists(ddir + "/model.safetensors.index.json")) {
+      draft_ = Ernie55DraftWeights::load(*ctx_, ddir, lopts);
+    } else {
+      std::printf("[Ernie55Engine] DSpark draft dir not found: %s (falling back to K=0)\n", ddir.c_str());
+    }
+  }
+
+  kv_ = Ernie55KvCache::allocate(*ctx_, cfg_.max_seqs, cfg_.max_seq_len, cfg_.max_layers, cfg_.max_batch_tokens + 256);
+  draft_anchor_len_.assign(static_cast<size_t>(cfg_.max_seqs), 0);
+  scratch_ = Ernie55Scratchpad::allocate(*ctx_, cfg_.max_batch_tokens, cfg_.max_seq_len);
+
+  size_t pcache_mb = 1024;
+  if (const char* ev = std::getenv("HTR_PREFIX_CACHE_MB")) {
+    long long v = std::atoll(ev);
+    pcache_mb = (v > 0) ? static_cast<size_t>(v) : 0;
+  }
+  prefix_cache_.set_max_bytes(pcache_mb * 1024ULL * 1024ULL);
+  if (cfg_.mode == "strix-fullbox" && ctx_->has_npu() && has_k5_prod_ && cfg_.max_batch_tokens >= 512) {
+    auto eval_k5_chunked = [this](const HtrLinearWeight& w, const HrxBuffer& I_buf,
+                                  const HrxBuffer& out_buf, int T_rows) {
+      const int step = std::max(128, (cfg_.max_batch_tokens / 128) * 128);
+      for (int off = 0; off < T_rows; off += step) {
+        int cur = std::min(step, T_rows - off);
+        hrx_buffer_ref_t xr{I_buf.handle(), size_t(off) * size_t(w.N_in) * 2ULL,
+                            size_t(cur) * size_t(w.N_in) * 2ULL};
+        hrx_buffer_ref_t yr{out_buf.handle(), size_t(off) * size_t(w.M_out) * 2ULL,
+                            size_t(cur) * size_t(w.M_out) * 2ULL};
+        run_htr_k5_linear_ref(w, xr, yr, cur, false);
+      }
+    };
+    const int nlayers = static_cast<int>(weights_.layers.size());
+    std::vector<bool> is_moe(static_cast<size_t>(nlayers), false);
+    for (int l = 0; l < nlayers; ++l) is_moe[l] = !weights_.layers[l].is_dense_mlp;
+    fullbox_sh_ = std::make_unique<FullBoxSharedExpert>();
+    bool ok = fullbox_sh_->init(*ctx_, cfg_.kernel_dir, nlayers, cfg_.max_batch_tokens, is_moe,
+        [this, &eval_k5_chunked](int l, int which, const HrxBuffer& I_buf, const HrxBuffer& out_buf, int K_in) {
+          const auto& moe = weights_.layers[l].moe;
+          const HtrLinearWeight& w = (which == 0) ? moe.sh_w1 : ((which == 1) ? moe.sh_w3 : moe.sh_w2);
+          eval_k5_chunked(w, I_buf, out_buf, K_in);
+        });
+    if (!ok) fullbox_sh_.reset();
+    const char* fb_moe_ev = std::getenv("HTR_FB_MOE_CHUNKS");
+    const bool want_fb_routed = fb_moe_ev ? (std::atoi(fb_moe_ev) > 0) : true;
+    if (want_fb_routed && cfg_.repack_b128) {
+      fullbox_routed_ = std::make_unique<FullBoxRoutedMoE>();
+      if (!fullbox_routed_->init(*ctx_, cfg_.kernel_dir)) {
+        fullbox_routed_.reset();
+      }
+    }
+
+    const bool want_fb_attn_full = (std::getenv("HTR_FULLBOX_ATTN") && std::atoi(std::getenv("HTR_FULLBOX_ATTN")) != 0);
+    const bool want_fb_attn_lite = (!want_fb_attn_full && (!std::getenv("HTR_FULLBOX_ATTN_LITE") ||
+                                    std::atoi(std::getenv("HTR_FULLBOX_ATTN_LITE")) != 0));
+    if ((want_fb_attn_full || want_fb_attn_lite) && cfg_.repack_b128 && has_vha_wmma_) {
+      std::vector<bool> is_dsa(static_cast<size_t>(nlayers), false);
+      for (int l = 0; l < nlayers; ++l) is_dsa[l] = weights_.layers[l].is_dsa;
+      fullbox_attn_ = std::make_unique<FullBoxAttnOffload>();
+      bool aok = fullbox_attn_->init(*ctx_, cfg_.kernel_dir, nlayers, cfg_.max_batch_tokens, is_dsa,
+          [this, &eval_k5_chunked](int l, int which, const HrxBuffer& I_buf, const HrxBuffer& out_buf, int T_rows) {
+            if (which >= 10) {
+              const auto& dsa = weights_.layers[l].dsa;
+              const HtrLinearWeight& w = (which == 10) ? dsa.o_gate : dsa.q_b;
+              eval_k5_chunked(w, I_buf, out_buf, T_rows);
+            } else {
+              const auto& hca = weights_.layers[l].hca;
+              const HtrLinearWeight& w = (which == 0) ? hca.comp_wkv :
+                                         (which == 1) ? hca.comp_wgate :
+                                         (which == 2) ? hca.o_gate :
+                                         (which == 3) ? hca.q_up : hca.wo_b;
+              eval_k5_chunked(w, I_buf, out_buf, T_rows);
+            }
+          },
+          [this](int l, const HrxBuffer& I_f16, const HrxBuffer& out_bf16, int T_rows) {
+            const auto& hca = weights_.layers[l].hca;
+            struct { int32_t T_d, G, M, K, add; } w8a{T_rows, 8, 1024, 4096, 0};
+            hrx_buffer_ref_t w8r[5] = {I_f16.ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                       hca.woa_sv.ref(), out_bf16.ref()};
+            ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_bn256_t128_w32soa4_bf16",
+                           1024 / 256, static_cast<uint32_t>((T_rows + 127) / 128), 8,
+                           w8r, 5, &w8a, sizeof(w8a));
+          }, want_fb_attn_lite);
+      if (!aok) fullbox_attn_.reset();
+    }
+  }
+  std::printf("[Ernie55Engine] Ready: weights=%.2f GiB, kv=%.1f MiB, scratch=%.1f MiB\n",
+              double(weights_.total_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
+              double(kv_.total_kv_bytes) / (1024.0 * 1024.0),
+              double(scratch_.total_bytes) / (1024.0 * 1024.0));
+  return true;
+}
+
+void Ernie55Engine::run_embed(const int32_t* token_ids, int T) {
+  std::memcpy(scratch_.tok_ids.host_ptr(), token_ids, size_t(T) * 4);
+  hrx_buffer_ref_t refs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+  int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+  ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T),
+                 Ernie55Config::HIDDEN_SIZE / 512, 1, refs, 3, &hidden_i32_words, 4);
+}
+
+void Ernie55Engine::run_mhc_broadcast(int T) {
+  hrx_buffer_ref_t refs[3] = {scratch_.x_bf16.ref(), scratch_.res_a.ref(), scratch_.ss_buf.ref()};
+  ctx_->dispatch(mod_misc_, "mhc_broadcast_4x_bf16", static_cast<uint32_t>(T), 1, 1, refs, 3);
+}
+
+void Ernie55Engine::run_mhc_proj_and_pre(const MhcWeights& hc, const HrxBuffer& norm_w,
+                                         const HrxBuffer& res_in, int T) {
+  int32_t sk_iters = Ernie55Config::HC_SINKHORN_ITERS;
+  if (T >= 16 && has_mhc_prefill_ && has_bf16_wmma_) {
+    // run_mhc_broadcast already populated scratch_.ss_buf [T] f32!
+    struct { int32_t T_d, M, K; } wargs{T, 24, Ernie55Config::HIDDEN_SIZE * 4};
+    hrx_buffer_ref_t wrefs[3] = {res_in.ref(), hc.fn_bf16.ref(), scratch_.mhc_part.ref()};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_f32", 1, static_cast<uint32_t>((T + 127) / 128), 1,
+                   wrefs, 3, &wargs, sizeof(wargs));
+    hrx_buffer_ref_t r_pre[9] = {
+        scratch_.mhc_part.ref(), scratch_.ss_buf.ref(), res_in.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
+        norm_w.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), scratch_.layer_in.ref()};
+    ctx_->dispatch(mod_mhc_prefill_, "mhc_sinkhorn_pre_direct_bf16", static_cast<uint32_t>(T), 1, 1,
+                   r_pre, 9, &sk_iters, 4);
+    return;
+  }
+  int32_t t_arg = T;
+  uint32_t gy = static_cast<uint32_t>((T + 3) / 4);
+  hrx_buffer_ref_t r_proj[3] = {res_in.ref(), hc.fn_bf16.ref(), scratch_.mhc_part.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_proj_only_bf16", 32, gy, 1, r_proj, 3, &t_arg, 4);
+
+  hrx_buffer_ref_t r_pre[8] = {
+      scratch_.mhc_part.ref(), res_in.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
+      norm_w.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), scratch_.layer_in.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_sinkhorn_pre_bf16", static_cast<uint32_t>(T), 1, 1,
+                 r_pre, 8, &sk_iters, 4);
+}
+
+void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBuffer& res_in,
+                                           const HrxBuffer& res_out, const MhcWeights& hc,
+                                           const HrxBuffer& norm_w, int T) {
+  int32_t sk_iters = Ernie55Config::HC_SINKHORN_ITERS;
+  if (T >= 128 && has_mhc_prefill_ && has_bf16_wmma_) {
+    static const bool use_p14_mhc = (!std::getenv("HTR_P14") || std::atoi(std::getenv("HTR_P14")) != 0);
+    if (has_mhc_p14_ && use_p14_mhc) {
+      struct { int32_t T_d, sk; } fargs{T, sk_iters};
+      hrx_buffer_ref_t r_fus[10] = {
+          sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
+          hc.fn_bf16.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
+          norm_w.ref(), scratch_.layer_in.ref()};
+      ctx_->dispatch(mod_mhc_p14_, "mhc_fused_post_sinkhorn_pre_dot2_bf16",
+                     static_cast<uint32_t>((T + 1) / 2), 1, 1, r_fus, 10, &fargs, sizeof(fargs));
+      return;
+    }
+    static const bool use_p9_mhc = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+    if (use_p9_mhc) {
+      int32_t t_arg = T;
+      hrx_buffer_ref_t r_pp[8] = {
+          sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
+          hc.fn_bf16.ref(), res_out.ref(), scratch_.mhc_part.ref(), scratch_.ss_buf.ref()};
+      ctx_->dispatch(mod_mhc_prefill_, "mhc_post_proj_ss_dot2_bf16",
+                     static_cast<uint32_t>((T + 1) / 2), 1, 1, r_pp, 8, &t_arg, 4);
+    } else {
+      hrx_buffer_ref_t r_ps[6] = {
+          sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
+          res_out.ref(), scratch_.ss_buf.ref()};
+      ctx_->dispatch(mod_mhc_prefill_, "mhc_post_ss_bf16", static_cast<uint32_t>(T), 1, 1, r_ps, 6);
+      struct { int32_t T_d, M, K; } wargs{T, 24, Ernie55Config::HIDDEN_SIZE * 4};
+      hrx_buffer_ref_t wrefs[3] = {res_out.ref(), hc.fn_bf16.ref(), scratch_.mhc_part.ref()};
+      ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_f32", 1, static_cast<uint32_t>((T + 127) / 128), 1,
+                     wrefs, 3, &wargs, sizeof(wargs));
+    }
+    hrx_buffer_ref_t r_pre[9] = {
+        scratch_.mhc_part.ref(), scratch_.ss_buf.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
+        norm_w.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), scratch_.layer_in.ref()};
+    ctx_->dispatch(mod_mhc_prefill_, "mhc_sinkhorn_pre_direct_bf16", static_cast<uint32_t>(T), 1, 1,
+                   r_pre, 9, &sk_iters, 4);
+    return;
+  }
+  int32_t t_arg = T;
+  uint32_t gy = static_cast<uint32_t>((T + 3) / 4);
+  hrx_buffer_ref_t r_pp[7] = {
+      sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
+      hc.fn_bf16.ref(), res_out.ref(), scratch_.mhc_part.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16", 32, gy, 1, r_pp, 7, &t_arg, 4);
+
+  hrx_buffer_ref_t r_pre[8] = {
+      scratch_.mhc_part.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
+      norm_w.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), scratch_.layer_in.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_sinkhorn_pre_bf16", static_cast<uint32_t>(T), 1, 1,
+                 r_pre, 8, &sk_iters, 4);
+}
+
+void Ernie55Engine::run_mhc_post_only(const HrxBuffer& sub_out, const HrxBuffer& res_in,
+                                      const HrxBuffer& res_out, int T) {
+  hrx_buffer_ref_t refs[5] = {
+      sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), res_out.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_post_only_bf16", static_cast<uint32_t>(T), 1, 1, refs, 5);
+}
+
+void Ernie55Engine::run_mhc_head_contract_w(const HrxBuffer& res_in, const HrxBuffer& fn_f32,
+                                            const HrxBuffer& base_f32, const HrxBuffer& scale_f32,
+                                            const HrxBuffer& out_bf16, int T) {
+  hrx_buffer_ref_t refs[5] = {
+      res_in.ref(), fn_f32.ref(), base_f32.ref(), scale_f32.ref(), out_bf16.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_head_contract_f32", static_cast<uint32_t>(T), 1, 1, refs, 5);
+}
+
+void Ernie55Engine::run_mhc_head_contract(const HrxBuffer& res_in, const HrxBuffer& out_bf16, int T) {
+  run_mhc_head_contract_w(res_in, weights_.hc_head_fn_f32, weights_.hc_head_base_f32,
+                          weights_.hc_head_scale_f32, out_bf16, T);
+}
+
+void Ernie55Engine::run_htr_k5_linear_ref(const HtrLinearWeight& w, hrx_buffer_ref_t x_bf16,
+                                          hrx_buffer_ref_t out_bf16, int T, bool add_out, int m_override, int xt_slot, bool pre_rotated, bool pre_rotated_i8) {
+  const int M_eff = (m_override > 0) ? m_override : w.M_out;
+  const HrxBuffer& xt_buf = (xt_slot >= 1 && xt_slot <= 3 && T <= 64)
+      ? scratch_.xt_f16_dec[xt_slot - 1]
+      : scratch_.xt_f16;
+
+  // Bundle P16: Direct INT8 WMMA (v_wmma_i32_16x16x16_iu8) on existing w32soa4 K=5 weights (0 extra RAM!)
+  static const bool use_p16_iu8 = (!std::getenv("HTR_P16_IU8") || std::atoi(std::getenv("HTR_P16_IU8")) != 0);
+  if (has_p16_iu8_ && use_p16_iu8 && cfg_.repack_b128 && T >= 128 && (M_eff % 256) == 0 &&
+      (!std::getenv("HTR_P10") || std::atoi(std::getenv("HTR_P10")) != 0)) {
+    const char* fk_i8 = nullptr;
+    if (!pre_rotated) {
+      if      (w.N_in == 1024)  fk_i8 = "htr_fwht128_su_bf16_to_i8_k1024";
+      else if (w.N_in == 2048)  fk_i8 = "htr_fwht128_su_bf16_to_i8_k2048";
+      else if (w.N_in == 4096)  fk_i8 = "htr_fwht128_su_bf16_to_i8_k4096";
+      else if (w.N_in == 8192)  fk_i8 = "htr_fwht128_su_bf16_to_i8_k8192";
+      else if (w.N_in == 14336) fk_i8 = "htr_fwht128_su_bf16_to_i8_k14336";
+      else if (w.N_in == 16384) fk_i8 = "htr_fwht128_su_bf16_to_i8_k16384";
+    }
+    if (pre_rotated_i8 || (!pre_rotated && fk_i8 != nullptr)) {
+      if (!pre_rotated) {
+        hrx_buffer_ref_t prefs_i8[5] = {
+            x_bf16, w.su.ref(), xt_buf.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
+        ctx_->dispatch(mod_p16_iu8_, fk_i8, 1, static_cast<uint32_t>(T), 1, prefs_i8, 5);
+      }
+      struct { int32_t T_d, M, K, add; } wargs{T, M_eff, w.N_in, add_out ? 1 : 0};
+      hrx_buffer_ref_t wrefs[7] = {
+          xt_buf.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref(),
+          w.qweight.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+      static const bool use_p16_nt = (!std::getenv("HTR_P16_NT") || std::atoi(std::getenv("HTR_P16_NT")) != 0);
+      const char* k5_i8_k = (use_p16_nt && !add_out && (size_t(T) * size_t(M_eff) * 2ULL >= (64ULL << 20)))
+          ? "htr_k5_wmma_iu8_bn256_t128_w32soa4_bf16_nt"
+          : "htr_k5_wmma_iu8_bn256_t128_w32soa4_bf16";
+      ctx_->dispatch(mod_p16_iu8_, k5_i8_k,
+                     static_cast<uint32_t>(M_eff / 256), static_cast<uint32_t>((T + 127) / 128), 1,
+                     wrefs, 7, &wargs, sizeof(wargs));
+      return;
+    }
+  }
+  // 1) Input prologue: su + FWHT-128 -> xt_buf [T, N_in] (skipped if fused upstream!)
+  if (!pre_rotated) {
+    static const bool use_p15_fwht = (!std::getenv("HTR_P15") || std::atoi(std::getenv("HTR_P15")) != 0);
+    static const bool use_p15_fwht_nt = (!std::getenv("HTR_P15_FWHT_NT") || std::atoi(std::getenv("HTR_P15_FWHT_NT")) != 0);
+    hrx_buffer_ref_t prefs[3] = {x_bf16, w.su.ref(), xt_buf.ref()};
+    if (has_p15a_ && use_p15_fwht && T >= 64) {
+      struct { int32_t T_d, N_d; } fargs{T, w.N_in};
+      const char* fk = (use_p15_fwht_nt && (size_t(T) * size_t(w.N_in) * 2ULL >= (16ULL << 20)))
+          ? "htr_fwht128_su_bf16_to_f16_v2_nt"
+          : "htr_fwht128_su_bf16_to_f16_v2";
+      ctx_->dispatch(mod_p15a_, fk,
+                     static_cast<uint32_t>(w.N_in / 128), static_cast<uint32_t>((T + 31) / 32), 1,
+                     prefs, 3, &fargs, sizeof(fargs));
+    } else {
+      int32_t n_arg = w.N_in;
+      ctx_->dispatch(mod_k5_prod_, "htr_fwht128_su_bf16_to_f16",
+                     static_cast<uint32_t>(w.N_in / 128), static_cast<uint32_t>(T), 1,
+                     prefs, 3, &n_arg, 4);
+    }
+  }
+
+  // 2) Core K=5: T=1 GEMV | 2<=T<=8 MT-8 GEMV (230 GB/s) | 9<=T<=32 WMMA-T32 (203 GB/s) | T>32 WMMA-T64 (25.5 TF/s)
+  if (cfg_.repack_b128 && T >= 2 && T <= 8) {
+    struct { int32_t T_d, M, N, add; } margs{T, M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t mrefs[5] = {
+        w.qweight.ref(), xt_buf.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    ctx_->dispatch(mod_k5_prod_, "htr_k5_gemv_mt_w32soa4_bf16",
+                   static_cast<uint32_t>(M_eff / 128), 1, 1,
+                   mrefs, 5, &margs, sizeof(margs));
+  } else if (cfg_.repack_b128 && T >= 9 && T <= 16) {
+    struct { int32_t T_d, M, K, add; } wargs{T, M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t wrefs[5] = {
+        xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    ctx_->dispatch(mod_k5_prod_, "htr_k5_wmma_t16_w32soa4_bf16",
+                   static_cast<uint32_t>(M_eff / 128), 1, 1,
+                   wrefs, 5, &wargs, sizeof(wargs));
+  } else if (cfg_.repack_b128 && T >= 17 && T <= 32) {
+    struct { int32_t T_d, M, K, add; } wargs{T, M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t wrefs[5] = {
+        xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    ctx_->dispatch(mod_k5_prod_, "htr_k5_wmma_t32_w32soa4_bf16",
+                   static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>((T + 31) / 32), 1,
+                   wrefs, 5, &wargs, sizeof(wargs));
+  } else if (cfg_.repack_b128 && T >= 128 && (M_eff % 256) == 0 && (!std::getenv("HTR_P10") || std::atoi(std::getenv("HTR_P10")) != 0)) {
+    struct { int32_t T_d, M, K, add; } wargs{T, M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t wrefs[5] = {
+        xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    ctx_->dispatch(mod_k5_prod_, "htr_k5_wmma_bn256_t128_w32soa4_bf16",
+                   static_cast<uint32_t>(M_eff / 256), static_cast<uint32_t>((T + 127) / 128), 1,
+                   wrefs, 5, &wargs, sizeof(wargs));
+  } else if (cfg_.repack_b128 && T >= 65 && M_eff >= 2048 && (!std::getenv("HTR_T128") || std::atoi(std::getenv("HTR_T128")) != 0)) {
+    struct { int32_t T_d, M, K, add; } wargs{T, M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t wrefs[5] = {
+        xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    ctx_->dispatch(mod_k5_prod_, "htr_k5_wmma_t128_w32soa4_bf16",
+                   static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>((T + 127) / 128), 1,
+                   wrefs, 5, &wargs, sizeof(wargs));
+  } else if (T >= 2) {
+    struct { int32_t T_d, M, K, add; } wargs{T, M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t wrefs[5] = {
+        xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    const char* wk = cfg_.repack_b128 ? "htr_k5_wmma_prefill_w32soa4_bf16" : "htr_k5_wmma_prefill_bf16";
+    ctx_->dispatch(mod_k5_prod_, wk,
+                   static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>((T + 63) / 64), 1,
+                   wrefs, 5, &wargs, sizeof(wargs));
+  } else {
+    struct { int32_t M, N, add; } gargs{M_eff, w.N_in, add_out ? 1 : 0};
+    hrx_buffer_ref_t grefs[5] = {
+        w.qweight.ref(), xt_buf.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+    const char* kname = cfg_.repack_b128 ? "htr_k5_gemv_w32soa4_bf16" : "htr_k5_gemv_native_bf16";
+    ctx_->dispatch(mod_k5_prod_, kname,
+                   static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>(T), 1,
+                   grefs, 5, &gargs, sizeof(gargs));
+  }
+}
+
+void Ernie55Engine::run_htr_k5_linear(const HtrLinearWeight& w, const HrxBuffer& x_bf16,
+                                      const HrxBuffer& out_bf16, int T, bool add_out, int m_override, int xt_slot, bool pre_rotated, bool pre_rotated_i8) {
+  run_htr_k5_linear_ref(w, x_bf16.ref(), out_bf16.ref(), T, add_out, m_override, xt_slot, pre_rotated, pre_rotated_i8);
+}
+
+void Ernie55Engine::run_dense_mlp(int layer_idx, const HrxBuffer& x_bf16,
+                                  const HrxBuffer& out_bf16, int T) {
+  const auto& mlp = weights_.layers[layer_idx].dense_mlp;
+  run_htr_k5_linear(mlp.gate_proj, x_bf16, scratch_.mlp_g, T, false);
+  run_htr_k5_linear(mlp.up_proj, x_bf16, scratch_.mlp_u, T, false);
+  run_situ_and_mul(scratch_.mlp_g, scratch_.mlp_u, scratch_.mlp_act, T * 14336);
+  run_htr_k5_linear(mlp.down_proj, scratch_.mlp_act, out_bf16, T, false);
+}
+
+void Ernie55Engine::run_router(int layer_idx, const HrxBuffer& x_bf16, int T) {
+  run_router_w(weights_.layers[layer_idx].moe, x_bf16, T);
+}
+
+void Ernie55Engine::run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16, int T) {
+  hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T, 1024, 4096};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_f32", (1024 + 63) / 64, static_cast<uint32_t>((T + 127) / 128), 1,
+                   grefs, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_f32", 1024 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                   grefs, 3, &gargs, sizeof(gargs));
+  } else {
+    struct { int32_t m_dim, k_bytes; } gargs{1024, 4096 * 2};
+    ctx_->dispatch(mod_attn_moe_, "bf16_gemv_f32", 1024 / 8, static_cast<uint32_t>(T), 1,
+                   grefs, 3, &gargs, sizeof(gargs));
+  }
+  hrx_buffer_ref_t rrefs[5] = {scratch_.router_logits.ref(), moe.e_bias_f32.ref(),
+                               moe.routed_scale_f32.ref(), scratch_.topk_ids.ref(), scratch_.topk_w.ref()};
+  ctx_->dispatch(mod_attn_moe_, "router_split_sigmoid_topk10", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+}
+
+void Ernie55Engine::run_moe_block(int layer_idx, const HrxBuffer& x_bf16,
+                                  const HrxBuffer& out_bf16, int T) {
+  run_moe_layer(weights_.layers[layer_idx].moe, x_bf16, out_bf16, T, layer_idx);
+}
+
+void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16,
+                                  const HrxBuffer& out_bf16, int T, int fullbox_layer) {
+  constexpr int TOPK = 10;
+  constexpr int H_MOE = Ernie55Config::MOE_LATENT_SIZE;     // 2048
+  const bool use_dag = (ctx_->capturing_graph() && T <= 50);
+  static const bool want_subprof = (std::getenv("HTR_SUBPROF") && std::atoi(std::getenv("HTR_SUBPROF")) != 0);
+  const bool sp_on = (want_subprof && T == 4096 && fullbox_layer == 1);
+  double sp_t0 = 0, sp_shl = 0, sp_rt = 0, sp_fc1 = 0, sp_plan = 0, sp_fwht = 0, sp_w13 = 0, sp_w2 = 0, sp_comb = 0, sp_fc2 = 0, sp_shw = 0;
+  auto sp_mark = [&](double& acc) {
+    if (!sp_on) return;
+    ctx_->sync();
+    double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    acc = now - sp_t0;
+    sp_t0 = now;
+  };
+  if (sp_on) {
+    ctx_->sync();
+    sp_t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  const bool use_fullbox_sh = (fullbox_layer >= 0 && fullbox_sh_ && fullbox_sh_->ready() &&
+                               T >= 512 && moe.expert_K == 3 && !ctx_->capturing_graph());
+  if (use_fullbox_sh) {
+    fullbox_sh_->launch_async(fullbox_layer, x_bf16, T);
+  }
+
+  // When capturing a decode/verify HrxGraph, fork Shared Expert MLP (Branch B) in parallel with Routed MoE (Branch A)!
+  // Zero buffer overlap: Branch A uses xt_slot=0 + moe_lat/attn_out/vha_out/moe_red/moe_normed;
+  //                      Branch B uses xt_slot=1,2 + moe_sh_g/u/act + out_bf16.
+  if (use_dag) ctx_->graph_fork_begin();
+
+  // Branch A: Routed MoE - overlap (Router + TopK + GPU Plan) on stream2_ || fc1_latent on stream_!
+  static const bool use_p25_mq_rt = (std::getenv("HTR_P25_MQ") && std::atoi(std::getenv("HTR_P25_MQ")) != 0);
+  static const bool use_p9_moe_gpu_rt = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+  static const bool use_p8_env_rt = (!std::getenv("HTR_MOE_P8") || std::atoi(std::getenv("HTR_MOE_P8")) != 0);
+  static const int p21_thresh_rt = []() {
+    const char* ev = std::getenv("HTR_P21_THRESH");
+    return ev ? std::max(0, std::min(64, std::atoi(ev))) : 64;
+  }();
+  static const int cfg_fb_moe_rt = [&]() {
+    const char* ev = std::getenv("HTR_FB_MOE_CHUNKS");
+    return ev ? std::max(0, std::min(FullBoxRoutedMoE::MAX_CHUNKS, std::atoi(ev)))
+              : (fullbox_routed_ && fullbox_routed_->ready() ? 6 : 0);
+  }();
+  const bool do_p25_rt_plan = (use_p25_mq_rt && ctx_->has_q2() && !ctx_->capturing_graph() && !sp_on &&
+                               cfg_.repack_b128 && T >= 512 && moe.expert_K == 3 &&
+                               has_bf16_wmma_ && has_p15a_ && use_p8_env_rt && use_p9_moe_gpu_rt &&
+                               cfg_fb_moe_rt == 0);
+  bool plan_done_on_q2 = false;
+  if (do_p25_rt_plan) {
+    const int nslots_rt = T * TOPK;
+    const int max_g_rt = std::min(512 + nslots_rt / 128, nslots_rt);
+    const bool use_p21_rt = (has_p21_moe_ && p21_thresh_rt > 0);
+    ctx_->gpu_to_q2_handoff();
+    // Queue 2: router GEMM -> topk10 -> single-WG GPU bucketer (runs in parallel with fc1_latent on Queue 1!)
+    hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
+    struct { int32_t T_d, M, K; } wargs_rt{T, 1024, 4096};
+    ctx_->dispatch_q2(mod_bf16_wmma_, "bf16_wmma_gemm_f32", (1024 + 63) / 64,
+                      static_cast<uint32_t>((T + 127) / 128), 1, grefs, 3, &wargs_rt, sizeof(wargs_rt));
+    hrx_buffer_ref_t rrefs[5] = {scratch_.router_logits.ref(), moe.e_bias_f32.ref(),
+                                 moe.routed_scale_f32.ref(), scratch_.topk_ids.ref(), scratch_.topk_w.ref()};
+    ctx_->dispatch_q2(mod_attn_moe_, "router_split_sigmoid_topk10", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+    hrx_buffer_ref_t brefs_rt[6] = {
+        scratch_.topk_ids.ref(), scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+        scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_num_grp.ref()};
+    if (use_p21_rt) {
+      struct { int32_t ns, mt, th, sm; } bargs_rt{nslots_rt, 128, p21_thresh_rt, max_g_rt};
+      ctx_->dispatch_q2(mod_p21_moe_, "moe_plan_split64_gpu", 1, 1, 1, brefs_rt, 6, &bargs_rt, sizeof(bargs_rt));
+    } else {
+      struct { int32_t ns, mt; } bargs_rt{nslots_rt, 128};
+      ctx_->dispatch_q2(mod_moe_prod_, "moe_plan_bucket128_gpu", 1, 1, 1, brefs_rt, 6, &bargs_rt, sizeof(bargs_rt));
+    }
+    ctx_->flush_q2();
+    // Queue 1: fc1_latent (K=5) runs concurrently!
+    run_htr_k5_linear(moe.fc1_latent, x_bf16, scratch_.moe_lat, T, false, 0, 0);
+    ctx_->q2_to_gpu_handoff();
+    plan_done_on_q2 = true;
+  } else {
+    if (use_dag) ctx_->graph_fork_begin();
+    sp_mark(sp_shl);
+    run_router_w(moe, x_bf16, T);
+    sp_mark(sp_rt);
+    if (use_dag) ctx_->graph_fork_branch();
+    run_htr_k5_linear(moe.fc1_latent, x_bf16, scratch_.moe_lat, T, false, 0, 0);
+    sp_mark(sp_fc1);
+    if (use_dag) ctx_->graph_fork_join();
+  }
+
+  if (T >= 51 && moe.expert_K == 3) {
+    static const bool use_p9_moe_gpu = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+    const bool use_p8_env = (!std::getenv("HTR_MOE_P8") || std::atoi(std::getenv("HTR_MOE_P8")) != 0);
+    static const int cfg_fb_moe_chunks = []() {
+      const char* ev = std::getenv("HTR_FB_MOE_CHUNKS");
+      return ev ? std::max(0, std::min(FullBoxRoutedMoE::MAX_CHUNKS, std::atoi(ev))) : 6;
+    }();
+    const bool use_fb_routed = (fullbox_layer >= 0 && fullbox_routed_ && fullbox_routed_->ready() &&
+                                cfg_.repack_b128 && T >= 1024 && cfg_fb_moe_chunks > 0 && !ctx_->capturing_graph());
+    if (use_fb_routed) {
+      // Bundle P34 (Full-Box Phase 2B x P33 IU8): Zero-FP16 Hybrid GPU (P33 IU8) + 32-core XDNA2 Routed MoE!
+      // 1) Sync router + fc1_latent so CPU reads topk_ids (~0.15 ms) and partitions NPU M=256 vs GPU (>64 / <=64)
+      ctx_->sync();
+
+      const int nslots = T * TOPK;
+      const int max_g = std::min(512 + nslots / 128, nslots);
+      const int sm_base = max_g;
+      const auto* eids = static_cast<const int32_t*>(scratch_.topk_ids.host_ptr());
+      static thread_local std::vector<int32_t> buckets[Ernie55Config::NUM_ROUTED_EXPERTS];
+      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) buckets[e].clear();
+      for (int s = 0; s < nslots; ++s) {
+        int e = eids[s];
+        if (e >= 0 && e < Ernie55Config::NUM_ROUTED_EXPERTS) buckets[e].push_back(s);
+      }
+      static thread_local std::vector<int> hot_e;
+      hot_e.clear();
+      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) {
+        if (buckets[e].size() >= 256) hot_e.push_back(e);
+      }
+      std::sort(hot_e.begin(), hot_e.end(), [&](int a, int b) { return buckets[a].size() > buckets[b].size(); });
+
+      static thread_local std::vector<int> npu_eids;
+      static thread_local std::vector<int32_t> npu_slots;
+      static thread_local std::vector<size_t> stolen_off(Ernie55Config::NUM_ROUTED_EXPERTS, 0);
+      npu_eids.clear();
+      npu_slots.clear();
+      std::fill(stolen_off.begin(), stolen_off.end(), 0);
+      for (int e : hot_e) {
+        size_t sz = buckets[e].size();
+        size_t off = 0;
+        while (off + 256 <= sz && static_cast<int>(npu_eids.size()) < cfg_fb_moe_chunks) {
+          npu_eids.push_back(e);
+          npu_slots.insert(npu_slots.end(), buckets[e].begin() + off, buckets[e].begin() + off + 256);
+          off += 256;
+        }
+        stolen_off[e] = off;
+        if (static_cast<int>(npu_eids.size()) >= cfg_fb_moe_chunks) break;
+      }
+
+      auto* grp_e   = static_cast<int32_t*>(scratch_.moe_grp_e.host_ptr());
+      auto* grp_off = static_cast<int32_t*>(scratch_.moe_grp_off.host_ptr());
+      auto* grp_cnt = static_cast<int32_t*>(scratch_.moe_grp_cnt.host_ptr());
+      auto* sorted  = static_cast<int32_t*>(scratch_.moe_sorted.host_ptr());
+      auto* num_grp = static_cast<int32_t*>(scratch_.moe_num_grp.host_ptr());
+      int G_lg = 0, G_sm = 0, cur_off = 0;
+      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) {
+        const auto& b = buckets[e];
+        for (size_t i = stolen_off[e]; i < b.size(); i += 128) {
+          int cnt = static_cast<int>(std::min<size_t>(128, b.size() - i));
+          for (int c = 0; c < cnt; ++c) sorted[cur_off + c] = b[i + c];
+          if (cnt > 64) {
+            grp_e[G_lg] = e; grp_off[G_lg] = cur_off; grp_cnt[G_lg] = cnt;
+            ++G_lg;
+          } else {
+            grp_e[sm_base + G_sm] = e; grp_off[sm_base + G_sm] = cur_off; grp_cnt[sm_base + G_sm] = cnt;
+            ++G_sm;
+          }
+          cur_off += cnt;
+        }
+      }
+      const int gpu_slots = cur_off;
+      for (size_t i = 0; i < npu_slots.size(); ++i) sorted[cur_off + static_cast<int>(i)] = npu_slots[i];
+      num_grp[0] = G_lg;
+      num_grp[1] = G_sm;
+      sp_mark(sp_plan);
+
+      // 2) Single symmetric INT8 FWHT-128 prologue for all nslots (sorted[0..gpu_slots-1] GPU, [gpu_slots..nslots-1] NPU)
+      hrx_buffer_ref_t pr_i8[7] = {
+          scratch_.moe_lat.ref(), scratch_.topk_ids.ref(), moe.w1_su.ref(),
+          scratch_.moe_sorted.ref(), scratch_.q_full.ref(),
+          scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
+      ctx_->dispatch(mod_p28_moe_, "htr_moe_fwht128_su_bf16_to_i8_sorted_k2048",
+                     1, static_cast<uint32_t>(nslots), 1, pr_i8, 7);
+      sp_mark(sp_fwht);
+
+      // 3) Stage stolen weights/meta/X1(INT8 repack, ~0.2 ms) on GPU & launch XDNA2 asynchronously!
+      int n_staged = fullbox_routed_->stage_gpu_async_i8(
+          moe, scratch_.q_full, scratch_.moe_ascale, gpu_slots, npu_eids, npu_slots);
+      if (n_staged > 0) {
+        ctx_->sync();
+        fullbox_routed_->launch_npu_async(use_fullbox_sh ? [this]() { fullbox_sh_->wait_npu_done(); }
+                                                         : std::function<void()>{});
+      }
+
+      // 4) Launch GPU P33 IU8 (t128_p33bp + t64_p33) on EXACT G_lg / G_sm in true parallel with XDNA2!
+      if (gpu_slots > 0) {
+        struct { int32_t M, K; } wargs{H_MOE, H_MOE};
+        const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
+        HrxModule& moe_mod = has_p33_moe_ ? mod_p33_moe_ : mod_p30_moe_;
+        const char* k13_lg = has_p33_moe_
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33bp_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_opt_gpu_w32soa4_bf16";
+        const char* k13_sm = has_p33_moe_
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_p33_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_opt_gpu_w32soa4_bf16";
+        const char* k2_lg = has_p33_moe_
+            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33bp_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_wmma_iu8_bn256_t128_opt_gpu_w32soa4_bf16";
+        const char* k2_sm = has_p33_moe_
+            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t64_p33_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_wmma_iu8_bn256_t64_opt_gpu_w32soa4_bf16";
+        hrx_buffer_ref_t wr13_lg[16] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(), moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr13_sm[16] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(), moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref(4)};
+        if (G_lg > 0) ctx_->dispatch(moe_mod, k13_lg, H_MOE / 128, static_cast<uint32_t>(G_lg), 1, wr13_lg, 16, &wargs, sizeof(wargs));
+        if (G_sm > 0) ctx_->dispatch(moe_mod, k13_sm, H_MOE / 128, static_cast<uint32_t>(G_sm), 1, wr13_sm, 16, &wargs, sizeof(wargs));
+        sp_mark(sp_w13);
+        hrx_buffer_ref_t qr2[4] = {
+            scratch_.attn_out.ref(), scratch_.q_full.ref(),
+            scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
+        ctx_->dispatch(mod_p28_moe_, "htr_f16_to_i8_k2048",
+                       1, static_cast<uint32_t>(gpu_slots), 1, qr2, 4);
+        hrx_buffer_ref_t wr2_lg[12] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr2_sm[12] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
+        if (G_lg > 0) ctx_->dispatch(moe_mod, k2_lg, H_MOE / 256, static_cast<uint32_t>(G_lg), 1, wr2_lg, 12, &wargs, sizeof(wargs));
+        if (G_sm > 0) ctx_->dispatch(moe_mod, k2_sm, H_MOE / 256, static_cast<uint32_t>(G_sm), 1, wr2_sm, 12, &wargs, sizeof(wargs));
+        sp_mark(sp_w2);
+        ctx_->flush();
+      }
+      if (n_staged > 0) {
+        fullbox_routed_->wait_and_scatter(scratch_.vha_out);
+      }
+    } else if (cfg_.repack_b128 && (T >= 512) && use_p8_env && use_p9_moe_gpu && has_p15a_ && TOPK == 10) {
+      // ZERO-SYNC GPU MoE Prefill Bucketing (Bundle P9: eliminates ALL 42x ctx_->sync() GPU drain stalls!)
+      const int nslots = T * TOPK;
+      static const bool use_p30_env = []() {
+        const char* ev = std::getenv("HTR_P30_MOE");
+        return !ev || std::atoi(ev) != 0;
+      }();
+      const int max_g = std::min(512 + nslots / 128, nslots);
+      static const int p21_thresh = []() {
+        const char* ev = std::getenv("HTR_P21_THRESH");
+        return ev ? std::max(0, std::min(64, std::atoi(ev))) : 64;
+      }();
+      const bool use_p21 = (has_p21_moe_ && p21_thresh > 0);
+      const int sm_base = max_g;
+      if (!plan_done_on_q2) {
+        hrx_buffer_ref_t brefs[6] = {
+            scratch_.topk_ids.ref(), scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_num_grp.ref()};
+        if (use_p21) {
+          struct { int32_t ns, mt, th, sm; } bargs{nslots, 128, p21_thresh, sm_base};
+          ctx_->dispatch(mod_p21_moe_, "moe_plan_split64_gpu", 1, 1, 1, brefs, 6, &bargs, sizeof(bargs));
+        } else {
+          struct { int32_t ns, mt; } bargs{nslots, 128};
+          ctx_->dispatch(mod_moe_prod_, "moe_plan_bucket128_gpu", 1, 1, 1, brefs, 6, &bargs, sizeof(bargs));
+        }
+      }
+      sp_mark(sp_plan);
+      static const bool want_moe_hist = (std::getenv("HTR_MOE_HIST") && std::atoi(std::getenv("HTR_MOE_HIST")) != 0);
+      if (want_moe_hist && T == 4096) {
+        static int seen_4k_layers = 0;
+        static int hist_layers = 0;
+        static uint64_t b_bins[7] = {0}, b_toks[7] = {0}, e_bins[7] = {0}, tot_g = 0, tot_act_e = 0;
+        // Skip first 10 chunks (16K=3x4096 + 32K=7x4096 = 10x42=420 layers) so 4K/16K/32K timings are 100% unpolluted!
+        if (++seen_4k_layers > 420 && hist_layers < 42) {
+          ctx_->sync();
+          int32_t G = 0;
+          ctx_->copy_d2h(scratch_.moe_num_grp, 0, &G, 4);
+          if (G > max_g) G = max_g;
+          std::vector<int32_t> ge_v(static_cast<size_t>(std::max(1, G)), 0);
+          std::vector<int32_t> gc_v(static_cast<size_t>(std::max(1, G)), 0);
+          if (G > 0) {
+            ctx_->copy_d2h(scratch_.moe_grp_e, 0, ge_v.data(), static_cast<size_t>(G) * 4ULL);
+            ctx_->copy_d2h(scratch_.moe_grp_cnt, 0, gc_v.data(), static_cast<size_t>(G) * 4ULL);
+          }
+          const auto* ge = ge_v.data();
+          const auto* gc = gc_v.data();
+          int ecnt[512] = {0};
+          for (int g = 0; g < G; ++g) {
+            int c = gc[g];
+            if (ge[g] >= 0 && ge[g] < 512) ecnt[ge[g]] += c;
+            int bi = (c <= 16) ? 0 : (c <= 32) ? 1 : (c <= 48) ? 2 : (c <= 64) ? 3 :
+                     (c <= 96) ? 4 : (c < 128) ? 5 : 6;
+            b_bins[bi]++; b_toks[bi] += c;
+          }
+          tot_g += G;
+          for (int e = 0; e < 512; ++e) {
+            int c = ecnt[e];
+            if (c > 0) tot_act_e++;
+            int ei = (c == 0) ? 0 : (c <= 16) ? 1 : (c <= 32) ? 2 : (c <= 64) ? 3 :
+                     (c <= 128) ? 4 : (c <= 256) ? 5 : 6;
+            e_bins[ei]++;
+          }
+          hist_layers++;
+          if (hist_layers == 42) {
+            std::printf("\n[MOE_HIST 42L T=4096] avg_G=%.1f avg_active_E=%.1f avg_splits=%.1f\n",
+                        double(tot_g)/42.0, double(tot_act_e)/42.0, double(tot_g - tot_act_e)/42.0);
+            const char* bl[7] = {"1..16", "17..32", "33..48", "49..64", "65..96", "97..127", "==128"};
+            for (int i = 0; i < 7; ++i)
+              std::printf("  bucket[%7s]: %6llu (%.1f%%) | slots=%8llu (%.1f%%)\n", bl[i],
+                          (unsigned long long)b_bins[i], 100.0*b_bins[i]/tot_g,
+                          (unsigned long long)b_toks[i], 100.0*b_toks[i]/(42.0*4096.0*10.0));
+            const char* el[7] = {"0", "1..16", "17..32", "33..64", "65..128", "129..256", ">256"};
+            for (int i = 0; i < 7; ++i)
+              std::printf("  expert[%8s]: %6llu (%.1f%%)\n", el[i],
+                          (unsigned long long)e_bins[i], 100.0*e_bins[i]/(42.0*512.0));
+            std::fflush(stdout);
+          }
+        }
+      }
+      static const bool use_p28_env = []() {
+        const char* ev = std::getenv("HTR_P28_MOE_IU8");
+        return !ev || std::atoi(ev) != 0;
+      }();
+      const bool use_p28 = (has_p28_moe_ && use_p28_env && use_p21);
+      const bool use_p30 = (use_p28 && has_p30_moe_ && use_p30_env && p21_thresh > 32);
+      struct { int32_t M, K; } wargs{H_MOE, H_MOE};
+      if (use_p30) {
+        // Bundle P30: L1I-resident compact t128_opt (22 KiB, 115V) + 96V t64_opt (12 KiB, 4 WGs/WGP) with coalesced ascale/abias!
+        const uint32_t max_g_lg = static_cast<uint32_t>(std::min(max_g, nslots / (p21_thresh + 1) + 1));
+        const uint32_t max_g_sm = static_cast<uint32_t>(std::min(512, nslots));
+        const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
+        hrx_buffer_ref_t pr_i8[7] = {
+            scratch_.moe_lat.ref(), scratch_.topk_ids.ref(), moe.w1_su.ref(),
+            scratch_.moe_sorted.ref(), scratch_.q_full.ref(),
+            scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
+        ctx_->dispatch(mod_p28_moe_, "htr_moe_fwht128_su_bf16_to_i8_sorted_k2048",
+                       1, static_cast<uint32_t>(nslots), 1, pr_i8, 7);
+        sp_mark(sp_fwht);
+        hrx_buffer_ref_t wr13_i8[16] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr13_sm_i8[16] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref(4)};
+        static const bool use_p33_env = []() {
+          const char* ev = std::getenv("HTR_P33_MOE");
+          return !ev || std::atoi(ev) != 0;
+        }();
+        static const bool use_p33_full = (std::getenv("HTR_P33_FULL") && std::atoi(std::getenv("HTR_P33_FULL")) != 0);
+        const bool use_p33 = (has_p33_moe_ && use_p33_env);
+        HrxModule& moe_mod = use_p33 ? mod_p33_moe_ : mod_p30_moe_;
+        const char* k13_lg_nm = !use_p33
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_opt_gpu_w32soa4_bf16"
+            : (use_p33_full ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33full_gpu_w32soa4_bf16"
+                            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33bp_gpu_w32soa4_bf16");
+        const char* k13_sm_nm = use_p33
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_p33_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_opt_gpu_w32soa4_bf16";
+        const char* k2_lg_nm = !use_p33
+            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_opt_gpu_w32soa4_bf16"
+            : (use_p33_full ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33full_gpu_w32soa4_bf16"
+                            : "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33bp_gpu_w32soa4_bf16");
+        const char* k2_sm_nm = use_p33
+            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t64_p33_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_wmma_iu8_bn256_t64_opt_gpu_w32soa4_bf16";
+        ctx_->dispatch(moe_mod, k13_lg_nm, H_MOE / 128, max_g_lg, 1, wr13_i8, 16, &wargs, sizeof(wargs));
+        ctx_->dispatch(moe_mod, k13_sm_nm, H_MOE / 128, max_g_sm, 1, wr13_sm_i8, 16, &wargs, sizeof(wargs));
+        sp_mark(sp_w13);
+        hrx_buffer_ref_t qr2[4] = {
+            scratch_.attn_out.ref(), scratch_.q_full.ref(),
+            scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
+        ctx_->dispatch(mod_p28_moe_, "htr_f16_to_i8_k2048",
+                       1, static_cast<uint32_t>(nslots), 1, qr2, 4);
+        hrx_buffer_ref_t wr2_i8[12] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr2_sm_i8[12] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
+        ctx_->dispatch(moe_mod, k2_lg_nm, H_MOE / 256, max_g_lg, 1, wr2_i8, 12, &wargs, sizeof(wargs));
+        ctx_->dispatch(moe_mod, k2_sm_nm, H_MOE / 256, max_g_sm, 1, wr2_sm_i8, 12, &wargs, sizeof(wargs));
+        sp_mark(sp_w2);
+      } else if (use_p28) {
+        // Bundle P28: Direct INT8 WMMA K=3 Routed MoE (16 KiB LDS: 3-4 WGs/WGP = 48-64 waves/WGP!)
+        const uint32_t max_g_lg = static_cast<uint32_t>(std::min(max_g, nslots / (p21_thresh + 1) + 1));
+        const uint32_t max_g_sm = static_cast<uint32_t>(std::min(512, nslots));
+        const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
+        const char* k13_sm = (p21_thresh <= 32)
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t32_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_gpu_w32soa4_bf16";
+        const char* k2_sm = (p21_thresh <= 32)
+            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t32_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_wmma_iu8_bn256_t64_gpu_w32soa4_bf16";
+        hrx_buffer_ref_t pr_i8[7] = {
+            scratch_.moe_lat.ref(), scratch_.topk_ids.ref(), moe.w1_su.ref(),
+            scratch_.moe_sorted.ref(), scratch_.q_full.ref(),
+            scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
+        ctx_->dispatch(mod_p28_moe_, "htr_moe_fwht128_su_bf16_to_i8_sorted_k2048",
+                       1, static_cast<uint32_t>(nslots), 1, pr_i8, 7);
+        sp_mark(sp_fwht);
+        hrx_buffer_ref_t wr13_i8[16] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr13_sm_i8[16] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref(4)};
+        ctx_->dispatch(mod_p28_moe_, "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_gpu_w32soa4_bf16",
+                       H_MOE / 128, max_g_lg, 1, wr13_i8, 16, &wargs, sizeof(wargs));
+        ctx_->dispatch(mod_p28_moe_, k13_sm,
+                       H_MOE / 128, max_g_sm, 1, wr13_sm_i8, 16, &wargs, sizeof(wargs));
+        sp_mark(sp_w13);
+        hrx_buffer_ref_t qr2[4] = {
+            scratch_.attn_out.ref(), scratch_.q_full.ref(),
+            scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
+        ctx_->dispatch(mod_p28_moe_, "htr_f16_to_i8_k2048",
+                       1, static_cast<uint32_t>(nslots), 1, qr2, 4);
+        hrx_buffer_ref_t wr2_i8[12] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr2_sm_i8[12] = {
+            scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
+        ctx_->dispatch(mod_p28_moe_, "htr_k3_moe_prefill_wmma_iu8_bn256_t128_gpu_w32soa4_bf16",
+                       H_MOE / 256, max_g_lg, 1, wr2_i8, 12, &wargs, sizeof(wargs));
+        ctx_->dispatch(mod_p28_moe_, k2_sm,
+                       H_MOE / 256, max_g_sm, 1, wr2_sm_i8, 12, &wargs, sizeof(wargs));
+        sp_mark(sp_w2);
+      } else {
+      // Contiguous sorted q_full[sidx] eliminates 107.5 GiB/4K of random q_full gathers inside w1w3_t128_gpu!
+      hrx_buffer_ref_t pr_s[5] = {scratch_.moe_lat.ref(), scratch_.topk_ids.ref(),
+                                  moe.w1_su.ref(), scratch_.moe_sorted.ref(), scratch_.q_full.ref()};
+      struct { int32_t ns, N; } pargs_s{nslots, H_MOE};
+      ctx_->dispatch(mod_p15a_, "htr_moe_fwht128_su_bf16_to_f16_sorted", H_MOE / 128,
+                     static_cast<uint32_t>((nslots + 31) / 32), 1, pr_s, 5, &pargs_s, sizeof(pargs_s));
+      hrx_buffer_ref_t wr13[14] = {
+          scratch_.q_full.ref(),
+          moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+          moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+          moe.w2_su.ref(),
+          scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+          scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+          scratch_.attn_out.ref(), scratch_.moe_num_grp.ref()};
+      sp_mark(sp_fwht);
+      if (use_p21) {
+        const uint32_t max_g_lg = static_cast<uint32_t>(std::min(max_g, nslots / (p21_thresh + 1) + 1));
+        const uint32_t max_g_sm = static_cast<uint32_t>(std::min(512, nslots));
+        const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
+        const char* k13_sm = (p21_thresh <= 32)
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_t32_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_w1w3_situ_fwht_t64_gpu_w32soa4_bf16";
+        const char* k2_sm = (p21_thresh <= 32)
+            ? "htr_k3_moe_prefill_wmma_bn256_t32_gpu_w32soa4_bf16"
+            : "htr_k3_moe_prefill_wmma_bn256_t64_gpu_w32soa4_bf16";
+        hrx_buffer_ref_t wr13_sm[14] = {
+            scratch_.q_full.ref(),
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            moe.w2_su.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.attn_out.ref(), scratch_.moe_num_grp.ref(4)};
+        hrx_buffer_ref_t wr2[10] = {
+            scratch_.attn_out.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref()};
+        hrx_buffer_ref_t wr2_sm[10] = {
+            scratch_.attn_out.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
+            scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
+        static const bool use_p25_mq = (std::getenv("HTR_P25_MQ") && std::atoi(std::getenv("HTR_P25_MQ")) != 0);
+        if (use_p25_mq && ctx_->has_q2() && !ctx_->capturing_graph() && !sp_on) {
+          ctx_->gpu_to_q2_handoff();
+          ctx_->dispatch_q2(mod_p21_moe_, k13_sm,
+                            H_MOE / 128, max_g_sm, 1, wr13_sm, 14, &wargs, sizeof(wargs));
+          ctx_->dispatch_q2(mod_p21_moe_, k2_sm,
+                            H_MOE / 256, max_g_sm, 1, wr2_sm, 10, &wargs, sizeof(wargs));
+          ctx_->flush_q2();
+          ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_w1w3_situ_fwht_t128_gpu_w32soa4_bf16",
+                         H_MOE / 128, max_g_lg, 1, wr13, 14, &wargs, sizeof(wargs));
+          ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_bn256_t128_gpu_w32soa4_bf16",
+                         H_MOE / 256, max_g_lg, 1, wr2, 10, &wargs, sizeof(wargs));
+          ctx_->q2_to_gpu_handoff();
+        } else {
+          ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_w1w3_situ_fwht_t128_gpu_w32soa4_bf16",
+                         H_MOE / 128, max_g_lg, 1, wr13, 14, &wargs, sizeof(wargs));
+          ctx_->dispatch(mod_p21_moe_, k13_sm,
+                         H_MOE / 128, max_g_sm, 1, wr13_sm, 14, &wargs, sizeof(wargs));
+          sp_mark(sp_w13);
+          ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_bn256_t128_gpu_w32soa4_bf16",
+                         H_MOE / 256, max_g_lg, 1, wr2, 10, &wargs, sizeof(wargs));
+          ctx_->dispatch(mod_p21_moe_, k2_sm,
+                         H_MOE / 256, max_g_sm, 1, wr2_sm, 10, &wargs, sizeof(wargs));
+          sp_mark(sp_w2);
+        }
+      } else {
+        ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_w1w3_situ_fwht_t128_gpu_w32soa4_bf16",
+                       H_MOE / 128, static_cast<uint32_t>(max_g), 1, wr13, 14, &wargs, sizeof(wargs));
+        sp_mark(sp_w13);
+        hrx_buffer_ref_t wr2[10] = {
+            scratch_.attn_out.ref(),
+            moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+            scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+            scratch_.vha_out.ref(), scratch_.moe_num_grp.ref()};
+        ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_bn256_t128_gpu_w32soa4_bf16",
+                       H_MOE / 256, static_cast<uint32_t>(max_g), 1, wr2, 10, &wargs, sizeof(wargs));
+        sp_mark(sp_w2);
+      }
+      }
+    } else {
+    // Legacy CPU-bucketed prefill WMMA path
+    ctx_->sync();
+    const int nslots = T * TOPK;
+    const auto* eids = static_cast<const int32_t*>(scratch_.topk_ids.host_ptr());
+    static thread_local std::vector<int32_t> buckets[Ernie55Config::NUM_ROUTED_EXPERTS];
+    for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) buckets[e].clear();
+    for (int s = 0; s < nslots; ++s) {
+      int e = eids[s];
+      if (e >= 0 && e < Ernie55Config::NUM_ROUTED_EXPERTS) buckets[e].push_back(s);
+    }
+    auto* grp_e   = static_cast<int32_t*>(scratch_.moe_grp_e.host_ptr());
+    auto* grp_off = static_cast<int32_t*>(scratch_.moe_grp_off.host_ptr());
+    auto* grp_cnt = static_cast<int32_t*>(scratch_.moe_grp_cnt.host_ptr());
+    auto* sorted  = static_cast<int32_t*>(scratch_.moe_sorted.host_ptr());
+
+    const bool use_p8_fused = cfg_.repack_b128 && (T >= 512) &&
+                              (!std::getenv("HTR_MOE_P8") || std::atoi(std::getenv("HTR_MOE_P8")) != 0);
+    if (use_p8_fused) {
+      // Unified max_tile=128 bucketing (eliminates +44% weight reloads, 0 bucket splits, 100% 0-ULP!)
+      int G = 0, cur_off = 0;
+      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) {
+        const auto& b = buckets[e];
+        for (size_t i = 0; i < b.size(); i += 128) {
+          int cnt = static_cast<int>(std::min<size_t>(128, b.size() - i));
+          for (int c = 0; c < cnt; ++c) sorted[cur_off + c] = b[i + c];
+          grp_e[G] = e;
+          grp_off[G] = cur_off;
+          grp_cnt[G] = cnt;
+          ++G;
+          cur_off += cnt;
+        }
+      }
+      // 1) Single FWHT-128 prologue (ERNIE-5.5 invariant: w1_su == w3_su across all 512 experts!)
+      struct { int32_t N, topk, ips; } pargs{H_MOE, TOPK, 0};
+      hrx_buffer_ref_t pr[4] = {scratch_.moe_lat.ref(), scratch_.topk_ids.ref(),
+                                moe.w1_su.ref(), scratch_.q_full.ref()};
+      ctx_->dispatch(mod_moe_prod_, "htr_moe_fwht128_su_bf16_to_f16", H_MOE / 128,
+                     static_cast<uint32_t>(T), TOPK, pr, 4, &pargs, sizeof(pargs));
+      // 2) Fused w1 + w3 + SiTU-GLU + su2 + FWHT-128 -> scratch_.attn_out [T*10, 2048] f16 (0-ULP, -26.9 GiB DRAM!)
+      struct { int32_t M, K; } wargs{H_MOE, H_MOE};
+      hrx_buffer_ref_t wr13[13] = {
+          scratch_.q_full.ref(),
+          moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+          moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+          moe.w2_su.ref(),
+          scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+          scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+          scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_w1w3_situ_fwht_t128_w32soa4_bf16",
+                     H_MOE / 128, static_cast<uint32_t>(G), 1, wr13, 13, &wargs, sizeof(wargs));
+      // 3) Double-wide BN=256 w2 WMMA -> scratch_.vha_out [T*10, 2048] bf16 (halves xt reads + NT b128 stores!)
+      hrx_buffer_ref_t wr2[9] = {
+          scratch_.attn_out.ref(),
+          moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+          scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+          scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(),
+          scratch_.vha_out.ref()};
+      ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_bn256_t128_w32soa4_bf16",
+                     H_MOE / 256, static_cast<uint32_t>(G), 1, wr2, 9, &wargs, sizeof(wargs));
+    } else {
+      int G_small = 0, G_mid = 0, cur_off = 0;
+      struct GrpItem { int32_t e, off, cnt; };
+      static thread_local std::vector<GrpItem> mid_items;
+      mid_items.clear();
+      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) {
+        const auto& b = buckets[e];
+        for (size_t i = 0; i < b.size(); i += 64) {
+          int cnt = static_cast<int>(std::min<size_t>(64, b.size() - i));
+          for (int c = 0; c < cnt; ++c) sorted[cur_off + c] = b[i + c];
+          if (cfg_.repack_b128 && cnt <= 32) {
+            grp_e[G_small] = e;
+            grp_off[G_small] = cur_off;
+            grp_cnt[G_small] = cnt;
+            ++G_small;
+          } else {
+            mid_items.push_back({e, cur_off, cnt});
+          }
+          cur_off += cnt;
+        }
+      }
+      G_mid = static_cast<int>(mid_items.size());
+      const int G_mid_off = (G_small + 15) & ~15;
+      for (int i = 0; i < G_mid; ++i) {
+        grp_e[G_mid_off + i]   = mid_items[i].e;
+        grp_off[G_mid_off + i] = mid_items[i].off;
+        grp_cnt[G_mid_off + i] = mid_items[i].cnt;
+      }
+      auto run_wmma_gemm = [&](const HrxBuffer& qw, const HrxBuffer& sc,
+                               const HrxBuffer& sv, const HrxBuffer& y_out) {
+        struct { int32_t M, K; } wargs{H_MOE, H_MOE};
+        if (G_small > 0) {
+          hrx_buffer_ref_t wr_s[9] = {scratch_.q_full.ref(), qw.ref(), sc.ref(), sv.ref(),
+                                      scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+                                      scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), y_out.ref()};
+          ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_t32_w32soa4_bf16", H_MOE / 128,
+                         static_cast<uint32_t>(G_small), 1, wr_s, 9, &wargs, sizeof(wargs));
+        }
+        if (G_mid > 0) {
+          const size_t moff = size_t(G_mid_off) * 4ULL;
+          const size_t msz  = size_t(G_mid) * 4ULL;
+          hrx_buffer_ref_t ge_m{scratch_.moe_grp_e.handle(), moff, msz};
+          hrx_buffer_ref_t go_m{scratch_.moe_grp_off.handle(), moff, msz};
+          hrx_buffer_ref_t gc_m{scratch_.moe_grp_cnt.handle(), moff, msz};
+          hrx_buffer_ref_t wr_m[9] = {scratch_.q_full.ref(), qw.ref(), sc.ref(), sv.ref(),
+                                      ge_m, go_m, gc_m, scratch_.moe_sorted.ref(), y_out.ref()};
+          ctx_->dispatch(mod_moe_prod_, cfg_.repack_b128 ? "htr_k3_moe_prefill_wmma_w32soa4_bf16" : "htr_k3_moe_prefill_wmma_bf16", H_MOE / 128,
+                         static_cast<uint32_t>(G_mid), 1, wr_m, 9, &wargs, sizeof(wargs));
+        }
+      };
+      auto run_wmma_proj = [&](const HrxBuffer& x_in, const HrxBuffer& qw, const HrxBuffer& sc,
+                               const HrxBuffer& su, const HrxBuffer& sv, const HrxBuffer& y_out,
+                               int32_t in_per_slot) {
+        struct { int32_t N, topk, ips; } pargs{H_MOE, TOPK, in_per_slot};
+        hrx_buffer_ref_t pr[4] = {x_in.ref(), scratch_.topk_ids.ref(), su.ref(), scratch_.q_full.ref()};
+        ctx_->dispatch(mod_moe_prod_, "htr_moe_fwht128_su_bf16_to_f16", H_MOE / 128,
+                       static_cast<uint32_t>(T), TOPK, pr, 4, &pargs, sizeof(pargs));
+        run_wmma_gemm(qw, sc, sv, y_out);
+      };
+      run_wmma_proj(scratch_.moe_lat, moe.w1_qw, moe.w1_sc, moe.w1_su, moe.w1_sv, scratch_.attn_out, 0);
+      run_wmma_proj(scratch_.moe_lat, moe.w3_qw, moe.w3_sc, moe.w3_su, moe.w3_sv, scratch_.vha_out, 0);
+      int32_t n_arg = H_MOE;
+      hrx_buffer_ref_t sr[5] = {scratch_.attn_out.ref(), scratch_.vha_out.ref(),
+                                scratch_.topk_ids.ref(), moe.w2_su.ref(), scratch_.q_full.ref()};
+      ctx_->dispatch(mod_moe_prod_, "situ_mul_fwht128_su_bf16_to_f16", H_MOE / 128,
+                     static_cast<uint32_t>(T * TOPK), 1, sr, 5, &n_arg, 4);
+      run_wmma_gemm(moe.w2_qw, moe.w2_sc, moe.w2_sv, scratch_.vha_out);
+    }
+    }
+  } else {
+    if (T >= 2 && T <= 50 && cfg_.repack_b128 && has_moe_dedup_) {
+      // 100% GPU-side expert deduplication (1..4 tokens/expert, ZERO CPU sync, HrxGraph-capturable!)
+      struct { int32_t T_d, topk; } pargs{T, TOPK};
+      hrx_buffer_ref_t prefs[7] = {
+          scratch_.topk_ids.ref(), scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
+          scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(),
+          scratch_.moe_num_grp.ref()};
+      ctx_->dispatch(mod_moe_dedup_, "moe_plan_bucket4_gpu", 1, 1, 1, prefs, 7, &pargs, sizeof(pargs));
+      const char* k_ded = (moe.expert_K == 2)
+          ? "htr_k2_moe_gemv_dedup4_w32soa4_bf16"
+          : "htr_k3_moe_gemv_dedup4_w32soa4_bf16";
+      const uint32_t max_g = static_cast<uint32_t>(T * TOPK);
+      struct { int32_t M, N, ips; } da0{H_MOE, H_MOE, 0};
+      static const bool use_p9_dedup = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+      if ((moe.expert_K == 3 && use_p9_dedup) || (moe.expert_K == 2 && has_p29_dspark_ && use_p9_dedup)) {
+        hrx_buffer_ref_t d_w13[15] = {
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            scratch_.moe_lat.ref(), moe.w1_su.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+            scratch_.attn_out.ref()};
+        if (moe.expert_K == 3) {
+          ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w13, 15, &da0, sizeof(da0));
+        } else {
+          ctx_->dispatch(mod_p29_dspark_, "htr_k2_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w13, 15, &da0, sizeof(da0));
+        }
+      } else {
+        hrx_buffer_ref_t d_w1[12] = {moe.w1_qw.ref(), scratch_.moe_lat.ref(), moe.w1_sc.ref(), moe.w1_su.ref(), moe.w1_sv.ref(),
+                                     scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                     scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                     scratch_.attn_out.ref()};
+        if (use_dag) ctx_->graph_fork_begin();
+        ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w1, 12, &da0, sizeof(da0));
+        if (use_dag) ctx_->graph_fork_branch();
+        hrx_buffer_ref_t d_w3[12] = {moe.w3_qw.ref(), scratch_.moe_lat.ref(), moe.w3_sc.ref(), moe.w3_su.ref(), moe.w3_sv.ref(),
+                                     scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                     scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                     scratch_.vha_out.ref()};
+        ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w3, 12, &da0, sizeof(da0));
+        if (use_dag) ctx_->graph_fork_join();
+        run_situ_and_mul(scratch_.attn_out, scratch_.vha_out, scratch_.attn_out, T * TOPK * H_MOE);
+      }
+      struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
+      hrx_buffer_ref_t d_w2[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                   scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                   scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                   scratch_.vha_out.ref()};
+      ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w2, 12, &da1, sizeof(da1));
+    } else {
+    // Decode path (fused su+FWHT128 prologue into 4 KiB LDS + fused epilogue!)
+    const char* k_moe = (moe.expert_K == 2)
+        ? (cfg_.repack_b128 ? "htr_k2_moe_gemv_w32soa4_bf16" : "htr_k2_moe_gemv_native_bf16")
+        : (cfg_.repack_b128 ? "htr_k3_moe_gemv_w32soa4_bf16" : "htr_k3_moe_gemv_native_bf16");
+    struct { int32_t M, N, topk, in_per_slot; } margs0{H_MOE, H_MOE, TOPK, 0};
+    hrx_buffer_ref_t r_w1[7] = {moe.w1_qw.ref(), scratch_.moe_lat.ref(), scratch_.topk_ids.ref(),
+                                moe.w1_sc.ref(), moe.w1_su.ref(), moe.w1_sv.ref(), scratch_.attn_out.ref()};
+    if (use_dag) ctx_->graph_fork_begin();
+    ctx_->dispatch(mod_moe_prod_, k_moe, H_MOE / 128, static_cast<uint32_t>(T), TOPK,
+                   r_w1, 7, &margs0, sizeof(margs0));
+    if (use_dag) ctx_->graph_fork_branch();
+    hrx_buffer_ref_t r_w3[7] = {moe.w3_qw.ref(), scratch_.moe_lat.ref(), scratch_.topk_ids.ref(),
+                                moe.w3_sc.ref(), moe.w3_su.ref(), moe.w3_sv.ref(), scratch_.vha_out.ref()};
+    ctx_->dispatch(mod_moe_prod_, k_moe, H_MOE / 128, static_cast<uint32_t>(T), TOPK,
+                   r_w3, 7, &margs0, sizeof(margs0));
+    if (use_dag) ctx_->graph_fork_join();
+    run_situ_and_mul(scratch_.attn_out, scratch_.vha_out, scratch_.attn_out, T * TOPK * H_MOE);
+    struct { int32_t M, N, topk, in_per_slot; } margs1{H_MOE, H_MOE, TOPK, 1};
+    hrx_buffer_ref_t r_w2[7] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), scratch_.topk_ids.ref(),
+                                moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(), scratch_.vha_out.ref()};
+    ctx_->dispatch(mod_moe_prod_, k_moe, H_MOE / 128, static_cast<uint32_t>(T), TOPK,
+                   r_w2, 7, &margs1, sizeof(margs1));
+    }
+  }
+
+  static const bool use_moe_comb_i8 = (!std::getenv("HTR_MOE_COMB_I8") || std::atoi(std::getenv("HTR_MOE_COMB_I8")) != 0);
+  const bool fuse_comb_i8 = (use_moe_comb_i8 && !use_dag && has_p16_iu8_ && cfg_.repack_b128 && T >= 128 &&
+                             (!std::getenv("HTR_P16_IU8") || std::atoi(std::getenv("HTR_P16_IU8")) != 0));
+
+  // 6) Top-K weighted combine -> moe_red [T, 2048] -> latent_norm -> moe_normed [T, 2048]
+  //    (Skipped here when fuse_comb_i8=true: fused into 1-pass combine+RMSNorm+FWHT128->i8 right before fc2_latent!)
+  if (!fuse_comb_i8) {
+    struct { int32_t H, topk, add_out; } cargs{H_MOE, TOPK, 0};
+    hrx_buffer_ref_t r_cmb[3] = {scratch_.vha_out.ref(), scratch_.topk_w.ref(), scratch_.moe_red.ref()};
+    ctx_->dispatch(mod_moe_prod_, "moe_combine_topk_bf16", H_MOE / 128, static_cast<uint32_t>(T), 1,
+                   r_cmb, 3, &cargs, sizeof(cargs));
+    run_rmsnorm(scratch_.moe_red, moe.latent_norm, scratch_.moe_normed, T, H_MOE);
+  }
+
+  // 7) Branch B: Shared expert MLP (overlaps completely with Routed MoE in DAG mode!), then join before fc2_latent(add_out=1)!
+  if (use_dag) {
+    ctx_->graph_fork_branch();
+    ctx_->graph_fork_begin();
+    run_htr_k5_linear(moe.sh_w1, x_bf16, scratch_.moe_sh_g, T, false, 0, 1);
+    ctx_->graph_fork_branch();
+    run_htr_k5_linear(moe.sh_w3, x_bf16, scratch_.moe_sh_u, T, false, 0, 2);
+    ctx_->graph_fork_join();
+    run_situ_and_mul(scratch_.moe_sh_g, scratch_.moe_sh_u, scratch_.moe_sh_act, T * H_MOE);
+    run_htr_k5_linear(moe.sh_w2, scratch_.moe_sh_act, out_bf16, T, false, 0, 1);
+    ctx_->graph_fork_join();
+  } else if (use_fullbox_sh) {
+    // FullBox Mode 2: 32-tile XDNA2 NPU + Zen 5 computed shared_expert concurrently with GPU routed MoE!
+    // Run fc2_latent(add_out=false) on GPU first to maximize NPU overlap window, then join + add!
+    if (fuse_comb_i8) {
+      hrx_buffer_ref_t fc_refs[7] = {
+          scratch_.vha_out.ref(), scratch_.topk_w.ref(), moe.latent_norm.ref(),
+          moe.fc2_latent.su.ref(), scratch_.xt_f16.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
+      ctx_->dispatch(mod_p16_iu8_, "moe_combine_topk_rmsnorm_fwht128_su_to_i8_k2048",
+                     1, static_cast<uint32_t>(T), 1, fc_refs, 7);
+      sp_mark(sp_comb);
+      run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, out_bf16, T, false, 0, 0, true, true);
+      sp_mark(sp_fc2);
+    } else {
+      run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, out_bf16, T, false, 0, 0);
+      sp_mark(sp_fc2);
+    }
+    ctx_->flush();  // Submit GPU routed MoE + fc2_latent to hardware BEFORE waiting on NPU!
+    fullbox_sh_->wait_and_add(fullbox_layer, out_bf16, T);
+    sp_mark(sp_shw);
+    if (sp_on) {
+      double tot = sp_shl + sp_rt + sp_fc1 + sp_plan + sp_fwht + sp_w13 + sp_w2 + sp_comb + sp_fc2 + sp_shw;
+      std::printf("[SUBPROF MOE L1 T=4096] tot=%.2fms (x42=%.0fms) | sh_l=%.2f rt=%.2f fc1=%.2f plan=%.2f fwht=%.2f w1w3=%.2f w2=%.2f comb=%.2f fc2=%.2f sh_w=%.2f\n",
+                  tot, tot*42.0, sp_shl, sp_rt, sp_fc1, sp_plan, sp_fwht, sp_w13, sp_w2, sp_comb, sp_fc2, sp_shw);
+      std::fflush(stdout);
+    }
+    return;
+  } else {
+    run_htr_k5_linear(moe.sh_w1, x_bf16, scratch_.moe_sh_g, T, false);
+    run_htr_k5_linear(moe.sh_w3, x_bf16, scratch_.moe_sh_u, T, false);
+    run_situ_and_mul(scratch_.moe_sh_g, scratch_.moe_sh_u, scratch_.moe_sh_act, T * H_MOE);
+    run_htr_k5_linear(moe.sh_w2, scratch_.moe_sh_act, out_bf16, T, false);
+  }
+  if (fuse_comb_i8) {
+    hrx_buffer_ref_t fc_refs[7] = {
+        scratch_.vha_out.ref(), scratch_.topk_w.ref(), moe.latent_norm.ref(),
+        moe.fc2_latent.su.ref(), scratch_.xt_f16.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
+    ctx_->dispatch(mod_p16_iu8_, "moe_combine_topk_rmsnorm_fwht128_su_to_i8_k2048",
+                   1, static_cast<uint32_t>(T), 1, fc_refs, 7);
+    run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, out_bf16, T, true, 0, 0, true, true);
+  } else {
+    run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, out_bf16, T, true, 0, 0);
+  }
+}
+
+void Ernie55Engine::run_rmsnorm(const HrxBuffer& x, const HrxBuffer& w, const HrxBuffer& out, int T, int dim) {
+  const char* kname = "rmsnorm_bf16_4096";
+  if (dim == 512) kname = "rmsnorm_bf16_512";
+  else if (dim == 1024) kname = "rmsnorm_bf16_1024";
+  else if (dim == 2048) kname = "rmsnorm_bf16_2048";
+  uint32_t eps_u32 = f32_bits(1e-6f);
+  hrx_buffer_ref_t refs[3] = {x.ref(), w.ref(), out.ref()};
+  ctx_->dispatch(mod_glue_, kname, static_cast<uint32_t>(T), 1, 1, refs, 3, &eps_u32, 4);
+}
+
+void Ernie55Engine::run_situ_and_mul(const HrxBuffer& gate, const HrxBuffer& up,
+                                     const HrxBuffer& out, int n_elems) {
+  hrx_buffer_ref_t refs[3] = {gate.ref(), up.ref(), out.ref()};
+  ctx_->dispatch(mod_glue_, "situ_and_mul_bf16", static_cast<uint32_t>(n_elems / 2048), 1, 1, refs, 3);
+}
+
+void Ernie55Engine::run_argmax_logits(int T) {
+  constexpr int32_t V = Ernie55Config::VOCAB_SIZE;
+  constexpr int32_t GX = V / 256;
+  struct { int32_t v_dim, gx_dim; } a1{V, GX};
+  int32_t gx = GX;
+  hrx_buffer_ref_t r1[3] = {scratch_.logits_f32.ref(), scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref()};
+  hrx_buffer_ref_t r2[3] = {scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref(), scratch_.out_tok.ref()};
+  ctx_->dispatch(mod_misc_, "argmax_f32_stage1", GX, static_cast<uint32_t>(T), 1, r1, 3, &a1, sizeof(a1));
+  ctx_->dispatch(mod_misc_, "argmax_f32_stage2", static_cast<uint32_t>(T), 1, 1, r2, 3, &gx, 4);
+}
+
+void Ernie55Engine::run_lm_head_and_argmax(const HrxBuffer& res_in, int T) {
+  run_mhc_head_contract(res_in, scratch_.sub_out, T);
+  run_rmsnorm(scratch_.sub_out, weights_.final_norm, scratch_.final_h, T, Ernie55Config::HIDDEN_SIZE);
+  run_htr_k5_linear(weights_.lm_head, scratch_.final_h, scratch_.logits_bf16, T, false);
+  int32_t v_dim = Ernie55Config::VOCAB_SIZE;
+  hrx_buffer_ref_t mrefs[4] = {scratch_.logits_bf16.ref(), weights_.multimax_ranges.ref(),
+                               weights_.multimax_ts.ref(), scratch_.logits_f32.ref()};
+  ctx_->dispatch(mod_misc_, "bf16_to_f32_multimax", Ernie55Config::VOCAB_SIZE / 512,
+                 static_cast<uint32_t>(T), 1, mrefs, 4, &v_dim, 4);
+  run_argmax_logits(T);
+}
+
+
+void Ernie55Engine::run_hca_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int T) {
+  const auto& hca = weights_.layers[layer_idx].hca;
+  // 1) q_c = rmsnorm(q_down(x)), kv_c = rmsnorm(kv_proj(x))
+  run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false);
+  run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+  run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false);
+  run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+  // 2) o_gate = gate_proj(q_c) [T, 8192], q = q_up(q_c) [T, 64, 512]
+  run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
+  run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+  uint32_t eps_u32 = f32_bits(1e-6f);
+  {
+    static const bool use_p9_qnr = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+    if (use_p9_qnr) {
+      struct { uint32_t eps; int32_t sm; } qnr_a{eps_u32, 0};
+      hrx_buffer_ref_t qnr_r[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "q_rmsnorm_rope_gptj64_bf16_512", 64, static_cast<uint32_t>(T), 1,
+                     qnr_r, 3, &qnr_a, sizeof(qnr_a));
+    } else {
+      hrx_buffer_ref_t qn_ref[1] = {scratch_.q_full.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "rmsnorm_noweight_bf16_512", static_cast<uint32_t>(T * 64), 1, 1,
+                     qn_ref, 1, &eps_u32, 4);
+      struct { int32_t tok_s, head_s, roff, sm; } q_rargs{64 * 512 * 2, 512 * 2, 448 * 2, 0};
+      hrx_buffer_ref_t qr_refs[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1,
+                     qr_refs, 3, &q_rargs, sizeof(q_rargs));
+    }
+  }
+  struct { int32_t tok_s, head_s, roff, sm; } k_rargs{512 * 2, 512 * 2, 448 * 2, 0};
+  hrx_buffer_ref_t kr_refs[3] = {scratch_.kv_c.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1,
+                 kr_refs, 3, &k_rargs, sizeof(k_rargs));
+}
+
+void Ernie55Engine::run_hca_post_proj(int layer_idx, const HrxBuffer& attn_out_bf16,
+                                      const HrxBuffer& out_bf16, int T) {
+  run_hca_post_proj_w(weights_.layers[layer_idx].hca, attn_out_bf16, out_bf16, T);
+}
+
+void Ernie55Engine::run_hca_post_proj_w(const HcaAttnWeights& hca, const HrxBuffer& attn_out_bf16,
+                                        const HrxBuffer& out_bf16, int T, int fullbox_layer) {
+  const bool use_fb_hca = (fullbox_layer >= 0 && fullbox_attn_ && fullbox_attn_->has_hca(fullbox_layer) &&
+                           T >= 512 && cfg_.repack_b128 && has_vha_wmma_ && !ctx_->capturing_graph());
+  const bool use_fb_hca_full = (use_fb_hca && !fullbox_attn_->is_lite());
+  const bool use_fb_hca_lite = (use_fb_hca && fullbox_attn_->is_lite());
+  // 1+2) Fused VHA post-mix + 8-group FWHT-128+su (Bundle P9: 0-ULP, eliminates 256 MiB vha_out round-trip!)
+  static const bool use_p9_vha = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+  static const bool use_p18_woa = (!std::getenv("HTR_P18_WOA") || std::atoi(std::getenv("HTR_P18_WOA")) != 0);
+  static const bool want_subprof_post = (std::getenv("HTR_SUBPROF") && std::atoi(std::getenv("HTR_SUBPROF")) != 0);
+  const bool sp_post = (want_subprof_post && T == 4096 && fullbox_layer == 1);
+  double p_t0 = 0, p_vha = 0, p_woa = 0, p_og = 0, p_wob = 0;
+  auto p_mark = [&](double& acc) {
+    if (!sp_post) return;
+    ctx_->sync();
+    double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    acc = now - p_t0;
+    p_t0 = now;
+  };
+  if (sp_post) {
+    ctx_->sync();
+    p_t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  if (cfg_.repack_b128 && !use_fb_hca_full && T >= 128 && has_p18_woa8g_ && use_p18_woa) {
+    // Bundle P18: Fused VHA-Mix+FWHT-128->int8 (contiguous [8,T,4096]) + Direct INT8 WMMA woa_8g (39.7 TF/s!)
+    int32_t t_arg = T;
+    hrx_buffer_ref_t vf_refs[6] = {hca.vha_m_bf16.ref(), attn_out_bf16.ref(), hca.woa_su.ref(),
+                                   scratch_.vha_out.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
+    ctx_->dispatch(mod_p18_woa8g_, "vha_mix_fwht128_su_8g_wmma_i8", 2, static_cast<uint32_t>((T + 7) / 8), 1,
+                   vf_refs, 6, &t_arg, 4);
+    p_mark(p_vha);
+    struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+    hrx_buffer_ref_t w8r[7] = {scratch_.vha_out.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref(),
+                               hca.woa_qw.ref(), hca.woa_scales.ref(), hca.woa_sv.ref(), scratch_.wo_a.ref()};
+    ctx_->dispatch(mod_p18_woa8g_, "htr_k5_woa_8g_wmma_iu8_bn256_t128_contig_bf16", 1024 / 256,
+                   static_cast<uint32_t>((T + 127) / 128), 8, w8r, 7, &w8a, sizeof(w8a));
+    p_mark(p_woa);
+  } else if (cfg_.repack_b128) {
+    const HrxBuffer* woa_xt = &scratch_.attn_out;
+    if (has_vha_wmma_ && use_p9_vha) {
+      static const bool use_p15_vha = (!std::getenv("HTR_P15") || std::atoi(std::getenv("HTR_P15")) != 0);
+      int32_t t_arg = T;
+      hrx_buffer_ref_t vf_refs[4] = {hca.vha_m_bf16.ref(), attn_out_bf16.ref(), hca.woa_su.ref(), scratch_.vha_out.ref()};
+      if (has_p15a_ && use_p15_vha && T >= 16) {
+        ctx_->dispatch(mod_p15a_, "vha_mix_fwht128_su_8g_wmma_f16_v2", 4, static_cast<uint32_t>((T + 15) / 16), 1,
+                       vf_refs, 4, &t_arg, 4);
+      } else {
+        ctx_->dispatch(mod_vha_wmma_, "vha_mix_fwht128_su_8g_wmma_f16", 4, static_cast<uint32_t>((T + 3) / 4), 1,
+                       vf_refs, 4, &t_arg, 4);
+      }
+      woa_xt = &scratch_.vha_out;
+    } else {
+      int32_t d_bytes = 512 * 2;
+      hrx_buffer_ref_t vrefs[3] = {hca.vha_m_bf16.ref(), attn_out_bf16.ref(), scratch_.vha_out.ref()};
+      if (has_vha_wmma_) {
+        struct { int32_t T_d, db; } va{T, d_bytes};
+        ctx_->dispatch(mod_vha_wmma_, "vha_mix_wmma_bf16", 512 / 64, static_cast<uint32_t>((T + 3) / 4), 1,
+                       vrefs, 3, &va, sizeof(va));
+      } else {
+        ctx_->dispatch(mod_attn_moe_, "vha_mix_bf16", 512 / 64, 8, static_cast<uint32_t>(T),
+                       vrefs, 3, &d_bytes, 4);
+      }
+      struct { int32_t G, N; } f8a{8, 4096};
+      hrx_buffer_ref_t f8r[3] = {scratch_.vha_out.ref(), hca.woa_su.ref(), scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_fwht128_su_8g_bf16_to_f16", 4096 / 128, 8, static_cast<uint32_t>(T),
+                     f8r, 3, &f8a, sizeof(f8a));
+    }
+    if (T >= 2 && T <= 8) {
+      struct { int32_t T_d, G, M, N, add; } m8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t m8r[5] = {hca.woa_qw.ref(), woa_xt->ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_mt_w32soa4_bf16", 1024 / 128, 8, 1,
+                     m8r, 5, &m8a, sizeof(m8a));
+    } else if (T >= 9 && T <= 16) {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {woa_xt->ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_t16_w32soa4_bf16", 1024 / 128,
+                     1, 8, w8r, 5, &w8a, sizeof(w8a));
+    } else if (T >= 17 && T <= 32) {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {woa_xt->ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_t32_w32soa4_bf16", 1024 / 128,
+                     static_cast<uint32_t>((T + 31) / 32), 8, w8r, 5, &w8a, sizeof(w8a));
+    } else if (use_fb_hca_full) {
+      // Full-Box Phase 2A: GPU runs groups 0..4 || XDNA2 NPU runs groups 5..7 (in rotated FP16 vha_out basis!)
+      fullbox_attn_->launch_hca_woa_npu3(fullbox_layer, *woa_xt, T);
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {woa_xt->ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_bn256_t128_w32soa4_bf16", 1024 / 256,
+                     static_cast<uint32_t>((T + 127) / 128), FullBoxAttnOffload::WOA_GPU_GROUPS,
+                     w8r, 5, &w8a, sizeof(w8a));
+    } else if (T >= 128 && (!std::getenv("HTR_P10") || std::atoi(std::getenv("HTR_P10")) != 0)) {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {woa_xt->ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_bn256_t128_w32soa4_bf16", 1024 / 256,
+                     static_cast<uint32_t>((T + 127) / 128), 8, w8r, 5, &w8a, sizeof(w8a));
+    } else if (T >= 65 && (!std::getenv("HTR_T128") || std::atoi(std::getenv("HTR_T128")) != 0)) {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {woa_xt->ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_t128_w32soa4_bf16", 1024 / 128,
+                     static_cast<uint32_t>((T + 127) / 128), 8, w8r, 5, &w8a, sizeof(w8a));
+    } else if (T > 32) {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {woa_xt->ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_w32soa4_bf16", 1024 / 128,
+                     static_cast<uint32_t>((T + 63) / 64), 8, w8r, 5, &w8a, sizeof(w8a));
+    } else {
+      struct { int32_t G, M, N, add; } g8a{8, 1024, 4096, 0};
+      hrx_buffer_ref_t g8r[5] = {hca.woa_qw.ref(), woa_xt->ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_w32soa4_bf16", 1024 / 128, 8, static_cast<uint32_t>(T),
+                     g8r, 5, &g8a, sizeof(g8a));
+    }
+  } else {
+    int32_t d_bytes = 512 * 2;
+    hrx_buffer_ref_t vrefs[3] = {hca.vha_m_bf16.ref(), attn_out_bf16.ref(), scratch_.vha_out.ref()};
+    if (has_vha_wmma_) {
+      struct { int32_t T_d, db; } va{T, d_bytes};
+      ctx_->dispatch(mod_vha_wmma_, "vha_mix_wmma_bf16", 512 / 64, static_cast<uint32_t>((T + 3) / 4), 1,
+                     vrefs, 3, &va, sizeof(va));
+    } else {
+      ctx_->dispatch(mod_attn_moe_, "vha_mix_bf16", 512 / 64, 8, static_cast<uint32_t>(T),
+                     vrefs, 3, &d_bytes, 4);
+    }
+    const HrxBuffer* in_src = &scratch_.vha_out;
+    const HrxBuffer* out_dst = &scratch_.wo_a;
+    if (T > 1) {
+      struct { int32_t a, b, db; } ta{T, 8, 4096 * 2};
+      hrx_buffer_ref_t tr[2] = {scratch_.vha_out.ref(), scratch_.wo_a_in_t.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "transpose_2d_blk", (4096 * 2) / 2048, 8, static_cast<uint32_t>(T),
+                     tr, 2, &ta, sizeof(ta));
+      in_src = &scratch_.wo_a_in_t;
+      out_dst = &scratch_.wo_a_out_t;
+    }
+    const size_t qw_g = 64ULL * 256ULL * 40ULL * 4ULL;
+    const size_t sc_g = 1024ULL * 2ULL;
+    const size_t su_g = 512ULL;
+    const size_t sv_g = 128ULL;
+    const size_t in_g = size_t(T) * 4096ULL * 2ULL;
+    const size_t out_g = size_t(T) * 1024ULL * 2ULL;
+    for (int g = 0; g < 8; ++g) {
+      hrx_buffer_ref_t x_sl{in_src->handle(), g * in_g, in_g};
+      hrx_buffer_ref_t su_sl{hca.woa_su.handle(), g * su_g, su_g};
+      int32_t n_arg = 4096;
+      hrx_buffer_ref_t pr[3] = {x_sl, su_sl, scratch_.xt_f16.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_fwht128_su_bf16_to_f16", 4096 / 128, static_cast<uint32_t>(T), 1,
+                     pr, 3, &n_arg, 4);
+      hrx_buffer_ref_t qw_sl{hca.woa_qw.handle(), g * qw_g, qw_g};
+      hrx_buffer_ref_t sc_sl{hca.woa_scales.handle(), g * sc_g, sc_g};
+      hrx_buffer_ref_t sv_sl{hca.woa_sv.handle(), g * sv_g, sv_g};
+      hrx_buffer_ref_t y_sl{out_dst->handle(), g * out_g, out_g};
+      if (T >= 16) {
+        struct { int32_t T, M, K, add; } wa{T, 1024, 4096, 0};
+        hrx_buffer_ref_t wr[5] = {scratch_.xt_f16.ref(), qw_sl, sc_sl, sv_sl, y_sl};
+        ctx_->dispatch(mod_k5_prod_, "htr_k5_wmma_prefill_bf16", 1024 / 128,
+                       static_cast<uint32_t>((T + 63) / 64), 1, wr, 5, &wa, sizeof(wa));
+      } else {
+        struct { int32_t M, N, add; } ga{1024, 4096, 0};
+        hrx_buffer_ref_t gr[5] = {qw_sl, scratch_.xt_f16.ref(), sc_sl, sv_sl, y_sl};
+        ctx_->dispatch(mod_k5_prod_, "htr_k5_gemv_native_bf16", 1024 / 128, static_cast<uint32_t>(T), 1,
+                       gr, 5, &ga, sizeof(ga));
+      }
+    }
+    if (T > 1) {
+      struct { int32_t a, b, db; } tb{8, T, 1024 * 2};
+      hrx_buffer_ref_t tr2[2] = {scratch_.wo_a_out_t.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "transpose_2d_blk", (1024 * 2) / 2048, static_cast<uint32_t>(T), 8,
+                     tr2, 2, &tb, sizeof(tb));
+    }
+  }
+  // 3) sigmoid(o_gate) * wo_a -> wo_b [4096, 8192] -> out_bf16
+  static const bool use_fb_fused_i8 = (!std::getenv("HTR_FB_FUSED_I8") || std::atoi(std::getenv("HTR_FB_FUSED_I8")) != 0);
+  if (use_fb_hca_lite) {
+    if (use_fb_fused_i8 && has_p16_iu8_ && cfg_.repack_b128 && T >= 128 &&
+        (!std::getenv("HTR_P16_IU8") || std::atoi(std::getenv("HTR_P16_IU8")) != 0)) {
+      fullbox_attn_->finish_hca_ogate_sigmul_fwht_i8_lite(
+          fullbox_layer, scratch_.wo_a, hca.wo_b.su,
+          scratch_.xt_f16, scratch_.xt_ascale, scratch_.xt_abias, T);
+      p_mark(p_og);
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, out_bf16, T, false, 0, 0, true, true);
+      p_mark(p_wob);
+      if (sp_post) {
+        std::printf("  [SUBPROF HCA_POST L1] vha=%.2f woa=%.2f og_f=%.2f wob=%.2f (tot=%.2fms)\n",
+                    p_vha, p_woa, p_og, p_wob, p_vha+p_woa+p_og+p_wob);
+        std::fflush(stdout);
+      }
+    } else {
+      fullbox_attn_->finish_hca_ogate_sigmul_lite(fullbox_layer, scratch_.wo_a, T);
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, out_bf16, T, false);
+    }
+  } else if (use_fb_hca_full) {
+    ctx_->flush();  // Submit GPU wo_a(0..4) immediately so GPU & NPU wo_a(5..7) run in parallel!
+    fullbox_attn_->finish_hca_woa_and_sigmul_ogate(fullbox_layer, scratch_.wo_a, T);
+    static const int cfg_wob_npu = []() {
+      const char* ev = std::getenv("HTR_FB_WOB_NPU");
+      return ev ? std::max(0, std::min(2048, (std::atoi(ev) / 512) * 512)) : 2048;
+    }();
+    int T_wob_npu = (T >= 1024) ? std::min(cfg_wob_npu, ((T - 512) / 512) * 512) : 0;
+    if (T_wob_npu >= 512) {
+      fullbox_attn_->launch_hca_wob_npu(fullbox_layer, scratch_.wo_a, T_wob_npu);
+      int T_gpu = T - T_wob_npu;
+      hrx_buffer_ref_t x_gpu{scratch_.wo_a.handle(), size_t(T_wob_npu) * 8192ULL * 2ULL,
+                             size_t(T_gpu) * 8192ULL * 2ULL};
+      hrx_buffer_ref_t o_gpu{out_bf16.handle(), size_t(T_wob_npu) * 4096ULL * 2ULL,
+                             size_t(T_gpu) * 4096ULL * 2ULL};
+      run_htr_k5_linear_ref(hca.wo_b, x_gpu, o_gpu, T_gpu, false);
+      ctx_->flush();  // Submit GPU wo_b immediately so GPU & NPU wo_b run in parallel!
+      fullbox_attn_->finish_hca_wob_npu(fullbox_layer, out_bf16, T_wob_npu);
+    } else {
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, out_bf16, T, false);
+    }
+  } else {
+    static const bool use_p12 = (!std::getenv("HTR_P12") || std::atoi(std::getenv("HTR_P12")) != 0);
+    static const bool use_p16_iu8 = (!std::getenv("HTR_P16_IU8") || std::atoi(std::getenv("HTR_P16_IU8")) != 0);
+    if (has_p16_iu8_ && use_p16_iu8 && cfg_.repack_b128 && T >= 128) {
+      hrx_buffer_ref_t sfr[6] = {scratch_.o_gate.ref(), scratch_.wo_a.ref(), hca.wo_b.su.ref(),
+                                 scratch_.xt_f16.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
+      ctx_->dispatch(mod_p16_iu8_, "sigmoid_mul_fwht128_su_bf16_to_i8_k8192",
+                     1, static_cast<uint32_t>(T), 1, sfr, 6);
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, out_bf16, T, false, 0, 0, true, true);
+    } else if (has_p12_ && use_p12) {
+      struct { int32_t T_d, N; } sfa{T, 8192};
+      hrx_buffer_ref_t sfr[4] = {scratch_.o_gate.ref(), scratch_.wo_a.ref(), hca.wo_b.su.ref(), scratch_.xt_f16.ref()};
+      ctx_->dispatch(mod_p12_, "sigmoid_mul_fwht128_su_bf16_to_f16_w4",
+                     8192 / 512, static_cast<uint32_t>((T + 3) / 4), 1, sfr, 4, &sfa, sizeof(sfa));
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, out_bf16, T, false, 0, 0, true);
+    } else {
+      hrx_buffer_ref_t srefs[3] = {scratch_.o_gate.ref(), scratch_.wo_a.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_glue_, "sigmoid_mul_bf16", static_cast<uint32_t>((T * 8192) / 2048), 1, 1, srefs, 3);
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, out_bf16, T, false);
+    }
+  }
+}
+
+void Ernie55Engine::run_dsa_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int T) {
+  const auto& dsa = weights_.layers[layer_idx].dsa;
+  // 1) q_c = rmsnorm(q_a(x)), kv_lora = bf16_gemv_bf16(x, kv_a_mqa) [T, 576]
+  run_htr_k5_linear(dsa.q_a, x_bf16, scratch_.q_c, T, false);
+  run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T, 1024);
+  hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } kva{T, 576, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 576 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                   kvr, 3, &kva, sizeof(kva));
+  } else {
+    struct { int32_t m_dim, k_bytes; } kva{576, 4096 * 2};
+    ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 576 / 8, static_cast<uint32_t>(T), 1,
+                   kvr, 3, &kva, sizeof(kva));
+  }
+  // 2) o_gate = gate_proj(q_c) [T, 16384], q = q_b(q_c) [T, 64, 256]
+  run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
+  run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false);
+  // 3) Forward GPT-J RoPE on Q[..., 192:256] and K_pe (kv_c[..., 512:576])
+  struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
+  hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr, 3, &qra, sizeof(qra));
+  struct { int32_t tok_s, head_s, roff, sm; } kra{576 * 2, 576 * 2, 512 * 2, 0};
+  hrx_buffer_ref_t kr[3] = {scratch_.kv_c.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
+  // 4) Split Q -> q_nope [T*64, 192] + q_pe [T*64, 64]; absorb W_UK -> q_abs_np [T*64, 512]; concat -> q_abs_f16 [T*64, 576]
+  hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
+  ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T * 64), 1, 1, sr, 3);
+  hrx_buffer_ref_t dm_r[3] = {scratch_.dsa_q_nope.ref(), dsa.w_uk_bf16.ref(), scratch_.attn_out.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, H, M, K; } wargs{T, 64, 512, 192};
+    ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (512 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, H, M, Kb; } dm_a{T, 64, 512, 192 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "dsa_batched_bf16_gemm_t8", 512 / 8, 64, static_cast<uint32_t>((T + 7) / 8),
+                   dm_r, 3, &dm_a, sizeof(dm_a));
+  } else {
+    struct { int32_t H, M, Kb; } dm_a{64, 512, 192 * 2};
+    ctx_->dispatch(mod_misc_, "dsa_batched_bf16_gemv", 512 / 8, 64, static_cast<uint32_t>(T),
+                   dm_r, 3, &dm_a, sizeof(dm_a));
+  }
+  hrx_buffer_ref_t cr[3] = {scratch_.attn_out.ref(), scratch_.dsa_q_pe.ref(), scratch_.dsa_q_abs_f16.ref()};
+  ctx_->dispatch(mod_attn_helpers_, "dsa_concat_q_abs_f16", static_cast<uint32_t>(T * 64), 1, 1, cr, 3);
+}
+
+void Ernie55Engine::run_dsa_post_proj(int layer_idx, const HrxBuffer& attn_abs_bf16,
+                                      const HrxBuffer& out_bf16, int T, bool fb_ogate) {
+  const auto& dsa = weights_.layers[layer_idx].dsa;
+  static const bool want_sp_pp = (std::getenv("HTR_SUBPROF") && std::atoi(std::getenv("HTR_SUBPROF")) != 0);
+  static int first_pp_l = -1;
+  if (first_pp_l < 0) first_pp_l = layer_idx;
+  const bool sp_pp = (want_sp_pp && layer_idx == first_pp_l && T == 4096);
+  double p_wuv=0, p_vha=0, p_og=0, p_op=0;
+  auto pp_t0 = std::chrono::steady_clock::now();
+  if (sp_pp) { ctx_->sync(); pp_t0 = std::chrono::steady_clock::now(); }
+  auto pp_mark = [&](double& dst) {
+    if (!sp_pp) return;
+    ctx_->sync();
+    auto now = std::chrono::steady_clock::now();
+    dst = std::chrono::duration<double, std::milli>(now - pp_t0).count();
+    pp_t0 = now;
+  };
+  // 1) Absorb W_UV: attn_abs [T, 64, 512] -> attn_out [T, 64, 256]
+  hrx_buffer_ref_t dm_r[3] = {attn_abs_bf16.ref(), dsa.w_uv_bf16.ref(), scratch_.attn_out.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, H, M, K; } wargs{T, 64, 256, 512};
+    ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (256 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, H, M, Kb; } dm_a{T, 64, 256, 512 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "dsa_batched_bf16_gemm_t8", 256 / 8, 64, static_cast<uint32_t>((T + 7) / 8),
+                   dm_r, 3, &dm_a, sizeof(dm_a));
+  } else {
+    struct { int32_t H, M, Kb; } dm_a{64, 256, 512 * 2};
+    ctx_->dispatch(mod_misc_, "dsa_batched_bf16_gemv", 256 / 8, 64, static_cast<uint32_t>(T),
+                   dm_r, 3, &dm_a, sizeof(dm_a));
+  }
+  pp_mark(p_wuv);
+  // 2) VHA post-mix: [64, 64] @ [T, 64, 256] -> vha_out [T, 64, 256]
+  int32_t d_bytes = 256 * 2;
+  hrx_buffer_ref_t vrefs[3] = {dsa.vha_m_bf16.ref(), scratch_.attn_out.ref(), scratch_.vha_out.ref()};
+  if (has_vha_wmma_) {
+    struct { int32_t T_d, db; } va{T, d_bytes};
+    ctx_->dispatch(mod_vha_wmma_, "vha_mix_wmma_bf16", 256 / 64, static_cast<uint32_t>((T + 3) / 4), 1,
+                   vrefs, 3, &va, sizeof(va));
+  } else {
+    ctx_->dispatch(mod_attn_moe_, "vha_mix_bf16", 256 / 64, 8, static_cast<uint32_t>(T),
+                   vrefs, 3, &d_bytes, 4);
+  }
+  pp_mark(p_vha);
+  // 3) sigmoid(o_gate) * vha_out -> o_proj [4096, 16384] -> out_bf16
+  static const bool use_p12 = (!std::getenv("HTR_P12") || std::atoi(std::getenv("HTR_P12")) != 0);
+  static const bool use_fb_dsa_fused_i8 = (!std::getenv("HTR_FB_FUSED_I8") || std::atoi(std::getenv("HTR_FB_FUSED_I8")) != 0);
+  if (fb_ogate && fullbox_attn_) {
+    if (use_fb_dsa_fused_i8 && has_p16_iu8_ && cfg_.repack_b128 && T >= 128 &&
+        (!std::getenv("HTR_P16_IU8") || std::atoi(std::getenv("HTR_P16_IU8")) != 0)) {
+      fullbox_attn_->finish_dsa_sigmul_ogate_fwht_i8(
+          layer_idx, scratch_.vha_out, dsa.o_proj.su,
+          scratch_.xt_f16, scratch_.xt_ascale, scratch_.xt_abias, T);
+      pp_mark(p_og);
+      run_htr_k5_linear(dsa.o_proj, scratch_.vha_out, out_bf16, T, false, 0, 0, true, true);
+      pp_mark(p_op);
+      if (sp_pp) {
+        std::printf("  [SUBPROF DSA_POST L%d] wuv=%.2f vha=%.2f og_f=%.2f oproj=%.2f\n",
+                    layer_idx, p_wuv, p_vha, p_og, p_op);
+        std::fflush(stdout);
+      }
+    } else {
+      fullbox_attn_->finish_dsa_sigmul_ogate(layer_idx, scratch_.vha_out, T);
+      run_htr_k5_linear(dsa.o_proj, scratch_.vha_out, out_bf16, T, false);
+    }
+  } else if (has_p16_iu8_ && (!std::getenv("HTR_P16_IU8") || std::atoi(std::getenv("HTR_P16_IU8")) != 0) &&
+             cfg_.repack_b128 && T >= 128) {
+    hrx_buffer_ref_t sfr[6] = {scratch_.o_gate.ref(), scratch_.vha_out.ref(), dsa.o_proj.su.ref(),
+                               scratch_.xt_f16.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
+    ctx_->dispatch(mod_p16_iu8_, "sigmoid_mul_fwht128_su_bf16_to_i8_k16384",
+                   1, static_cast<uint32_t>(T), 1, sfr, 6);
+    run_htr_k5_linear(dsa.o_proj, scratch_.vha_out, out_bf16, T, false, 0, 0, true, true);
+  } else if (has_p12_ && use_p12) {
+    struct { int32_t T_d, N; } sfa{T, 16384};
+    hrx_buffer_ref_t sfr[4] = {scratch_.o_gate.ref(), scratch_.vha_out.ref(), dsa.o_proj.su.ref(), scratch_.xt_f16.ref()};
+    ctx_->dispatch(mod_p12_, "sigmoid_mul_fwht128_su_bf16_to_f16_w4",
+                   16384 / 512, static_cast<uint32_t>((T + 3) / 4), 1, sfr, 4, &sfa, sizeof(sfa));
+    run_htr_k5_linear(dsa.o_proj, scratch_.vha_out, out_bf16, T, false, 0, 0, true);
+  } else {
+    hrx_buffer_ref_t srefs[3] = {scratch_.o_gate.ref(), scratch_.vha_out.ref(), scratch_.vha_out.ref()};
+    ctx_->dispatch(mod_glue_, "sigmoid_mul_bf16", static_cast<uint32_t>((T * 16384) / 2048), 1, 1, srefs, 3);
+    run_htr_k5_linear(dsa.o_proj, scratch_.vha_out, out_bf16, T, false);
+  }
+}
+
+
+void Ernie55Engine::run_hca_full(int layer_idx, int seq_id, const HrxBuffer& x_bf16,
+                                 const HrxBuffer& out_bf16, int T, int start_pos, bool defer_c128) {
+  run_hca_layer(weights_.layers[layer_idx].hca, kv_.hca_layers[layer_idx], seq_id,
+                x_bf16, out_bf16, T, start_pos, false, hca_layer_ord_[layer_idx], defer_c128, layer_idx);
+}
+
+void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& lkv, int seq_id,
+                                  const HrxBuffer& x_bf16, const HrxBuffer& out_bf16,
+                                  int T, int start_pos, bool force_decode_path, int hca_idx,
+                                  bool defer_c128, int fullbox_layer) {
+  const size_t swa_seq_bytes = size_t(kv_.swa_cap) * 584ULL;
+  const size_t cmp_seq_bytes = size_t(kv_.max_comp) * 584ULL;
+  hrx_buffer_ref_t swa_ref{lkv.swa_kv.handle(), size_t(seq_id) * swa_seq_bytes, swa_seq_bytes};
+  hrx_buffer_ref_t cmp_ref{lkv.comp_kv.handle(), size_t(seq_id) * cmp_seq_bytes, cmp_seq_bytes};
+
+  const bool use_dag = (ctx_->capturing_graph() && T <= 64);
+  static const bool use_p17_hca = (!std::getenv("HTR_P17_HCA") || std::atoi(std::getenv("HTR_P17_HCA")) != 0);
+  const int32_t n_cmp_est = (start_pos + T) >> 7;
+  const size_t p17_kv_bytes = size_t(kv_.swa_cap + 1) * 1024ULL + size_t(n_cmp_est + 1) * 1024ULL;
+  const bool will_p17_hca = (has_hca_p17_ && use_p17_hca && has_hca_f16_p13_ &&
+                             !use_dag && !force_decode_path && T >= 64 &&
+                             p17_kv_bytes <= scratch_.vha_out.size());
+  uint32_t eps_u32 = f32_bits(1e-6f);
+  int32_t do_rope = 1;
+
+  static const bool want_subprof_hca = (std::getenv("HTR_SUBPROF") && std::atoi(std::getenv("HTR_SUBPROF")) != 0);
+  const bool sp_hca = (want_subprof_hca && T == 4096 && fullbox_layer == 1);
+  double h_t0 = 0, h_cmp_l = 0, h_qd = 0, h_kv = 0, h_qup = 0, h_og_l = 0, h_kvi = 0, h_attn = 0, h_post = 0;
+  auto h_mark = [&](double& acc) {
+    if (!sp_hca) return;
+    ctx_->sync();
+    double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    acc = now - h_t0;
+    h_t0 = now;
+  };
+  if (sp_hca) {
+    ctx_->sync();
+    h_t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  if (use_dag) {
+    // 3-way parallel DAG fork (0 buffer overlap, slots 0..3):
+    //   Branch 0: q_down(xt=0) -> norm -> (o_gate(xt=0) || q_up(xt=3) -> rmsnorm_noweight -> rope)
+    //   Branch 1: kv_proj(xt=1) -> norm -> hca_kv_insert
+    //   Branch 2: deferred c128 comp_wkv(xt=2) -> comp_wgate(xt=2)
+    ctx_->graph_fork_begin();
+    // Branch 0
+    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false, 0, 0);
+    run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+    ctx_->graph_fork_begin();
+    run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0);
+    ctx_->graph_fork_branch();
+    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false, 0, 3);
+  {
+    static const bool use_p9_qnr = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+    if (use_p9_qnr) {
+      struct { uint32_t eps; int32_t sm; } qnr_a{eps_u32, 0};
+      hrx_buffer_ref_t qnr_r[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "q_rmsnorm_rope_gptj64_bf16_512", 64, static_cast<uint32_t>(T), 1,
+                     qnr_r, 3, &qnr_a, sizeof(qnr_a));
+    } else {
+      hrx_buffer_ref_t qn_ref[1] = {scratch_.q_full.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "rmsnorm_noweight_bf16_512", static_cast<uint32_t>(T * 64), 1, 1,
+                     qn_ref, 1, &eps_u32, 4);
+      struct { int32_t tok_s, head_s, roff, sm; } q_rargs{64 * 512 * 2, 512 * 2, 448 * 2, 0};
+      hrx_buffer_ref_t qr_refs[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1,
+                     qr_refs, 3, &q_rargs, sizeof(q_rargs));
+    }
+  }
+    ctx_->graph_fork_join();
+    // Branch 1
+    ctx_->graph_fork_branch();
+    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false, 0, 1);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+    hrx_buffer_ref_t irefs[5] = {scratch_.kv_c.ref(), scratch_.swa_slots.ref(), scratch_.positions.ref(),
+                                 kv_.rope_hca_cs.ref(), swa_ref};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(T), 1, 1,
+                   irefs, 5, &do_rope, 4);
+    // Branch 2 (deferred c128)
+    if (hca_idx >= 0 && has_c128_idx_ && defer_c128 && T <= Ernie55Scratchpad::C128_MAX_SAVE_T) {
+      ctx_->graph_fork_branch();
+      const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
+      hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),   size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
+      hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
+      run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T, false, 0, 2);
+      run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T, false, 0, 2);
+    }
+    ctx_->graph_fork_join();
+  } else {
+  const bool use_fb_hca = (fullbox_layer >= 0 && fullbox_attn_ && fullbox_attn_->has_hca(fullbox_layer) &&
+                           T >= 512 && cfg_.repack_b128 && has_vha_wmma_ && !force_decode_path &&
+                           !ctx_->capturing_graph());
+  const bool fb_do_comp = (use_fb_hca && hca_idx >= 0 && has_c128_idx_ && !defer_c128);
+  if (use_fb_hca && fullbox_attn_->is_lite()) {
+    // Lite Full-Box: NPU runs comp behind GPU q_down+kv_proj+q_up(P16), then NPU runs o_gate behind hca_prefill+P18 woa_8g!
+    if (fb_do_comp) fullbox_attn_->launch_hca_comp(fullbox_layer, x_bf16, T);
+    h_mark(h_cmp_l);
+    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false);
+    run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+    h_mark(h_qd);
+    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+    h_mark(h_kv);
+    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+    h_mark(h_qup);
+    ctx_->flush();
+    fullbox_attn_->finish_hca_comp_and_launch_ogate_lite(
+        fullbox_layer, scratch_.q_c, scratch_.comp_kv_in, scratch_.comp_gate_in, T, fb_do_comp);
+    h_mark(h_og_l);
+  } else if (use_fb_hca) {
+    // 1a) Launch 100% NPU comp_wkv+comp_wgate asynchronously behind q_down+kv_proj+q_up!
+    if (fb_do_comp) fullbox_attn_->launch_hca_comp(fullbox_layer, x_bf16, T);
+    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false);
+    run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+
+    static const int cfg_qup_npu = []() {
+      const char* ev = std::getenv("HTR_FB_QUP_NPU");
+      return ev ? std::max(0, std::min(2048, (std::atoi(ev) / 512) * 512)) : 1536;
+    }();
+    int T_qup_npu = (T >= 1024) ? std::min(cfg_qup_npu, ((T - 512) / 512) * 512) : 0;
+    // Pack q_c ONCE -> launches q_up[0..T_qup_npu) on NPU (and caches d_lhs_1024_ for o_gate!)
+    fullbox_attn_->launch_hca_qup_npu(fullbox_layer, scratch_.q_c, T, T_qup_npu);
+
+    // Concurrently on GPU: kv_proj + kv_norm + q_up[T_qup_npu..T)
+    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+    if (T_qup_npu > 0) {
+      int T_gpu = T - T_qup_npu;
+      hrx_buffer_ref_t x_gpu{scratch_.q_c.handle(), size_t(T_qup_npu) * 1024ULL * 2ULL,
+                             size_t(T_gpu) * 1024ULL * 2ULL};
+      hrx_buffer_ref_t o_gpu{scratch_.q_full.handle(), size_t(T_qup_npu) * 32768ULL * 2ULL,
+                             size_t(T_gpu) * 32768ULL * 2ULL};
+      run_htr_k5_linear_ref(hca.q_up, x_gpu, o_gpu, T_gpu, false);
+    } else {
+      run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+    }
+    ctx_->flush();  // Submit GPU kv_proj + q_up immediately so GPU & NPU run in parallel!
+    // Join comp + q_up_npu via HW semaphore, immediately launch 100% NPU o_gate behind FlashAttn+VHA!
+    fullbox_attn_->finish_hca_qup_and_comp_launch_ogate(
+        fullbox_layer, scratch_.q_full, scratch_.comp_kv_in, scratch_.comp_gate_in, T, T_qup_npu, fb_do_comp);
+  } else {
+  // 1) Pre-projections: q_c, kv_c, o_gate, q_full + per-head Q-RMSNorm + forward GPT-J RoPE on Q
+  run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false);
+  run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+  run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false);
+  run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+  run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
+  run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+  }
+
+  if (!will_p17_hca) {
+    static const bool use_p9_qnr = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+    if (use_p9_qnr) {
+      struct { uint32_t eps; int32_t sm; } qnr_a{eps_u32, 0};
+      hrx_buffer_ref_t qnr_r[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "q_rmsnorm_rope_gptj64_bf16_512", 64, static_cast<uint32_t>(T), 1,
+                     qnr_r, 3, &qnr_a, sizeof(qnr_a));
+    } else {
+      hrx_buffer_ref_t qn_ref[1] = {scratch_.q_full.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "rmsnorm_noweight_bf16_512", static_cast<uint32_t>(T * 64), 1, 1,
+                     qn_ref, 1, &eps_u32, 4);
+      struct { int32_t tok_s, head_s, roff, sm; } q_rargs{64 * 512 * 2, 512 * 2, 448 * 2, 0};
+      hrx_buffer_ref_t qr_refs[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1,
+                     qr_refs, 3, &q_rargs, sizeof(q_rargs));
+    }
+  }
+
+  // 2) Insert KV into 584 B/slot fp8_ds_mla SWA cache (fuses forward GPT-J RoPE with do_rope=1!)
+  hrx_buffer_ref_t irefs[5] = {scratch_.kv_c.ref(), scratch_.swa_slots.ref(), scratch_.positions.ref(),
+                               kv_.rope_hca_cs.ref(), swa_ref};
+  ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(T), 1, 1,
+                 irefs, 5, &do_rope, 4);
+
+  // 2b) HCA c128 Gated-Softmax Compressor (target HCA layers only; SWA-only draft passes hca_idx == -1)
+  if (hca_idx >= 0 && has_c128_idx_) {
+    const size_t st_seq_bytes = 512ULL * 4ULL;
+    hrx_buffer_ref_t num_ref{lkv.comp_accum.handle(), size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    hrx_buffer_ref_t den_ref{lkv.comp_gate.handle(),  size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    hrx_buffer_ref_t max_ref{lkv.comp_max.handle(),   size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    if (defer_c128 && T <= Ernie55Scratchpad::C128_MAX_SAVE_T) {
+      const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
+      hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),   size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
+      hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
+      run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T, false);
+      run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T, false);
+    } else {
+      if (!fb_do_comp) {
+        run_htr_k5_linear(hca.comp_wkv, x_bf16, scratch_.comp_kv_in, T, false);
+        run_htr_k5_linear(hca.comp_wgate, x_bf16, scratch_.comp_gate_in, T, false);
+      }
+      if (!force_decode_path && (start_pos & 127) == 0 && T >= 128) {
+        const int num_chunks = T / 128;
+        const int full_T = num_chunks * 128;
+        const int rem_T = T - full_T;
+        hrx_buffer_ref_t cprefs[5] = {scratch_.comp_kv_in.ref(), scratch_.comp_gate_in.ref(),
+                                      hca.comp_ape.ref(), hca.comp_norm.ref(), scratch_.comp_out.ref()};
+        ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_prefill_bf16",
+                       static_cast<uint32_t>(num_chunks), 1, 1, cprefs, 5, &eps_u32, 4);
+        hrx_buffer_ref_t cirefs[5] = {scratch_.comp_out.ref(), scratch_.comp_prefill_slots.ref(),
+                                      scratch_.comp_prefill_slots.ref(), kv_.rope_comp_cs.ref(), cmp_ref};
+        ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0",
+                       static_cast<uint32_t>(num_chunks), 1, 1, cirefs, 5, &do_rope, 4);
+        if (rem_T > 0) {
+          hrx_buffer_ref_t rkv{scratch_.comp_kv_in.handle(), size_t(full_T) * 512ULL * 2ULL, size_t(rem_T) * 512ULL * 2ULL};
+          hrx_buffer_ref_t rgt{scratch_.comp_gate_in.handle(), size_t(full_T) * 512ULL * 2ULL, size_t(rem_T) * 512ULL * 2ULL};
+          struct { int32_t t_len, sp; uint32_t eps; } cdargs{rem_T, start_pos + full_T, eps_u32};
+          hrx_buffer_ref_t cdrefs[9] = {rkv, rgt, hca.comp_ape.ref(), hca.comp_norm.ref(),
+                                        num_ref, den_ref, max_ref, scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref()};
+          ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_decode_step_bf16", 1, 1, 1, cdrefs, 9, &cdargs, sizeof(cdargs));
+        }
+      } else {
+        struct { int32_t t_len, sp; uint32_t eps; } cdargs{T, start_pos, eps_u32};
+        hrx_buffer_ref_t cdrefs[9] = {scratch_.comp_kv_in.ref(), scratch_.comp_gate_in.ref(),
+                                      hca.comp_ape.ref(), hca.comp_norm.ref(),
+                                      num_ref, den_ref, max_ref, scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref()};
+        ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_decode_step_bf16", 1, 1, 1, cdrefs, 9, &cdargs, sizeof(cdargs));
+        hrx_buffer_ref_t cirefs[5] = {scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref(),
+                                      scratch_.comp_emit_slots.ref(), kv_.rope_comp_cs.ref(), cmp_ref};
+        ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(T), 1, 1, cirefs, 5, &do_rope, 4);
+      }
+    }
+  }
+
+  }  // end if (!use_dag)
+
+  h_mark(h_kvi);
+  // 3) HCA Core Attention + attn_sink + fused Inverse GPT-J RoPE -> attn_out [T, 64, 512]
+  const uint32_t hca_scale_u32 = f32_bits(1.0f / 22.627416997969522f);  // 1/sqrt(512)
+  const int32_t swa_mask = kv_.swa_cap - 1;  // 255
+  if (T >= 16 && !force_decode_path) {
+    struct { int32_t T_dim, pos_start, swa_mask; uint32_t scale_u32; int32_t do_inv_rope; } pargs{
+        T, start_pos, swa_mask, hca_scale_u32, 1};
+    static const bool use_p13_hca = (!std::getenv("HTR_P13") || std::atoi(std::getenv("HTR_P13")) != 0);
+    const int32_t k_lo = std::max(0, start_pos - 127);
+    const int32_t n_swa = std::min(kv_.swa_cap, (start_pos + T) - k_lo);
+    const int32_t n_cmp = (start_pos + T) >> 7;
+    const size_t swa_bf16_bytes = size_t(kv_.swa_cap + 1) * 1024ULL;
+    const size_t cmp_bf16_bytes = size_t(n_cmp + 1) * 1024ULL;
+    if (has_hca_f16_p13_ && use_p13_hca && T >= 64 &&
+        (swa_bf16_bytes + cmp_bf16_bytes) <= scratch_.vha_out.size()) {
+      hrx_buffer_ref_t swa_bf16{scratch_.vha_out.handle(), 0ULL, swa_bf16_bytes};
+      hrx_buffer_ref_t cmp_bf16{scratch_.vha_out.handle(), swa_bf16_bytes, cmp_bf16_bytes};
+      struct { int32_t k_lo, n_slots, mask, sent; } dq_swa{k_lo, n_swa, swa_mask, kv_.swa_cap};
+      struct { int32_t k_lo, n_slots, mask, sent; } dq_cmp{0, n_cmp, 0x7FFFFFFF, n_cmp};
+      hrx_buffer_ref_t dq_sr[2] = {swa_ref, swa_bf16};
+      hrx_buffer_ref_t dq_cr[2] = {cmp_ref, cmp_bf16};
+      ctx_->dispatch(mod_hca_f16_p13_, "hca_kv_dequant_fp8_to_bf16",
+                     static_cast<uint32_t>((n_swa + 1 + 3) / 4), 1, 1, dq_sr, 2, &dq_swa, sizeof(dq_swa));
+      ctx_->dispatch(mod_hca_f16_p13_, "hca_kv_dequant_fp8_to_bf16",
+                     static_cast<uint32_t>((n_cmp + 1 + 3) / 4), 1, 1, dq_cr, 2, &dq_cmp, sizeof(dq_cmp));
+      hrx_buffer_ref_t prefs[7] = {scratch_.q_full.ref(), swa_bf16, cmp_bf16, hca.attn_sink.ref(),
+                                   scratch_.positions.ref(), kv_.rope_hca_cs.ref(), scratch_.attn_out.ref()};
+      if (will_p17_hca) {
+        static const bool use_p31_hca = (!std::getenv("HTR_P31_HCA") || std::atoi(std::getenv("HTR_P31_HCA")) != 0);
+        struct { int32_t T_dim, pos_start, swa_mask; uint32_t scale_u32; int32_t do_inv_rope, do_qnorm_rope; } p17a{
+            T, start_pos, swa_mask, hca_scale_u32, 1, 1};
+        if (has_hca_p31_ && use_p31_hca) {
+          ctx_->dispatch(mod_hca_p31_, "hca_prefill_64h_1t_bk32_bf16", static_cast<uint32_t>(T), 1, 1,
+                         prefs, 7, &p17a, sizeof(p17a));
+        } else {
+          ctx_->dispatch(mod_hca_p17_, "hca_prefill_64h_1t_bf16", static_cast<uint32_t>(T), 1, 1,
+                         prefs, 7, &p17a, sizeof(p17a));
+        }
+      } else {
+        ctx_->dispatch(mod_hca_f16_p13_, "hca_prefill_bf16_wmma_4h_bf16", static_cast<uint32_t>((T + 15) / 16), 16, 1,
+                       prefs, 7, &pargs, sizeof(pargs));
+      }
+    } else {
+      hrx_buffer_ref_t prefs[7] = {scratch_.q_full.ref(), swa_ref, cmp_ref, hca.attn_sink.ref(),
+                                   scratch_.positions.ref(), kv_.rope_hca_cs.ref(), scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_hca_prod_, "hca_prefill_wmma_4h_bf16", static_cast<uint32_t>((T + 15) / 16), 16, 1,
+                     prefs, 7, &pargs, sizeof(pargs));
+    }
+  } else {
+    const int32_t S_SHIFT = (T == 1) ? 3 : 2;  // S = 8 splits for T=1 (1.45x faster!), S = 4 for T>=2
+    const int32_t S_VAL = 1 << S_SHIFT;
+    struct { int32_t swa_mask, s_shift; uint32_t scale_u32; } dargs{swa_mask, S_SHIFT, hca_scale_u32};
+    hrx_buffer_ref_t drefs[9] = {scratch_.q_full.ref(), swa_ref, cmp_ref,
+                                 scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
+                                 scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+    ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial", static_cast<uint32_t>(T), 4, S_VAL,
+                   drefs, 9, &dargs, sizeof(dargs));
+    struct { int32_t S, do_inv_rope; } rargs{S_VAL, 1};
+    hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                                 hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
+                                 scratch_.attn_out.ref()};
+    ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T), 64, 1,
+                   rrefs, 7, &rargs, sizeof(rargs));
+  }
+
+  h_mark(h_attn);
+  // 4) Post-projections: VHA -> 8-group wo_a -> sigmoid(o_gate) * wo_a -> wo_b
+  run_hca_post_proj_w(hca, scratch_.attn_out, out_bf16, T, fullbox_layer);
+  h_mark(h_post);
+  if (sp_hca) {
+    double tot = h_cmp_l + h_qd + h_kv + h_qup + h_og_l + h_kvi + h_attn + h_post;
+    std::printf("[SUBPROF HCA L1 T=4096 pos=%d] tot=%.2fms (x37=%.0fms) | cmp_l=%.2f qd=%.2f kv=%.2f qup=%.2f og_l=%.2f kvi+c128=%.2f attn=%.2f post=%.2f\n",
+                start_pos, tot, tot*37.0, h_cmp_l, h_qd, h_kv, h_qup, h_og_l, h_kvi, h_attn, h_post);
+    std::fflush(stdout);
+  }
+}
+
+void Ernie55Engine::commit_c128_tokens(int seq_id, int start_pos, int tok_off, int count) {
+  if (!has_c128_idx_ || count <= 0) return;
+  const uint32_t eps_u32 = f32_bits(1e-6f);
+  const int32_t do_rope = 1;
+  const size_t st_seq_bytes = 512ULL * 4ULL;
+  const size_t cmp_seq_bytes = size_t(kv_.max_comp) * 584ULL;
+  const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
+  const size_t tok_bytes = 512ULL * 2ULL;
+  for (int hca_idx = 0; hca_idx < static_cast<int>(hca_layer_ids_.size()); ++hca_idx) {
+    const int l = hca_layer_ids_[hca_idx];
+    if (l >= static_cast<int>(weights_.layers.size())) break;
+    const auto& hca = weights_.layers[l].hca;
+    const auto& lkv = kv_.hca_layers[l];
+    hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),
+                           size_t(hca_idx) * layer_save_bytes + size_t(tok_off) * tok_bytes,
+                           size_t(count) * tok_bytes};
+    hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(),
+                           size_t(hca_idx) * layer_save_bytes + size_t(tok_off) * tok_bytes,
+                           size_t(count) * tok_bytes};
+    hrx_buffer_ref_t num_ref{lkv.comp_accum.handle(), size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    hrx_buffer_ref_t den_ref{lkv.comp_gate.handle(),  size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    hrx_buffer_ref_t max_ref{lkv.comp_max.handle(),   size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    hrx_buffer_ref_t cmp_ref{lkv.comp_kv.handle(),    size_t(seq_id) * cmp_seq_bytes, cmp_seq_bytes};
+    struct { int32_t t_len, sp; uint32_t eps; } cdargs{count, start_pos, eps_u32};
+    hrx_buffer_ref_t cdrefs[9] = {kv_sv, gt_sv, hca.comp_ape.ref(), hca.comp_norm.ref(),
+                                  num_ref, den_ref, max_ref, scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref()};
+    ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_decode_step_bf16", 1, 1, 1, cdrefs, 9, &cdargs, sizeof(cdargs));
+    hrx_buffer_ref_t cirefs[5] = {scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref(),
+                                  scratch_.comp_emit_slots.ref(), kv_.rope_comp_cs.ref(), cmp_ref};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(count), 1, 1, cirefs, 5, &do_rope, 4);
+  }
+}
+
+void Ernie55Engine::commit_c128_batch(const std::vector<BatchSeqSpec>& batch, const std::vector<int>& valid_lens) {
+  if (!has_c128_idx_ || batch.empty()) return;
+  if (batch.size() == 1) {
+    if (valid_lens[0] > 0) {
+      commit_c128_tokens(batch[0].seq_id, batch[0].start_pos, batch[0].tok_off, valid_lens[0]);
+      ctx_->sync();
+    }
+    return;
+  }
+  const int B = static_cast<int>(batch.size());
+  auto* b_seq = static_cast<int32_t*>(scratch_.c128_b_seq.host_ptr());
+  auto* b_pos = static_cast<int32_t*>(scratch_.c128_b_pos.host_ptr());
+  auto* b_off = static_cast<int32_t*>(scratch_.c128_b_off.host_ptr());
+  auto* b_cnt = static_cast<int32_t*>(scratch_.c128_b_cnt.host_ptr());
+  auto* t_seq = static_cast<int32_t*>(scratch_.c128_tok_seq.host_ptr());
+  auto* e_sl  = static_cast<int32_t*>(scratch_.comp_emit_slots.host_ptr());
+  int T_max = 0;
+  bool any = false;
+  for (int b = 0; b < B; ++b) {
+    int end_t = batch[b].tok_off + valid_lens[b];
+    if (end_t > T_max) T_max = end_t;
+    if (valid_lens[b] > 0) any = true;
+  }
+  if (!any || T_max <= 0) return;
+  for (int t = 0; t < T_max; ++t) { t_seq[t] = -1; e_sl[t] = -1; }
+  for (int b = 0; b < B; ++b) {
+    b_seq[b] = batch[b].seq_id;
+    b_pos[b] = batch[b].start_pos;
+    b_off[b] = batch[b].tok_off;
+    b_cnt[b] = valid_lens[b];
+    for (int t = 0; t < valid_lens[b]; ++t) t_seq[batch[b].tok_off + t] = batch[b].seq_id;
+  }
+  const uint32_t eps_u32 = f32_bits(1e-6f);
+  const int32_t cmp_stride = static_cast<int32_t>(size_t(kv_.max_comp) * 584ULL);
+  const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
+  struct { int32_t do_rope, seq_stride; } ins_args{1, cmp_stride};
+  for (int hca_idx = 0; hca_idx < static_cast<int>(hca_layer_ids_.size()); ++hca_idx) {
+    const int l = hca_layer_ids_[hca_idx];
+    if (l >= static_cast<int>(weights_.layers.size())) break;
+    const auto& hca = weights_.layers[l].hca;
+    const auto& lkv = kv_.hca_layers[l];
+    hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(), size_t(hca_idx) * layer_save_bytes, layer_save_bytes};
+    hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, layer_save_bytes};
+    hrx_buffer_ref_t cdrefs[13] = {
+        kv_sv, gt_sv, hca.comp_ape.ref(), hca.comp_norm.ref(),
+        lkv.comp_accum.ref(), lkv.comp_gate.ref(), lkv.comp_max.ref(),
+        scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref(),
+        scratch_.c128_b_seq.ref(), scratch_.c128_b_pos.ref(),
+        scratch_.c128_b_off.ref(), scratch_.c128_b_cnt.ref()};
+    ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_decode_step_batch",
+                   static_cast<uint32_t>(B), 1, 1, cdrefs, 13, &eps_u32, 4);
+    hrx_buffer_ref_t cirefs[6] = {
+        scratch_.comp_out.ref(), scratch_.comp_emit_slots.ref(),
+        scratch_.comp_emit_slots.ref(), kv_.rope_comp_cs.ref(),
+        lkv.comp_kv.ref(), scratch_.c128_tok_seq.ref()};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0_batch",
+                   static_cast<uint32_t>(T_max), 1, 1, cirefs, 6, &ins_args, sizeof(ins_args));
+  }
+}
+
+void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_bf16,
+                                 const HrxBuffer& out_bf16, int T, int start_pos, int idx_stride,
+                                 bool use_indexer, int idx_max_keys) {
+  (void)start_pos;
+  const auto& dsa = weights_.layers[layer_idx].dsa;
+  const auto& lkv = kv_.dsa_layers[layer_idx];
+  const size_t kv_seq_bytes = size_t(kv_.max_seq_len) * 352ULL;
+  hrx_buffer_ref_t kv_ref{lkv.kv_nvfp4.handle(), size_t(seq_id) * kv_seq_bytes, kv_seq_bytes};
+
+  const bool use_dag = (ctx_->capturing_graph() && T <= 64);
+  if (use_dag) ctx_->graph_fork_begin();
+
+  const bool use_fb_dsa = (fullbox_attn_ && fullbox_attn_->has_dsa(layer_idx) &&
+                           T >= 512 && cfg_.repack_b128 && !use_dag && !ctx_->capturing_graph());
+  static const bool want_subprof_dsa = (std::getenv("HTR_SUBPROF") && std::atoi(std::getenv("HTR_SUBPROF")) != 0);
+  static int first_dsa_l = -1;
+  if (first_dsa_l < 0) first_dsa_l = layer_idx;
+  const bool sp_dsa = (want_subprof_dsa && layer_idx == first_dsa_l && T == 4096);
+  double d_qa=0, d_qb=0, d_wuk=0, d_kv=0, d_idxk=0, d_idxsc=0, d_attn=0, d_post=0;
+  auto d_t0 = std::chrono::steady_clock::now();
+  if (sp_dsa) { ctx_->sync(); d_t0 = std::chrono::steady_clock::now(); }
+  auto d_mark = [&](double& dst) {
+    if (!sp_dsa) return;
+    ctx_->sync();
+    auto now = std::chrono::steady_clock::now();
+    dst = std::chrono::duration<double, std::milli>(now - d_t0).count();
+    d_t0 = now;
+  };
+  // Branch 0: q_a(xt=0) -> norm -> (o_gate(xt=0) || q_b(xt=3) -> RoPE -> split -> W_UK -> concat)
+  run_htr_k5_linear(dsa.q_a, x_bf16, scratch_.q_c, T, false, 0, 0);
+  run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T, 1024);
+  d_mark(d_qa);
+  if (use_fb_dsa && fullbox_attn_->is_lite()) {
+    fullbox_attn_->launch_dsa_ogate_lite(layer_idx, scratch_.q_c, T);
+    run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false, 0, 0);
+  } else if (use_fb_dsa) {
+    static const int cfg_qb_npu = []() {
+      const char* ev = std::getenv("HTR_FB_QB_NPU");
+      return ev ? std::max(0, std::min(2048, (std::atoi(ev) / 512) * 512)) : 1536;
+    }();
+    int T_qb_npu = (T >= 1024) ? std::min(cfg_qb_npu, ((T - 512) / 512) * 512) : 0;
+    fullbox_attn_->launch_dsa_qb_npu(layer_idx, scratch_.q_c, T, T_qb_npu);
+    if (T_qb_npu > 0) {
+      int T_gpu = T - T_qb_npu;
+      hrx_buffer_ref_t x_gpu{scratch_.q_c.handle(), size_t(T_qb_npu) * 1024ULL * 2ULL,
+                             size_t(T_gpu) * 1024ULL * 2ULL};
+      hrx_buffer_ref_t o_gpu{scratch_.q_full.handle(), size_t(T_qb_npu) * 16384ULL * 2ULL,
+                             size_t(T_gpu) * 16384ULL * 2ULL};
+      run_htr_k5_linear_ref(dsa.q_b, x_gpu, o_gpu, T_gpu, false);
+    } else {
+      run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false, 0, 0);
+    }
+    ctx_->flush();  // Submit GPU DSA q_b immediately so GPU & NPU q_b run in parallel!
+    fullbox_attn_->finish_dsa_qb_launch_ogate(layer_idx, scratch_.q_full, T, T_qb_npu);
+  } else {
+    if (use_dag) ctx_->graph_fork_begin();
+    run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0);
+    if (use_dag) ctx_->graph_fork_branch();
+    run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false, 0, use_dag ? 3 : 0);
+  }
+  d_mark(d_qb);
+  static const bool use_p19_dsa = (!std::getenv("HTR_P19_DSA") || std::atoi(std::getenv("HTR_P19_DSA")) != 0);
+  if (T >= 32 && has_p19_dsa_ && use_p19_dsa) {
+    // Bundle P19: Fused Q_nope @ W_UK -> dsa_q_abs_f16[0..511] + Q_pe RoPE -> dsa_q_abs_f16[512..575] (0-ULP, -5 GiB DRAM!)
+    hrx_buffer_ref_t dm_r[3] = {scratch_.q_full.ref(), dsa.w_uk_bf16.ref(), scratch_.dsa_q_abs_f16.ref()};
+    struct { int32_t T_d, H, M, K; } wargs{T, 64, 512, 192};
+    ctx_->dispatch(mod_p19_dsa_, "dsa_batched_bf16_wmma_qabs_bf16", (512 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+    hrx_buffer_ref_t pr[4] = {scratch_.q_full.ref(), scratch_.positions.ref(),
+                              kv_.rope_dsa_cs.ref(), scratch_.dsa_q_abs_f16.ref()};
+    ctx_->dispatch(mod_p19_dsa_, "dsa_qpe_rope_to_qabs_bf16", 1, static_cast<uint32_t>(T), 1, pr, 4);
+  } else {
+    struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
+    hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+    ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr, 3, &qra, sizeof(qra));
+
+    hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
+    ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T * 64), 1, 1, sr, 3);
+    hrx_buffer_ref_t dm_r[3] = {scratch_.dsa_q_nope.ref(), dsa.w_uk_bf16.ref(), scratch_.attn_out.ref()};
+    if (T >= 32 && has_bf16_wmma_) {
+      struct { int32_t T_d, H, M, K; } wargs{T, 64, 512, 192};
+      ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (512 + 63) / 64,
+                     static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+    } else if (T >= 2 && has_bf16_mt_) {
+      struct { int32_t T_d, H, M, Kb; } dm_a{T, 64, 512, 192 * 2};
+      ctx_->dispatch(mod_bf16_mt_, "dsa_batched_bf16_gemm_t8", 512 / 8, 64, static_cast<uint32_t>((T + 7) / 8),
+                     dm_r, 3, &dm_a, sizeof(dm_a));
+    } else {
+      struct { int32_t H, M, Kb; } dm_a{64, 512, 192 * 2};
+      ctx_->dispatch(mod_misc_, "dsa_batched_bf16_gemv", 512 / 8, 64, static_cast<uint32_t>(T),
+                     dm_r, 3, &dm_a, sizeof(dm_a));
+    }
+    hrx_buffer_ref_t cr[3] = {scratch_.attn_out.ref(), scratch_.dsa_q_pe.ref(), scratch_.dsa_q_abs_f16.ref()};
+    ctx_->dispatch(mod_attn_helpers_, "dsa_concat_q_abs_bf16", static_cast<uint32_t>(T * 64), 1, 1, cr, 3);
+  }
+  if (use_dag) ctx_->graph_fork_join();
+
+  // Branch 1: kv_a_mqa -> split_kv -> (rmsnorm || rope) -> dsa_kv_insert_nvfp4
+  d_mark(d_wuk);
+  if (use_dag) ctx_->graph_fork_branch();
+  hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } kva{T, 576, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 576 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                   kvr, 3, &kva, sizeof(kva));
+  } else {
+    struct { int32_t m_dim, k_bytes; } kva{576, 4096 * 2};
+    ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 576 / 8, static_cast<uint32_t>(T), 1,
+                   kvr, 3, &kva, sizeof(kva));
+  }
+
+  hrx_buffer_ref_t skv[3] = {scratch_.kv_c.ref(), scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref()};
+  ctx_->dispatch(mod_attn_helpers_, "dsa_split_kv_bf16", static_cast<uint32_t>(T), 1, 1, skv, 3);
+  if (use_dag) ctx_->graph_fork_begin();
+  run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T, 512);
+  if (use_dag) ctx_->graph_fork_branch();
+  struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
+  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
+  if (use_dag) ctx_->graph_fork_join();
+
+  struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
+  hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(),
+                               scratch_.dsa_slots.ref(), kv_ref};
+  ctx_->dispatch(mod_dsa_prod_, "dsa_kv_insert_nvfp4", static_cast<uint32_t>(T), 1, 1,
+                 irefs, 4, &iargs, sizeof(iargs));
+  if (use_dag) ctx_->graph_fork_join();
+
+  d_mark(d_kv);
+  // 2b) DSA FlashIndexer: ALWAYS populate idx_k_fp8 [cap, 132]; score + topk2048 when > 2048!
+  if (has_c128_idx_) {
+    const size_t ix_seq_bytes = size_t(kv_.max_seq_len) * 132ULL;
+    hrx_buffer_ref_t ix_ref{lkv.idx_k_fp8.handle(), size_t(seq_id) * ix_seq_bytes, ix_seq_bytes};
+    hrx_buffer_ref_t wkr[3] = {x_bf16.ref(), dsa.idx_wk.ref(), scratch_.idx_k.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T, 128, 4096};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (128 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 1, wkr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+      struct { int32_t T_d, m_dim, k_bytes; } wka{T, 128, 4096 * 2};
+      ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 128 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                     wkr, 3, &wka, sizeof(wka));
+    } else {
+      struct { int32_t m_dim, k_bytes; } wka{128, 4096 * 2};
+      ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 128 / 8, static_cast<uint32_t>(T), 1,
+                     wkr, 3, &wka, sizeof(wka));
+    }
+    uint32_t eps_u32 = f32_bits(1e-6f);
+    hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
+                               scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.dsa_slots.ref(), ix_ref};
+    ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
+                   static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
+
+    d_mark(d_idxk);
+    if (use_indexer && idx_max_keys > 2048) {
+      double di_wqb=0, di_qrf=0, di_top8=0, di_sc=0, di_tk=0;
+      auto di_t0 = std::chrono::steady_clock::now();
+      auto di_mark = [&](double& acc) {
+        if (!sp_dsa) return;
+        ctx_->sync();
+        auto now = std::chrono::steady_clock::now();
+        acc += std::chrono::duration<double, std::milli>(now - di_t0).count();
+        di_t0 = now;
+      };
+      if (sp_dsa) { ctx_->sync(); di_t0 = std::chrono::steady_clock::now(); }
+      constexpr uint32_t WSCALE_U32 = 0x3C3504F3U;  // 128^-0.5 * 64^-0.5
+      hrx_buffer_ref_t iqr[3] = {scratch_.q_c.ref(), dsa.idx_wq_b.ref(), scratch_.idx_q.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T, 8192, 1024};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (8192 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 1, iqr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+        struct { int32_t T_d, m_dim, k_bytes; } iqa{T, 8192, 1024 * 2};
+        ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                       iqr, 3, &iqa, sizeof(iqa));
+      } else {
+        struct { int32_t m_dim, k_bytes; } iqa{8192, 1024 * 2};
+        ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 8192 / 8, static_cast<uint32_t>(T), 1,
+                       iqr, 3, &iqa, sizeof(iqa));
+      }
+      di_mark(di_wqb);
+      hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(),
+                                 kv_.rope_dsa_cs.ref(), scratch_.idx_q.ref()};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T), 1, qfr, 4);
+      di_mark(di_qrf);
+
+      hrx_buffer_ref_t iwr[3] = {x_bf16.ref(), dsa.idx_weights_proj.ref(), scratch_.idx_w.ref()};
+  if (T >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T, 64, 4096};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (64 + 63) / 64,
+                   static_cast<uint32_t>((T + 127) / 128), 1, iwr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 2 && has_bf16_mt_) {
+        struct { int32_t T_d, m_dim, k_bytes; } iwa{T, 64, 4096 * 2};
+        ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                       iwr, 3, &iwa, sizeof(iwa));
+      } else {
+        struct { int32_t m_dim, k_bytes; } iwa{64, 4096 * 2};
+        ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 64 / 8, static_cast<uint32_t>(T), 1,
+                       iwr, 3, &iwa, sizeof(iwa));
+      }
+
+      const int n_tiles = (idx_max_keys + 15) / 16;
+      const bool use_top8 = (T >= 16 && dsa.fi_gate_bf16.handle() != nullptr && dsa.fi_bias_bf16.handle() != nullptr);
+      if (use_top8) {
+        hrx_buffer_ref_t fgr[3] = {x_bf16.ref(), dsa.fi_gate_bf16.ref(), scratch_.idx_fi_gates.ref()};
+        if (T >= 32 && has_bf16_wmma_) {
+          struct { int32_t T_d, M, K; } wargs{T, 64, 4096};
+          ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 1, static_cast<uint32_t>((T + 127) / 128), 1,
+                         fgr, 3, &wargs, sizeof(wargs));
+        } else {
+          struct { int32_t T_d, m_dim, k_bytes; } fga{T, 64, 4096 * 2};
+          ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                         fgr, 3, &fga, sizeof(fga));
+        }
+        uint32_t ws_arg = WSCALE_U32;
+        hrx_buffer_ref_t fsr[5] = {scratch_.idx_fi_gates.ref(), dsa.fi_bias_bf16.ref(), scratch_.idx_w.ref(),
+                                   scratch_.idx_head_ids.ref(), scratch_.idx_w_sel.ref()};
+        ctx_->dispatch(mod_c128_idx_, "dsa_flashindexer_select_top8_heads",
+                       static_cast<uint32_t>(T), 1, 1, fsr, 5, &ws_arg, 4);
+      }
+      // Bundle P13B: pre-dequant idx_k FP8 -> BF16 + f32 scales ONCE into scratch_.vha_out (0 extra RAM, 0-ULP!)
+      static const bool use_p13_idx = (!std::getenv("HTR_P13") || std::atoi(std::getenv("HTR_P13")) != 0);
+      const size_t kbf16_bytes = size_t(idx_max_keys + 1) * 256ULL;
+      const size_t ksc_bytes = size_t(idx_max_keys + 1) * 4ULL;
+      const bool do_p13_idx = has_dsa_idx_p13_ && use_p13_idx && use_top8 && T >= 64 &&
+                              (kbf16_bytes + ksc_bytes) <= scratch_.vha_out.size();
+      hrx_buffer_ref_t idx_k_bf16{scratch_.vha_out.handle(), 0ULL, kbf16_bytes};
+      hrx_buffer_ref_t idx_k_sc{scratch_.vha_out.handle(), kbf16_bytes, ksc_bytes};
+      if (do_p13_idx) {
+        int32_t mk_arg = idx_max_keys;
+        hrx_buffer_ref_t dqr[3] = {ix_ref, idx_k_bf16, idx_k_sc};
+        ctx_->dispatch(mod_dsa_idx_p13_, "dsa_idx_k_dequant_fp8_to_bf16",
+                       static_cast<uint32_t>((idx_max_keys + 1 + 15) / 16), 1, 1, dqr, 3, &mk_arg, 4);
+      }
+      di_mark(di_top8);
+      // Sub-tile score + topk2048: Bundle P27 uses MALL-hot 40-CU-aligned tile=160 for mk>8192 (keeps scores <21 MB in 32 MB MALL!)
+      static const bool use_p35_idx = (!std::getenv("HTR_P35_DSA_IDX") || std::atoi(std::getenv("HTR_P35_DSA_IDX")) != 0);
+      static const bool use_p27_idx = (!std::getenv("HTR_P27_IDX") || std::atoi(std::getenv("HTR_P27_IDX")) != 0);
+      const int sc_str35 = (idx_max_keys + 31) & ~31;
+      const int p35_tile = (idx_max_keys > 16384) ? 320 : Ernie55Scratchpad::IDX_SCORE_TILE;
+      const bool do_p35_idx = (do_p13_idx && has_p35_idx_ && use_p35_idx &&
+                               size_t(std::min(T, p35_tile)) * size_t(sc_str35) * 2ULL <= scratch_.idx_scores.size());
+      const bool do_p27_idx = (!do_p35_idx && do_p13_idx && has_p27_idx_ && use_p27_idx);
+      const int score_tile = do_p35_idx ? p35_tile
+                                        : ((do_p27_idx && idx_max_keys > 8192) ? 160 : Ernie55Scratchpad::IDX_SCORE_TILE);
+      for (int t0 = 0; t0 < T; t0 += score_tile) {
+        const int tb = std::min(score_tile, T - t0);
+        const size_t toff = static_cast<size_t>(t0);
+        hrx_buffer_ref_t q_sl{scratch_.idx_q.handle(), toff * 64ULL * 128ULL * 2ULL, size_t(tb) * 64ULL * 128ULL * 2ULL};
+        hrx_buffer_ref_t w_sl{scratch_.idx_w.handle(), toff * 64ULL * 2ULL, size_t(tb) * 64ULL * 2ULL};
+        hrx_buffer_ref_t hi_sl{scratch_.idx_head_ids.handle(), toff * 8ULL * 4ULL, size_t(tb) * 8ULL * 4ULL};
+        hrx_buffer_ref_t ws_sl{scratch_.idx_w_sel.handle(), toff * 8ULL * 4ULL, size_t(tb) * 8ULL * 4ULL};
+        hrx_buffer_ref_t kl_sl{scratch_.idx_key_lens.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+        hrx_buffer_ref_t pos_sl{scratch_.positions.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+        hrx_buffer_ref_t idx_sl{scratch_.dsa_idx.handle(), toff * size_t(idx_stride) * 4ULL, size_t(tb) * size_t(idx_stride) * 4ULL};
+        hrx_buffer_ref_t len_sl{scratch_.dsa_lens.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+        if (use_top8) {
+          if (do_p35_idx) {
+            const int n_tiles32 = (idx_max_keys + 31) / 32;
+            const int n_splits = std::min(n_tiles32, 32);
+            const int tps = (n_tiles32 + n_splits - 1) / n_splits;
+            struct { int32_t T_d, mk, tps_v, sc_s; } s35a{tb, idx_max_keys, tps, sc_str35};
+            hrx_buffer_ref_t s8r[7] = {q_sl, idx_k_bf16, idx_k_sc, hi_sl, ws_sl, kl_sl, scratch_.idx_scores.ref()};
+            ctx_->dispatch(mod_p35_idx_, "dsa_idx_score_bf16_top8_u16_p35",
+                           static_cast<uint32_t>(n_splits), static_cast<uint32_t>((tb + 15) / 16), 1,
+                           s8r, 7, &s35a, sizeof(s35a));
+          } else if (do_p27_idx) {
+            const int n_tiles32 = (idx_max_keys + 31) / 32;
+            const int n_splits = std::min(n_tiles32, 32);
+            const int tps = (n_tiles32 + n_splits - 1) / n_splits;
+            struct { int32_t T_d, mk, tps_v; } s8a{tb, idx_max_keys, tps};
+            hrx_buffer_ref_t s8r[7] = {q_sl, idx_k_bf16, idx_k_sc, hi_sl, ws_sl, kl_sl, scratch_.idx_scores.ref()};
+            ctx_->dispatch(mod_p27_idx_, "dsa_idx_score_bf16_top8_v3",
+                           static_cast<uint32_t>(n_splits), static_cast<uint32_t>((tb + 15) / 16), 1,
+                           s8r, 7, &s8a, sizeof(s8a));
+          } else if (do_p13_idx) {
+            const int n_splits = std::min(n_tiles, 32);
+            const int tps = (n_tiles + n_splits - 1) / n_splits;
+            struct { int32_t T_d, mk, tps_v; } s8a{tb, idx_max_keys, tps};
+            hrx_buffer_ref_t s8r[7] = {q_sl, idx_k_bf16, idx_k_sc, hi_sl, ws_sl, kl_sl, scratch_.idx_scores.ref()};
+            ctx_->dispatch(mod_dsa_idx_p13_, "dsa_idx_score_bf16_top8",
+                           static_cast<uint32_t>(n_splits), static_cast<uint32_t>((tb + 7) / 8), 1,
+                           s8r, 7, &s8a, sizeof(s8a));
+          } else {
+            const int n_splits = std::min(n_tiles, 32);
+            const int tps = (n_tiles + n_splits - 1) / n_splits;
+            struct { int32_t T_d, mk, tps_v; } s8a{tb, idx_max_keys, tps};
+            hrx_buffer_ref_t s8r[6] = {q_sl, ix_ref, hi_sl, ws_sl, kl_sl, scratch_.idx_scores.ref()};
+            ctx_->dispatch(mod_c128_idx_, "dsa_idx_score_fp8_top8",
+                           static_cast<uint32_t>(n_splits), static_cast<uint32_t>((tb + 7) / 8), 1,
+                           s8r, 6, &s8a, sizeof(s8a));
+          }
+        } else {
+          const int n_splits = std::min(n_tiles, 64);
+          const int tps = (n_tiles + n_splits - 1) / n_splits;
+          struct { int32_t mk, tps_v; uint32_t ws; } s64a{idx_max_keys, tps, WSCALE_U32};
+          hrx_buffer_ref_t s64r[5] = {q_sl, ix_ref, w_sl, kl_sl, scratch_.idx_scores.ref()};
+          ctx_->dispatch(mod_c128_idx_, "dsa_idx_score_fp8",
+                         static_cast<uint32_t>(n_splits), static_cast<uint32_t>(tb), 1,
+                         s64r, 5, &s64a, sizeof(s64a));
+        }
+        if (T >= 128 && !ctx_->capturing_graph() && ((!do_p27_idx && !do_p35_idx) || sp_dsa)) ctx_->flush();
+        di_mark(di_sc);
+        struct { int32_t sc_s, out_s, topk, swa; } tka{do_p35_idx ? sc_str35 : idx_max_keys, idx_stride, 2048, 128};
+        hrx_buffer_ref_t tkr[4] = {scratch_.idx_scores.ref(), pos_sl, idx_sl, len_sl};
+        static const bool use_p12_tk = (!std::getenv("HTR_P12") || std::atoi(std::getenv("HTR_P12")) != 0);
+        static const bool use_p22_tk = (!std::getenv("HTR_P22_TOPK") || std::atoi(std::getenv("HTR_P22_TOPK")) != 0);
+        if (do_p35_idx) {
+          ctx_->dispatch(mod_p35_idx_, "dsa_idx_topk2048_u16_p35",
+                         static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+        } else if (has_p22_topk_ && use_p22_tk) {
+          ctx_->dispatch(mod_p22_topk_, "dsa_idx_topk2048_select_v3",
+                         static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+        } else if (has_p12_ && use_p12_tk) {
+          ctx_->dispatch(mod_p12_, "dsa_idx_topk2048_select_v2",
+                         static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+        } else {
+          ctx_->dispatch(mod_c128_idx_, "dsa_idx_topk2048_select",
+                         static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+        }
+        di_mark(di_tk);
+      }
+      if (T >= 128 && !ctx_->capturing_graph()) ctx_->flush();
+      if (sp_dsa) {
+        std::printf("  [SUBPROF DSA_IDX L%d mk=%d] wqb=%.2f qrf=%.2f top8+dq=%.2f score=%.2f topk=%.2f\n",
+                    layer_idx, idx_max_keys, di_wqb, di_qrf, di_top8, di_sc, di_tk);
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  d_mark(d_idxsc);
+  // 3) DSA Core Sparse MLA Attention (nvfp4_ds_mla) -> dsa_attn_abs [T, 64, 512] BF16
+  const uint32_t dsa_scale_u32 = f32_bits(1.0f / 16.0f);  // 1/sqrt(256)
+  if (T >= 8) {
+    static const bool use_p12_df16 = (!std::getenv("HTR_P12") || std::atoi(std::getenv("HTR_P12")) != 0);
+    const int max_k = start_pos + T;
+    const size_t f16_bytes = size_t(max_k + 1) * 1152ULL;
+    if (has_dsa_f16_ && use_p12_df16 && T >= 64 && max_k <= 32768 && f16_bytes <= scratch_.attn_out.size()) {
+      int32_t mk_arg = max_k;
+      hrx_buffer_ref_t dqr[2] = {kv_ref, scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_dsa_f16_, "dsa_kv_dequant_nvfp4_to_f16",
+                     static_cast<uint32_t>((max_k + 8) / 8), 1, 1, dqr, 2, &mk_arg, 4);
+      struct { int32_t idx_s; uint32_t scale_u32; int32_t zslot; } fargs{idx_stride, dsa_scale_u32, max_k};
+      hrx_buffer_ref_t frefs[6] = {scratch_.dsa_q_abs_f16.ref(), scratch_.attn_out.ref(), scratch_.dsa_idx.ref(),
+                                   scratch_.dsa_lens.ref(), dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
+      static const bool use_p23_dsa = (!std::getenv("HTR_P23_DSA") || std::atoi(std::getenv("HTR_P23_DSA")) != 0);
+      if (has_p23_dsa_ && use_p23_dsa) {
+        ctx_->dispatch(mod_p23_dsa_, "dsa_prefill_f16_bk32_wmma_bf16", static_cast<uint32_t>(T), 1, 1,
+                       frefs, 6, &fargs, sizeof(fargs));
+      } else {
+        ctx_->dispatch(mod_dsa_f16_, "dsa_prefill_f16_wmma_bf16", static_cast<uint32_t>(T), 1, 1,
+                       frefs, 6, &fargs, sizeof(fargs));
+      }
+    } else {
+      struct { int32_t idx_s; uint32_t scale_u32; } pargs{idx_stride, dsa_scale_u32};
+      hrx_buffer_ref_t prefs[6] = {scratch_.dsa_q_abs_f16.ref(), kv_ref, scratch_.dsa_idx.ref(),
+                                   scratch_.dsa_lens.ref(), dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
+      ctx_->dispatch(mod_dsa_prod_, "dsa_prefill_nvfp4_wmma_bf16", static_cast<uint32_t>(T), 1, 1,
+                     prefs, 6, &pargs, sizeof(pargs));
+    }
+  } else {
+    constexpr int32_t S_SHIFT = 2;
+    constexpr int32_t S_VAL = 1 << S_SHIFT;
+    struct { int32_t idx_s, s_shift; uint32_t scale_u32; } dargs{idx_stride, S_SHIFT, dsa_scale_u32};
+    hrx_buffer_ref_t drefs[7] = {scratch_.dsa_q_abs_f16.ref(), kv_ref, scratch_.dsa_idx.ref(),
+                                 scratch_.dsa_lens.ref(), scratch_.attn_part_o.ref(),
+                                 scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+    ctx_->dispatch(mod_dsa_prod_, "dsa_decode_nvfp4_partial", static_cast<uint32_t>(T), 4, S_VAL,
+                   drefs, 7, &dargs, sizeof(dargs));
+    int32_t s_val = S_VAL;
+    hrx_buffer_ref_t rrefs[5] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                                 dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
+    ctx_->dispatch(mod_dsa_prod_, "dsa_decode_split_reduce_bf16", static_cast<uint32_t>(T), 64, 1,
+                   rrefs, 5, &s_val, 4);
+  }
+
+  d_mark(d_attn);
+  // 4) Post-projections: W_UV absorb -> VHA -> sigmoid(o_gate) * vha_out -> o_proj
+  run_dsa_post_proj(layer_idx, scratch_.vha_out, out_bf16, T, use_fb_dsa);
+  if (T >= 128 && !ctx_->capturing_graph()) ctx_->flush();
+  d_mark(d_post);
+  if (sp_dsa) {
+    double tot = d_qa + d_qb + d_wuk + d_kv + d_idxk + d_idxsc + d_attn + d_post;
+    std::printf("[SUBPROF DSA L%d T=4096 idx=%d mk=%d] tot=%.2fms (x6=%.0fms) | qa=%.2f qb=%.2f wuk=%.2f kv=%.2f idxk=%.2f idxsc=%.2f attn=%.2f post=%.2f\n",
+                layer_idx, int(use_indexer), idx_max_keys, tot, tot*6.0, d_qa, d_qb, d_wuk, d_kv, d_idxk, d_idxsc, d_attn, d_post);
+    std::fflush(stdout);
+  }
+}
+
+void Ernie55Engine::run_lm_head_last_token(const HrxBuffer& res_in, int T) {
+  // Slice last token [T-1] so prefill doesn't waste T x 201,216 LM-head compute!
+  const size_t tok_bytes = 4ULL * 4096ULL * 2ULL;
+  hrx_buffer_ref_t last_res{res_in.handle(), size_t(T - 1) * tok_bytes, tok_bytes};
+  hrx_buffer_ref_t hc_refs[5] = {
+      last_res, weights_.hc_head_fn_f32.ref(), weights_.hc_head_base_f32.ref(),
+      weights_.hc_head_scale_f32.ref(), scratch_.sub_out.ref()};
+  ctx_->dispatch(mod_mhc_prod_, "mhc_head_contract_f32", 1, 1, 1, hc_refs, 5);
+  run_rmsnorm(scratch_.sub_out, weights_.final_norm, scratch_.final_h, 1, Ernie55Config::HIDDEN_SIZE);
+  run_htr_k5_linear(weights_.lm_head, scratch_.final_h, scratch_.logits_bf16, 1, false);
+  int32_t v_dim = Ernie55Config::VOCAB_SIZE;
+  hrx_buffer_ref_t mrefs[4] = {scratch_.logits_bf16.ref(), weights_.multimax_ranges.ref(),
+                               weights_.multimax_ts.ref(), scratch_.logits_f32.ref()};
+  ctx_->dispatch(mod_misc_, "bf16_to_f32_multimax", Ernie55Config::VOCAB_SIZE / 512, 1, 1, mrefs, 4, &v_dim, 4);
+  run_argmax_logits(1);
+}
+
+int32_t Ernie55Engine::forward_step(int seq_id, const std::vector<int32_t>& token_ids, int start_pos) {
+  return forward_step_ex(seq_id, token_ids, start_pos, false, false, nullptr);
+}
+
+int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& token_ids, int start_pos,
+                                       bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks) {
+  const int T_orig = static_cast<int>(token_ids.size());
+  if (T_orig <= 0) return tok_.eos_id();
+  if (!has_core_kernels()) {
+    throw std::runtime_error("Missing core production .hsaco modules for 43L forward");
+  }
+
+  // Chunked prefill for long prompts (4K / 16K / 32K) keeping scratch_ tiny (~380 MiB)!
+  if (T_orig > cfg_.max_batch_tokens && !all_logits) {
+    const int chunk_sz = std::max(128, (cfg_.max_batch_tokens / 128) * 128);
+    int off = 0;
+    int32_t last_tok = tok_.eos_id();
+    while (off < T_orig) {
+      int rem = T_orig - off;
+      int len = std::min(chunk_sz, rem);
+      if (rem > chunk_sz && (rem - chunk_sz) < 128) {
+        len = ((rem - 128 + 127) / 128) * 128;
+        if (len <= 0 || len > chunk_sz) len = chunk_sz;
+      }
+      const bool is_last = (off + len >= T_orig);
+      std::vector<int32_t> slice(token_ids.begin() + off, token_ids.begin() + off + len);
+      if (is_last) {
+        last_tok = forward_step_ex(seq_id, slice, start_pos + off, capture_aux, false, out_all_toks);
+        last_prefill_chunk_len_ = len;
+      } else {
+        const bool cap_first_anc = (capture_aux && (start_pos + off) == 0);
+        forward_step_ex(seq_id, slice, start_pos + off, cap_first_anc, false, nullptr);
+      }
+      off += len;
+    }
+    return last_tok;
+  }
+
+  const int T = T_orig;
+  if (!all_logits) last_prefill_chunk_len_ = T;
+
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+  auto* ds_sl  = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+  auto* ds_len = static_cast<int32_t*>(scratch_.dsa_lens.host_ptr());
+  auto* ds_idx = static_cast<int32_t*>(scratch_.dsa_idx.host_ptr());
+  auto* ix_kl  = static_cast<int32_t*>(scratch_.idx_key_lens.host_ptr());
+  auto* cp_psl = static_cast<int32_t*>(scratch_.comp_prefill_slots.host_ptr());
+
+  const int swa_mask = kv_.swa_cap - 1;
+  const int max_pos_end = start_pos + T;
+  const bool use_indexer = (has_c128_idx_ && max_pos_end > 2048);
+  const int idx_max_keys = use_indexer
+      ? ((T >= 16) ? std::min(kv_.max_seq_len, ((max_pos_end + 15) / 16) * 16)
+                   : std::min(kv_.max_seq_len, ((max_pos_end + 4095) / 4096) * 4096))
+      : 0;
+  const bool use_t1_graph = (cfg_.use_decode_graph && T == 1 && seq_id == 0 && !capture_aux && !all_logits);
+  const bool use_verify_graph = (cfg_.use_decode_graph && T >= 1 && T <= 7 && seq_id == 0 && capture_aux && all_logits);
+  const bool defer_c128 = (use_t1_graph || use_verify_graph || (all_logits && T <= Ernie55Scratchpad::C128_MAX_SAVE_T));
+  const int idx_stride = (use_t1_graph || use_verify_graph || use_indexer)
+      ? Ernie55Scratchpad::DSA_IDX_STRIDE
+      : std::min(2048, ((max_pos_end + 15) / 16) * 16);
+
+  std::memcpy(scratch_.tok_ids.host_ptr(), token_ids.data(), size_t(T) * 4);
+  if ((start_pos & 127) == 0 && T >= 128) {
+    int c0 = start_pos >> 7;
+    int nc = T / 128;
+    for (int c = 0; c < nc; ++c) cp_psl[c] = c0 + c;
+  }
+  for (int i = 0; i < T; ++i) {
+    int p = start_pos + i;
+    pos_p[i] = p;
+    sw_sl[i] = p & swa_mask;
+    int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, p + 1);
+    sw_len[i] = slen;
+    sw_beg[i] = (p + 1 - slen) & swa_mask;
+    cp_len[i] = has_c128_idx_ ? (p >> 7) : 0;
+    ds_sl[i] = p;
+    ix_kl[i] = p + 1;
+    if (!use_indexer) {
+      int dlen = std::min(idx_stride, p + 1);
+      ds_len[i] = dlen;
+      int32_t* row = ds_idx + size_t(i) * idx_stride;
+      for (int j = 0; j < dlen; ++j) row[j] = j;
+      for (int j = dlen; j < idx_stride; ++j) row[j] = -1;
+    }
+  }
+
+  auto emit_all_layers = [&]() {
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T),
+                   Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hidden_i32_words, 4);
+    run_mhc_broadcast(T);
+
+    const HrxBuffer* res_cur = &scratch_.res_a;
+    const HrxBuffer* res_nxt = &scratch_.res_b;
+    const int nlayers = static_cast<int>(weights_.layers.size());
+    static const bool trace_pf = (std::getenv("HTR_TRACE_PREFILL") != nullptr);
+    if (trace_pf && T >= 128) {
+      std::fprintf(stderr, "[TRACE_PF] start_pos=%d T=%d idx=%d mk=%d cap_aux=%d\n",
+                   start_pos, T, int(use_indexer), idx_max_keys, int(capture_aux));
+    }
+    for (int l = 0; l < nlayers; ++l) {
+      if (trace_pf && T >= 128) {
+        ctx_->sync();
+        std::fprintf(stderr, "[TRACE_PF]  L%d (%s) start\n", l, weights_.layers[l].is_dsa ? "DSA" : "HCA");
+      }
+      const auto& L = weights_.layers[l];
+      if (l == 0) {
+        run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, T);
+      } else {
+        run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, T);
+        std::swap(res_cur, res_nxt);
+      }
+      // DSpark target_layer_ids = [40, 41, 42] (1-indexed -> mhc_post after layers 39, 40, 41!)
+      // Right here, *res_cur IS mhc_post(l - 1) [T, 4, 4096]!
+      if (capture_aux && has_dspark_ops_ && (l == 40 || l == 41 || l == 42)) {
+        int32_t slot = l - 40;
+        hrx_buffer_ref_t arefs[2] = {res_cur->ref(), scratch_.dspark_aux_cat.ref()};
+        ctx_->dispatch(mod_dspark_ops_, "mhc_mean4_into_cat3_bf16", 8, static_cast<uint32_t>(T), 1,
+                       arefs, 2, &slot, 4);
+      }
+      if (trace_pf && T >= 128) { ctx_->sync(); std::fprintf(stderr, "   L%d mhc_attn OK\n", l); }
+      if (L.is_dsa) {
+        run_dsa_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, T, start_pos, idx_stride, use_indexer, idx_max_keys);
+      } else {
+        run_hca_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, T, start_pos, defer_c128);
+      }
+      if (trace_pf && T >= 128) { ctx_->sync(); std::fprintf(stderr, "   L%d attn OK\n", l); }
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, T);
+      std::swap(res_cur, res_nxt);
+      if (trace_pf && T >= 128) { ctx_->sync(); std::fprintf(stderr, "   L%d mhc_ffn OK\n", l); }
+      if (L.is_dense_mlp) {
+        run_dense_mlp(l, scratch_.layer_in, scratch_.sub_out, T);
+      } else {
+        run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T);
+      }
+      if (trace_pf && T >= 128) { ctx_->sync(); std::fprintf(stderr, "   L%d ffn OK\n", l); }
+    }
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T);
+    if (all_logits) {
+      run_lm_head_and_argmax(*res_nxt, T);
+    } else {
+      run_lm_head_last_token(*res_nxt, T);
+    }
+  };
+
+  if (use_t1_graph) {
+    if (!decode_graph_ready_ || decode_graph_idx_ != use_indexer || decode_graph_mk_ != idx_max_keys) {
+      auto tg0 = std::chrono::steady_clock::now();
+      decode_graph_t1_ = HrxGraph{};
+      decode_graph_t1_.begin(ctx_->gpu());
+      ctx_->set_capture_graph(&decode_graph_t1_);
+      emit_all_layers();
+      ctx_->set_capture_graph(nullptr);
+      decode_graph_t1_.instantiate(ctx_->compute_queue());
+      decode_graph_ready_ = true;
+      decode_graph_idx_ = use_indexer;
+      decode_graph_mk_ = idx_max_keys;
+      double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+      std::printf("[HrxGraph] Instantiated full 43-layer T=1 decode graph (idx=%d mk=%d) in %.1f ms\n",
+                  int(use_indexer), idx_max_keys, gms);
+    }
+    decode_graph_t1_.launch(ctx_->stream());
+    ctx_->sync();
+    if (defer_c128) {
+      commit_c128_tokens(seq_id, start_pos, 0, 1);
+      ctx_->sync();
+    }
+  } else if (use_verify_graph) {
+    VerifyGraphKey vkey{T, use_indexer, idx_max_keys};
+    HrxGraph* vg_hit = nullptr;
+    for (size_t ci = 0; ci < verify_graph_cache_.size(); ++ci) {
+      if (verify_graph_cache_[ci].key == vkey) {
+        if (ci + 1 < verify_graph_cache_.size()) {
+          auto ent = std::move(verify_graph_cache_[ci]);
+          verify_graph_cache_.erase(verify_graph_cache_.begin() + ci);
+          verify_graph_cache_.push_back(std::move(ent));
+        }
+        vg_hit = verify_graph_cache_.back().graph.get();
+        break;
+      }
+    }
+    if (!vg_hit) {
+      auto tg0 = std::chrono::steady_clock::now();
+      auto vg = std::make_unique<HrxGraph>();
+      vg->begin(ctx_->gpu());
+      ctx_->set_capture_graph(vg.get());
+      emit_all_layers();
+      ctx_->set_capture_graph(nullptr);
+      vg->instantiate(ctx_->compute_queue());
+      vg_hit = vg.get();
+      if (verify_graph_cache_.size() >= MAX_CACHED_VERIFY_GRAPHS) {
+        verify_graph_cache_.erase(verify_graph_cache_.begin());
+      }
+      verify_graph_cache_.push_back({vkey, std::move(vg)});
+      double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+      std::printf("[HrxGraph] Instantiated full 43-layer T=%d DSpark verify graph (idx=%d mk=%d, cache=%zu) in %.1f ms\n",
+                  T, int(use_indexer), idx_max_keys, verify_graph_cache_.size(), gms);
+    }
+    vg_hit->launch(ctx_->stream());
+    ctx_->sync();
+  } else {
+    static const bool want_xray = (std::getenv("HTR_XRAY_PREFILL") && std::atoi(std::getenv("HTR_XRAY_PREFILL")) != 0);
+    const bool do_xray = want_xray && T == 4096 && (start_pos == 0 || start_pos == 16384 || start_pos == 28672);
+    if (do_xray) ctx_->xray_begin();
+    emit_all_layers();
+    if (do_xray) {
+      char xtag[64];
+      std::snprintf(xtag, sizeof(xtag), "T=%d pos=%d", T, start_pos);
+      ctx_->xray_report(xtag);
+    } else {
+      ctx_->sync();
+    }
+    if (defer_c128 && !all_logits) {
+      commit_c128_tokens(seq_id, start_pos, 0, T);
+      ctx_->sync();
+    }
+  }
+
+  if (capture_aux && start_pos == 0 && draft_.loaded && has_dspark_ops_ &&
+      seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size())) {
+    static const int cfg_anc = []() {
+      const char* ev = std::getenv("HTR_DSPARK_ANCHOR");
+      if (!ev) return 32;
+      int v = std::atoi(ev);
+      return (v <= 0) ? 0 : std::min(32, (v == 1) ? 32 : v);
+    }();
+    if (cfg_anc > 0) {
+      int n_anc = std::min({cfg_anc, T, kv_.max_comp});
+      precompute_draft_anchor_kv(seq_id, n_anc);
+      ctx_->sync();
+    } else {
+      draft_anchor_len_[seq_id] = 0;
+    }
+  }
+  const auto* out_p = static_cast<const int32_t*>(scratch_.out_tok.host_ptr());
+  if (out_all_toks) {
+    out_all_toks->assign(out_p, out_p + (all_logits ? T : 1));
+  }
+  return out_p[0];
+}
+
+void Ernie55Engine::precompute_draft_context_kv(int seq_id, int start_pos, int num_ctx, int aux_src_offset) {
+  if (num_ctx <= 0 || !draft_.loaded || !has_dspark_ops_) return;
+  const int swa_mask = kv_.swa_cap - 1;
+  auto* pos_p = static_cast<int32_t*>(scratch_.draft_ctx_pos.host_ptr());
+  auto* sw_sl = static_cast<int32_t*>(scratch_.draft_ctx_slots.host_ptr());
+  for (int i = 0; i < num_ctx; ++i) {
+    int p = start_pos + i;
+    pos_p[i] = p;
+    sw_sl[i] = p & swa_mask;
+  }
+
+  // 1) main_x = rmsnorm(feature_proj(aux_cat[aux_src_offset ..]), feature_norm)
+  const size_t aux_row_bytes = 3ULL * 4096ULL * 2ULL;
+  hrx_buffer_ref_t aux_sl{scratch_.dspark_aux_cat.handle(),
+                          size_t(aux_src_offset) * aux_row_bytes,
+                          size_t(num_ctx) * aux_row_bytes};
+  hrx_buffer_ref_t frefs[3] = {aux_sl, draft_.feature_proj.ref(), scratch_.dspark_main_x.ref()};
+  if (num_ctx >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{num_ctx, 4096, 12288};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (4096 + 63) / 64,
+                   static_cast<uint32_t>((num_ctx + 127) / 128), 1, frefs, 3, &wargs, sizeof(wargs));
+  } else if (num_ctx >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } fargs{num_ctx, 4096, 12288 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 4096 / 8, static_cast<uint32_t>((num_ctx + 7) / 8), 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  } else {
+    struct { int32_t m_dim, k_bytes; } fargs{4096, 12288 * 2};
+    ctx_->dispatch(mod_dspark_ops_, "bf16_gemv_nt_bf16", 4096 / 8, static_cast<uint32_t>(num_ctx), 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  }
+  run_rmsnorm(scratch_.dspark_main_x, draft_.feature_norm, scratch_.dspark_main_x, num_ctx, 4096);
+
+  // 2) For each of the 3 draft layers: linear_kv_proj(main_x) -> kv_norm -> FP8 SWA insert!
+  const size_t swa_seq_bytes = size_t(kv_.swa_cap) * 584ULL;
+  for (int d = 0; d < 3; ++d) {
+    const auto& hca = draft_.layers[d].hca;
+    run_htr_k5_linear(hca.kv_proj, scratch_.dspark_main_x, scratch_.kv_c, num_ctx, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, num_ctx, Ernie55Config::HCA_KV_LORA_RANK);
+    hrx_buffer_ref_t swa_ref{kv_.draft_hca_layers[d].swa_kv.handle(),
+                             size_t(seq_id) * swa_seq_bytes, swa_seq_bytes};
+    int32_t do_rope = 1;
+    hrx_buffer_ref_t irefs[5] = {scratch_.kv_c.ref(), scratch_.draft_ctx_slots.ref(),
+                                 scratch_.draft_ctx_pos.ref(), kv_.rope_hca_cs.ref(), swa_ref};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(num_ctx), 1, 1,
+                   irefs, 5, &do_rope, 4);
+  }
+}
+
+void Ernie55Engine::precompute_draft_anchor_kv(int seq_id, int n_anc) {
+  if (n_anc <= 0 || n_anc > 32 || !draft_.loaded || !has_dspark_ops_) return;
+  const size_t aux_row_bytes = 3ULL * 4096ULL * 2ULL;
+  hrx_buffer_ref_t aux_sl{scratch_.dspark_aux_cat.handle(), 0, size_t(n_anc) * aux_row_bytes};
+  hrx_buffer_ref_t frefs[3] = {aux_sl, draft_.feature_proj.ref(), scratch_.dspark_main_x.ref()};
+  if (n_anc >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{n_anc, 4096, 12288};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (4096 + 63) / 64,
+                   static_cast<uint32_t>((n_anc + 127) / 128), 1, frefs, 3, &wargs, sizeof(wargs));
+  } else if (n_anc >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } fargs{n_anc, 4096, 12288 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 4096 / 8, static_cast<uint32_t>((n_anc + 7) / 8), 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  } else {
+    struct { int32_t m_dim, k_bytes; } fargs{4096, 12288 * 2};
+    ctx_->dispatch(mod_dspark_ops_, "bf16_gemv_nt_bf16", 4096 / 8, static_cast<uint32_t>(n_anc), 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  }
+  run_rmsnorm(scratch_.dspark_main_x, draft_.feature_norm, scratch_.dspark_main_x, n_anc, 4096);
+  for (int d = 0; d < 3; ++d) {
+    const auto& hca = draft_.layers[d].hca;
+    auto& dst_buf = kv_.draft_anchor_kvc[static_cast<size_t>(seq_id) * 3ULL + d];
+    run_htr_k5_linear(hca.kv_proj, scratch_.dspark_main_x, scratch_.kv_c, n_anc, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, dst_buf, n_anc, Ernie55Config::HCA_KV_LORA_RANK);
+  }
+  draft_anchor_len_[seq_id] = n_anc;
+}
+
+void Ernie55Engine::refresh_draft_anchor_comp_kv(int seq_id, int cur_pos, int K, int n_anc, int batch_slot) {
+  if (n_anc <= 0 || n_anc > 32) return;
+  // Disjoint offset 128 + batch_slot*32 ints inside draft_ctx_{pos,slots} (512 ints allocated)
+  // so B<=12 concurrent sequences NEVER race with async precompute_draft_context_kv ([0..127]) or each other!
+  const size_t ANC_OFF_INTS = 128ULL + static_cast<size_t>(std::max(0, std::min(11, batch_slot))) * 32ULL;
+  const size_t ANC_OFF_BYTES = ANC_OFF_INTS * 4ULL;
+  auto* pos_p = static_cast<int32_t*>(scratch_.draft_ctx_pos.host_ptr()) + ANC_OFF_INTS;
+  auto* cp_sl = static_cast<int32_t*>(scratch_.draft_ctx_slots.host_ptr()) + ANC_OFF_INTS;
+  // Re-rotate anchors [0..n_anc-1] into [cur_pos + K - 128 .. cur_pos + K - 128 + n_anc - 1]
+  // so relative distance Delta = pos_q - pos_eff stays strictly inside trained SWA-128 [1..127]!
+  const int pos_base = cur_pos + K - Ernie55Config::HCA_SWA_WINDOW;
+  for (int j = 0; j < n_anc; ++j) {
+    cp_sl[j] = j;
+    pos_p[j] = pos_base + j;
+  }
+  hrx_buffer_ref_t sl_ref{scratch_.draft_ctx_slots.handle(), ANC_OFF_BYTES, 32ULL * 4ULL};
+  hrx_buffer_ref_t ps_ref{scratch_.draft_ctx_pos.handle(),   ANC_OFF_BYTES, 32ULL * 4ULL};
+  const size_t cmp_seq_bytes = size_t(kv_.max_comp) * 584ULL;
+  int32_t do_rope = 1;
+  for (int d = 0; d < 3; ++d) {
+    auto& src_buf = kv_.draft_anchor_kvc[static_cast<size_t>(seq_id) * 3ULL + d];
+    hrx_buffer_ref_t cmp_ref{kv_.draft_hca_layers[d].comp_kv.handle(),
+                             size_t(seq_id) * cmp_seq_bytes, cmp_seq_bytes};
+    hrx_buffer_ref_t irefs[5] = {src_buf.ref(), sl_ref, ps_ref, kv_.rope_hca_cs.ref(), cmp_ref};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(n_anc), 1, 1,
+                   irefs, 5, &do_rope, 4);
+  }
+}
+
+void Ernie55Engine::run_dspark_draft(int seq_id, int32_t anchor_tok, int cur_pos, int K,
+                                     std::vector<int32_t>& out_draft, bool allow_shortlist, bool run_markov_argmax) {
+  constexpr int32_t NOISE_TOK = 1024;
+  const int32_t V = (cfg_.dspark_shortlist && allow_shortlist) ? 65536 : Ernie55Config::VOCAB_SIZE;
+  const int32_t GX = V / 256;
+  const int swa_mask = kv_.swa_cap - 1;
+
+  auto* tok_p  = static_cast<int32_t*>(scratch_.tok_ids.host_ptr());
+  auto* dtok_p = static_cast<int32_t*>(scratch_.dspark_tok_buf.host_ptr());
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+
+  dtok_p[0] = anchor_tok;
+  tok_p[0] = anchor_tok;
+  for (int i = 1; i < K; ++i) tok_p[i] = NOISE_TOK;
+
+  // Non-causal full-block SWA window + StreamingLLM re-RoPE comp_kv[0..n_anc-1] anchor pin past SWA-128!
+  int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, cur_pos + K);
+  int sbeg = (cur_pos + K - slen) & swa_mask;
+  int n_anc = 0;
+  if (cur_pos + K > Ernie55Config::HCA_SWA_WINDOW &&
+      seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size()) &&
+      draft_anchor_len_[seq_id] > 0) {
+    n_anc = draft_anchor_len_[seq_id];
+    refresh_draft_anchor_comp_kv(seq_id, cur_pos, K, n_anc);
+  }
+  for (int i = 0; i < K; ++i) {
+    pos_p[i] = cur_pos + i;
+    sw_sl[i] = (cur_pos + i) & swa_mask;
+    sw_len[i] = slen;
+    sw_beg[i] = sbeg;
+    cp_len[i] = n_anc;
+  }
+
+  auto emit_draft = [&]() {
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(K),
+                   Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hidden_i32_words, 4);
+    run_mhc_broadcast(K);
+
+    const HrxBuffer* res_cur = &scratch_.res_a;
+    const HrxBuffer* res_nxt = &scratch_.res_b;
+    for (int d = 0; d < 3; ++d) {
+      const auto& L = draft_.layers[d];
+      if (d == 0) {
+        run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, K);
+      } else {
+        run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, K);
+        std::swap(res_cur, res_nxt);
+      }
+      run_hca_layer(L.hca, kv_.draft_hca_layers[d], seq_id, scratch_.layer_in, scratch_.sub_out, K, 0, true);
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, K);
+      std::swap(res_cur, res_nxt);
+      run_moe_layer(L.moe, scratch_.layer_in, scratch_.sub_out, K);
+    }
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, K);
+    run_mhc_head_contract_w(*res_nxt, draft_.hc_head_fn_f32, draft_.hc_head_base_f32,
+                            draft_.hc_head_scale_f32, scratch_.sub_out, K);
+    run_rmsnorm(scratch_.sub_out, draft_.final_norm, scratch_.final_h, K, Ernie55Config::HIDDEN_SIZE);
+    // Shared target LM head -> raw BF16 base_logits [K, V] (65K shortlist or full 201K!)
+    run_htr_k5_linear(weights_.lm_head, scratch_.final_h, scratch_.logits_bf16, K, false, V);
+
+    // K sequential fused Markov steps (ZERO CPU-GPU syncs, 100% inside draft_graph_! Skipped in T>0 prob mode!)
+    if (run_markov_argmax) for (int step = 0; step < K; ++step) {
+      hrx_buffer_ref_t base_row{scratch_.logits_bf16.handle(), size_t(step) * V * 2ULL, size_t(V) * 2ULL};
+      int32_t tok_slot = step;
+      hrx_buffer_ref_t mrefs[9] = {
+          scratch_.dspark_tok_buf.ref(), draft_.markov_w1_t.ref(),
+          draft_.markov_w2_q4.ref(), draft_.markov_w2_sc.ref(),
+          base_row, weights_.multimax_ranges.ref(), weights_.multimax_ts.ref(),
+          scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref()};
+      ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_argmax_s1", GX, 1, 1,
+                     mrefs, 9, &tok_slot, 4);
+      int32_t gx = GX;
+      hrx_buffer_ref_t out_slot{scratch_.dspark_tok_buf.handle(), size_t(step + 1) * 4ULL, 4ULL};
+      hrx_buffer_ref_t s2[3] = {scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref(), out_slot};
+      ctx_->dispatch(mod_misc_, "argmax_f32_stage2", 1, 1, 1, s2, 3, &gx, 4);
+    }
+  };
+
+  if (cfg_.use_decode_graph && seq_id == 0) {
+    auto& dg = draft_graphs_[(V == 65536) ? 0 : 1];
+    if (dg.K != K || dg.V != V || dg.argmax != run_markov_argmax) {
+      auto tg0 = std::chrono::steady_clock::now();
+      dg.graph = HrxGraph{};
+      dg.graph.begin(ctx_->gpu());
+      ctx_->set_capture_graph(&dg.graph);
+      emit_draft();
+      ctx_->set_capture_graph(nullptr);
+      dg.graph.instantiate(ctx_->compute_queue());
+      dg.K = K;
+      dg.V = V;
+      dg.argmax = run_markov_argmax;
+      double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+      std::printf("[HrxGraph] Instantiated 3-layer DSpark K=%d V=%d draft+Markov graph in %.1f ms\n", K, V, gms);
+    }
+    dg.graph.launch(ctx_->stream());
+    ctx_->sync();
+  } else {
+    emit_draft();
+    ctx_->sync();
+  }
+
+  out_draft.resize(K);
+  for (int i = 0; i < K; ++i) out_draft[i] = dtok_p[i + 1];
+}
+
+void Ernie55Engine::copy_target_logits_f32(int T, std::vector<float>& out_logits) const {
+  const size_t n = static_cast<size_t>(T) * Ernie55Config::VOCAB_SIZE;
+  out_logits.resize(n);
+  ctx_->copy_d2h(scratch_.logits_f32, 0, out_logits.data(), n * sizeof(float));
+}
+
+void Ernie55Engine::copy_draft_base_logits_bf16(int T, std::vector<uint16_t>& out_logits) const {
+  const size_t n = static_cast<size_t>(T) * Ernie55Config::VOCAB_SIZE;
+  out_logits.resize(n);
+  ctx_->copy_d2h(scratch_.logits_bf16, 0, out_logits.data(), n * sizeof(uint16_t));
+}
+
+void Ernie55Engine::compute_dspark_confidence_head(int B, int K, const int32_t* prev_toks,
+                                                   std::vector<float>& out_conf) const {
+  const int BK = B * K;
+  out_conf.assign(static_cast<size_t>(BK), 1.0f);
+  if (BK <= 0 || draft_.conf_head_w.size() != Ernie55Config::HIDDEN_SIZE + 256) return;
+  constexpr int H = Ernie55Config::HIDDEN_SIZE;
+  constexpr int R = 256;
+  std::vector<uint16_t> h_bf16(static_cast<size_t>(BK) * H);
+  ctx_->copy_d2h(scratch_.final_h, 0, h_bf16.data(), h_bf16.size() * sizeof(uint16_t));
+  const uint16_t* mw1 = static_cast<const uint16_t*>(draft_.markov_w1_t.host_ptr());
+  const float* wh = draft_.conf_head_w.data();
+  const float* wm = wh + H;
+  auto bf16_to_f32_fast = [](uint16_t u) -> float {
+    uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  for (int idx = 0; idx < BK; ++idx) {
+    const uint16_t* hr = h_bf16.data() + static_cast<size_t>(idx) * H;
+    int32_t pt = prev_toks[idx];
+    if (pt < 0 || pt >= Ernie55Config::VOCAB_SIZE) pt = 0;
+    const uint16_t* mr = mw1 + static_cast<size_t>(pt) * R;
+    float acc = 0.0f;
+    for (int j = 0; j < H; ++j) acc += wh[j] * bf16_to_f32_fast(hr[j]);
+    for (int j = 0; j < R; ++j) acc += wm[j] * bf16_to_f32_fast(mr[j]);
+    out_conf[idx] = 1.0f / (1.0f + std::exp(-acc));
+  }
+}
+
+void Ernie55Engine::run_dspark_draft_step_logits_gpu(const std::vector<int32_t>& prev_toks,
+                                                     int step, int K, int B,
+                                                     std::vector<float>& out_logits_f32) {
+  constexpr int V = Ernie55Config::VOCAB_SIZE;
+  constexpr int GX = V / 256;
+  auto* dtok_p = static_cast<int32_t*>(scratch_.dspark_tok_buf.host_ptr());
+  for (int b = 0; b < B; ++b) {
+    dtok_p[b * 16 + step] = prev_toks[b];
+  }
+  struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, out_stride_b; } margs{
+      step, 16, step * V * 2, K * V * 2, V * 4};
+  hrx_buffer_ref_t mrefs[8] = {
+      scratch_.dspark_tok_buf.ref(), draft_.markov_w1_t.ref(),
+      draft_.markov_w2_q4.ref(), draft_.markov_w2_sc.ref(),
+      scratch_.logits_bf16.ref(), weights_.multimax_ranges.ref(), weights_.multimax_ts.ref(),
+      scratch_.logits_f32.ref()};
+  ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_logits_f32_batch",
+                 static_cast<uint32_t>(GX), static_cast<uint32_t>(B), 1,
+                 mrefs, 8, &margs, sizeof(margs));
+  ctx_->sync();
+  copy_target_logits_f32(B, out_logits_f32);
+}
+
+void Ernie55Engine::run_dspark_draft_prob(int seq_id, int32_t anchor_tok, int cur_pos, int K,
+                                          const SamplingParams& sp, SamplerRng& rng,
+                                          std::vector<int32_t>& out_draft,
+                                          std::vector<std::vector<float>>& out_probs,
+                                          int& out_k_eff) {
+  // 1) Run the 3-layer DSpark backbone (+ full V=201,216 LM head -> scratch_.logits_bf16 [K, V]) via draft_graph_!
+  std::vector<int32_t> greedy_dummy;
+  run_dspark_draft(seq_id, anchor_tok, cur_pos, K, greedy_dummy, /*allow_shortlist=*/false, /*run_markov_argmax=*/false);
+
+  // 2) Run MALL-resident GPU Markov+MultiMax logits_f32 kernel (~0.18 ms/step) + fast O(V) CPU filtered sampling!
+  constexpr int V = Ernie55Config::VOCAB_SIZE;
+  out_draft.clear();
+  out_probs.clear();
+  out_draft.reserve(K);
+  out_probs.reserve(K);
+
+  std::vector<float> step_logits;
+  std::vector<int32_t> prev_vec(1, anchor_tok);
+  for (int i = 0; i < K; ++i) {
+    run_dspark_draft_step_logits_gpu(prev_vec, i, K, 1, step_logits);
+    std::vector<float> q_probs;
+    (void)compute_filtered_probs(step_logits.data(), V, sp, q_probs);
+    int32_t tok = sample_from_probs(q_probs.data(), V, rng);
+    float tok_conf = q_probs[tok];
+    out_draft.push_back(tok);
+    out_probs.push_back(std::move(q_probs));
+    prev_vec[0] = tok;
+    // Optional confidence-based verify tail truncation (keeps >=1 draft token, drops low-confidence tail!)
+    if (sp.conf_trunc_thresh > 0.0f && (i + 1) < K && tok_conf < sp.conf_trunc_thresh) {
+      break;
+    }
+  }
+  out_k_eff = static_cast<int>(out_draft.size());
+}
+
+void Ernie55Engine::profile_decode_t1(int seq_id, int32_t token_id, int pos) {
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+  auto* ds_sl  = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+  auto* ds_len = static_cast<int32_t*>(scratch_.dsa_lens.host_ptr());
+  auto* ds_idx = static_cast<int32_t*>(scratch_.dsa_idx.host_ptr());
+  const int swa_mask = kv_.swa_cap - 1;
+  pos_p[0] = pos;
+  sw_sl[0] = pos & swa_mask;
+  sw_len[0] = std::min(Ernie55Config::HCA_SWA_WINDOW, pos + 1);
+  sw_beg[0] = (pos + 1 - sw_len[0]) & swa_mask;
+  cp_len[0] = 0;
+  ds_sl[0] = pos;
+  ds_len[0] = std::min(2048, pos + 1);
+  for (int j = 0; j < ds_len[0]; ++j) ds_idx[j] = j;
+  for (int j = ds_len[0]; j < 2048; ++j) ds_idx[j] = -1;
+
+  auto time_ms = [&](auto&& fn) -> double {
+    ctx_->sync();
+    auto t0 = std::chrono::steady_clock::now();
+    fn();
+    ctx_->sync();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+
+  double t_emb = time_ms([&]() { run_embed(&token_id, 1); run_mhc_broadcast(1); });
+  double t_mhc = 0, t_hca = 0, t_dsa = 0, t_mlp = 0, t_moe = 0;
+  const HrxBuffer* res_cur = &scratch_.res_a;
+  const HrxBuffer* res_nxt = &scratch_.res_b;
+  const int nlayers = static_cast<int>(weights_.layers.size());
+  for (int l = 0; l < nlayers; ++l) {
+    const auto& L = weights_.layers[l];
+    t_mhc += time_ms([&]() {
+      if (l == 0) run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, 1);
+      else { run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, 1); std::swap(res_cur, res_nxt); }
+    });
+    if (L.is_dsa) t_dsa += time_ms([&]() { run_dsa_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, 1, pos, 2048); });
+    else          t_hca += time_ms([&]() { run_hca_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, 1, pos); });
+    t_mhc += time_ms([&]() {
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, 1);
+      std::swap(res_cur, res_nxt);
+    });
+    if (L.is_dense_mlp) t_mlp += time_ms([&]() { run_dense_mlp(l, scratch_.layer_in, scratch_.sub_out, 1); });
+    else                t_moe += time_ms([&]() { run_moe_block(l, scratch_.layer_in, scratch_.sub_out, 1); });
+  }
+  double t_lm = time_ms([&]() {
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, 1);
+    run_lm_head_last_token(*res_nxt, 1);
+  });
+  double tot = t_emb + t_mhc + t_hca + t_dsa + t_mlp + t_moe + t_lm;
+  std::printf("[PROFILE T=1 (sync-per-op)] total=%.2f ms | emb=%.2f mhc=%.2f hca37=%.2f dsa6=%.2f mlp0=%.2f moe42=%.2f lm=%.2f\n",
+              tot, t_emb, t_mhc, t_hca, t_dsa, t_mlp, t_moe, t_lm);
+}
+
+
+void Ernie55Engine::profile_t(int T, int start_pos) {
+  auto* tok_p  = static_cast<int32_t*>(scratch_.tok_ids.host_ptr());
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+  auto* ds_sl  = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+  auto* ds_len = static_cast<int32_t*>(scratch_.dsa_lens.host_ptr());
+  auto* ds_idx = static_cast<int32_t*>(scratch_.dsa_idx.host_ptr());
+  auto* ix_kl  = static_cast<int32_t*>(scratch_.idx_key_lens.host_ptr());
+  auto* cp_psl = static_cast<int32_t*>(scratch_.comp_prefill_slots.host_ptr());
+  const int swa_mask = kv_.swa_cap - 1;
+  const int max_pos_end = start_pos + T;
+  const bool use_idx = (has_c128_idx_ && max_pos_end > 2048);
+  const int idx_mk = use_idx ? std::min(kv_.max_seq_len, ((max_pos_end + 15) / 16) * 16) : 0;
+  const int idx_stride = Ernie55Scratchpad::DSA_IDX_STRIDE;
+  if ((start_pos & 127) == 0 && T >= 128) {
+    for (int c = 0; c < T / 128; ++c) cp_psl[c] = (start_pos >> 7) + c;
+  }
+  for (int i = 0; i < T; ++i) {
+    int p = start_pos + i;
+    tok_p[i] = 1000 + (i % 500);
+    pos_p[i] = p;
+    sw_sl[i] = p & swa_mask;
+    int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, p + 1);
+    sw_len[i] = slen;
+    sw_beg[i] = (p + 1 - slen) & swa_mask;
+    cp_len[i] = has_c128_idx_ ? (p >> 7) : 0;
+    ds_sl[i] = p;
+    ix_kl[i] = p + 1;
+    if (!use_idx) {
+      int dlen = std::min(idx_stride, p + 1);
+      ds_len[i] = dlen;
+      int32_t* row = ds_idx + size_t(i) * idx_stride;
+      for (int j = 0; j < dlen; ++j) row[j] = j;
+      for (int j = dlen; j < idx_stride; ++j) row[j] = -1;
+    }
+  }
+  auto time_ms = [&](auto&& fn) -> double {
+    ctx_->sync();
+    auto t0 = std::chrono::steady_clock::now();
+    fn();
+    ctx_->sync();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+  double t_emb = time_ms([&]() {
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hw = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T),
+                   Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hw, 4);
+    run_mhc_broadcast(T);
+  });
+  double t_mhc = 0, t_hca = 0, t_dsa = 0, t_mlp = 0, t_moe = 0;
+  const HrxBuffer* res_cur = &scratch_.res_a;
+  const HrxBuffer* res_nxt = &scratch_.res_b;
+  const int nlayers = static_cast<int>(weights_.layers.size());
+  for (int l = 0; l < nlayers; ++l) {
+    const auto& L = weights_.layers[l];
+    t_mhc += time_ms([&]() {
+      if (l == 0) run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, T);
+      else { run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, T); std::swap(res_cur, res_nxt); }
+    });
+    if (L.is_dsa) t_dsa += time_ms([&]() { run_dsa_full(l, 0, scratch_.layer_in, scratch_.sub_out, T, start_pos, idx_stride, use_idx, idx_mk); });
+    else          t_hca += time_ms([&]() { run_hca_full(l, 0, scratch_.layer_in, scratch_.sub_out, T, start_pos, false); });
+    t_mhc += time_ms([&]() {
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, T);
+      std::swap(res_cur, res_nxt);
+    });
+    if (L.is_dense_mlp) t_mlp += time_ms([&]() { run_dense_mlp(l, scratch_.layer_in, scratch_.sub_out, T); });
+    else                t_moe += time_ms([&]() { run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T); });
+  }
+  double t_lm = time_ms([&]() {
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T);
+    run_lm_head_last_token(*res_nxt, T);
+  });
+  double tot = t_emb + t_mhc + t_hca + t_dsa + t_mlp + t_moe + t_lm;
+  std::printf("[PROFILE T=%d pos=%d] total=%.1f ms (%.1f tok/s) | emb=%.1f mhc=%.1f hca37=%.1f dsa6=%.1f mlp0=%.1f moe42=%.1f lm=%.1f\n",
+              T, start_pos, tot, double(T) / (tot / 1000.0), t_emb, t_mhc, t_hca, t_dsa, t_mlp, t_moe, t_lm);
+  std::fflush(stdout);
+}
+
+
+void Ernie55Engine::profile_layer1_subops(int T) {
+  auto time_ms = [&](auto&& fn) -> double {
+    ctx_->sync();
+    auto t0 = std::chrono::steady_clock::now();
+    fn();
+    ctx_->sync();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+  const int l = 1;  // HCA + MoE
+  const auto& L = weights_.layers[l];
+  const auto& hca = L.hca;
+  const auto& lkv = kv_.hca_layers[l];
+  const auto& moe = L.moe;
+  const size_t swa_seq_bytes = size_t(kv_.swa_cap) * 584ULL;
+  const size_t cmp_seq_bytes = size_t(kv_.max_comp) * 584ULL;
+  hrx_buffer_ref_t swa_ref{lkv.swa_kv.handle(), 0, swa_seq_bytes};
+  hrx_buffer_ref_t cmp_ref{lkv.comp_kv.handle(), 0, cmp_seq_bytes};
+  uint32_t eps_u32 = f32_bits(1e-6f);
+  int32_t do_rope = 1;
+
+  // HCA sub-ops
+  double t_hpre = time_ms([&]() {
+    run_htr_k5_linear(hca.q_down, scratch_.layer_in, scratch_.q_c, T, false);
+    run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, 1024);
+    run_htr_k5_linear(hca.kv_proj, scratch_.layer_in, scratch_.kv_c, T, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, 512);
+    run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
+    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+  });
+  double t_hnorm_rope = time_ms([&]() {
+    hrx_buffer_ref_t qn_ref[1] = {scratch_.q_full.ref()};
+    ctx_->dispatch(mod_attn_helpers_, "rmsnorm_noweight_bf16_512", static_cast<uint32_t>(T * 64), 1, 1, qn_ref, 1, &eps_u32, 4);
+    struct { int32_t tok_s, head_s, roff, sm; } q_rargs{64 * 512 * 2, 512 * 2, 448 * 2, 0};
+    hrx_buffer_ref_t qr_refs[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+    ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr_refs, 3, &q_rargs, sizeof(q_rargs));
+    hrx_buffer_ref_t irefs[5] = {scratch_.kv_c.ref(), scratch_.swa_slots.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(), swa_ref};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(T), 1, 1, irefs, 5, &do_rope, 4);
+  });
+  double t_hc128 = time_ms([&]() {
+    run_htr_k5_linear(hca.comp_wkv, scratch_.layer_in, scratch_.comp_kv_in, T, false);
+    run_htr_k5_linear(hca.comp_wgate, scratch_.layer_in, scratch_.comp_gate_in, T, false);
+    if (T >= 128) {
+      int nc = T / 128;
+      hrx_buffer_ref_t cprefs[5] = {scratch_.comp_kv_in.ref(), scratch_.comp_gate_in.ref(), hca.comp_ape.ref(), hca.comp_norm.ref(), scratch_.comp_out.ref()};
+      ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_prefill_bf16", static_cast<uint32_t>(nc), 1, 1, cprefs, 5, &eps_u32, 4);
+    }
+  });
+  double t_hattn = time_ms([&]() {
+    const uint32_t hca_scale_u32 = f32_bits(1.0f / 22.627416997969522f);
+    const int32_t swa_mask = kv_.swa_cap - 1;
+    if (T >= 48) {
+      struct { int32_t T_dim, pos_start, swa_mask; uint32_t scale_u32; int32_t do_inv_rope; } pargs{T, 0, swa_mask, hca_scale_u32, 1};
+      hrx_buffer_ref_t prefs[7] = {scratch_.q_full.ref(), swa_ref, cmp_ref, hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(), scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_hca_prod_, "hca_prefill_wmma_4h_bf16", static_cast<uint32_t>((T + 15) / 16), 16, 1, prefs, 7, &pargs, sizeof(pargs));
+    } else {
+      struct { int32_t swa_mask, s_shift; uint32_t scale_u32; } dargs{swa_mask, 2, hca_scale_u32};
+      hrx_buffer_ref_t drefs[9] = {scratch_.q_full.ref(), swa_ref, cmp_ref, scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(), scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+      ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial", static_cast<uint32_t>(T), 4, 4, drefs, 9, &dargs, sizeof(dargs));
+      struct { int32_t S, do_inv_rope; } rargs{4, 1};
+      hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(), hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(), scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T), 64, 1, rrefs, 7, &rargs, sizeof(rargs));
+    }
+  });
+  double t_hvha = time_ms([&]() {
+    int32_t d_bytes = 512 * 2;
+    hrx_buffer_ref_t vrefs[3] = {hca.vha_m_bf16.ref(), scratch_.attn_out.ref(), scratch_.vha_out.ref()};
+    if (has_vha_wmma_) {
+      struct { int32_t T_d, db; } va{T, d_bytes};
+      ctx_->dispatch(mod_vha_wmma_, "vha_mix_wmma_bf16", 512 / 64, static_cast<uint32_t>((T + 3) / 4), 1, vrefs, 3, &va, sizeof(va));
+    } else {
+      ctx_->dispatch(mod_attn_moe_, "vha_mix_bf16", 512 / 64, 8, static_cast<uint32_t>(T), vrefs, 3, &d_bytes, 4);
+    }
+  });
+  double t_hwoa = time_ms([&]() {
+    struct { int32_t G, N; } f8a{8, 4096};
+    hrx_buffer_ref_t f8r[3] = {scratch_.vha_out.ref(), hca.woa_su.ref(), scratch_.attn_out.ref()};
+    ctx_->dispatch(mod_k5_prod_, "htr_fwht128_su_8g_bf16_to_f16", 4096 / 128, 8, static_cast<uint32_t>(T), f8r, 3, &f8a, sizeof(f8a));
+    if (T >= 2 && T <= 16) {
+      struct { int32_t T_d, G, M, N, add; } m8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t m8r[5] = {hca.woa_qw.ref(), scratch_.attn_out.ref(), hca.woa_scales.ref(), hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_mt_w32soa4_bf16", 8, 8, static_cast<uint32_t>((T + 7) / 8), m8r, 5, &m8a, sizeof(m8a));
+    } else if (T >= 65) {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {scratch_.attn_out.ref(), hca.woa_qw.ref(), hca.woa_scales.ref(), hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_t128_w32soa4_bf16", 8, static_cast<uint32_t>((T + 127) / 128), 8, w8r, 5, &w8a, sizeof(w8a));
+    } else {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {scratch_.attn_out.ref(), hca.woa_qw.ref(), hca.woa_scales.ref(), hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_w32soa4_bf16", 8, static_cast<uint32_t>((T + 63) / 64), 8, w8r, 5, &w8a, sizeof(w8a));
+    }
+  });
+  double t_hwob = time_ms([&]() {
+    hrx_buffer_ref_t srefs[3] = {scratch_.o_gate.ref(), scratch_.wo_a.ref(), scratch_.wo_a.ref()};
+    ctx_->dispatch(mod_glue_, "sigmoid_mul_bf16", static_cast<uint32_t>((T * 8192) / 2048), 1, 1, srefs, 3);
+    run_htr_k5_linear(hca.wo_b, scratch_.wo_a, scratch_.sub_out, T, false);
+  });
+
+  // MoE sub-ops
+  double t_mrt = time_ms([&]() { run_router_w(moe, scratch_.layer_in, T); });
+  double t_mfc1 = time_ms([&]() { run_htr_k5_linear(moe.fc1_latent, scratch_.layer_in, scratch_.moe_lat, T, false); });
+  double t_msh_fc2 = time_ms([&]() {
+    run_htr_k5_linear(moe.sh_w1, scratch_.layer_in, scratch_.moe_sh_g, T, false);
+    run_htr_k5_linear(moe.sh_w3, scratch_.layer_in, scratch_.moe_sh_u, T, false);
+    run_situ_and_mul(scratch_.moe_sh_g, scratch_.moe_sh_u, scratch_.moe_sh_act, T * 2048);
+    run_htr_k5_linear(moe.sh_w2, scratch_.moe_sh_act, scratch_.sub_out, T, false);
+    run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, scratch_.sub_out, T, true);
+  });
+  double t_mfull = time_ms([&]() { run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T); });
+  double t_mrouted = t_mfull - t_mrt - t_mfc1 - t_msh_fc2;
+  if (T >= 128) {
+    // Micro-breakdown of ROUTED at T=2048: CPU bucket vs 3x fwht vs 3x wmma vs situ+combine!
+    run_router_w(moe, scratch_.layer_in, T);
+    run_htr_k5_linear(moe.fc1_latent, scratch_.layer_in, scratch_.moe_lat, T, false);
+    ctx_->sync();
+    auto tp0 = std::chrono::steady_clock::now();
+    const int nslots = T * 10;
+    const auto* eids = static_cast<const int32_t*>(scratch_.topk_ids.host_ptr());
+    static std::vector<int32_t> buckets[512];
+    for (int e = 0; e < 512; ++e) buckets[e].clear();
+    for (int s = 0; s < nslots; ++s) { int e = eids[s]; if (e >= 0 && e < 512) buckets[e].push_back(s); }
+    auto* grp_e = static_cast<int32_t*>(scratch_.moe_grp_e.host_ptr());
+    auto* grp_off = static_cast<int32_t*>(scratch_.moe_grp_off.host_ptr());
+    auto* grp_cnt = static_cast<int32_t*>(scratch_.moe_grp_cnt.host_ptr());
+    auto* sorted = static_cast<int32_t*>(scratch_.moe_sorted.host_ptr());
+    int G = 0, cur_off = 0, n_le16 = 0, n_le32 = 0;
+    for (int e = 0; e < 512; ++e) {
+      for (size_t i = 0; i < buckets[e].size(); i += 64) {
+        int cnt = static_cast<int>(std::min<size_t>(64, buckets[e].size() - i));
+        grp_e[G] = e; grp_off[G] = cur_off; grp_cnt[G] = cnt;
+        if (cnt <= 16) ++n_le16;
+        if (cnt <= 32) ++n_le32;
+        for (int c = 0; c < cnt; ++c) sorted[cur_off + c] = buckets[e][i + c];
+        cur_off += cnt; ++G;
+      }
+    }
+    double t_plan = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    double t_fwht = time_ms([&]() {
+      struct { int32_t N, topk, ips; } pa{2048, 10, 0};
+      hrx_buffer_ref_t pr[4] = {scratch_.moe_lat.ref(), scratch_.topk_ids.ref(), moe.w1_su.ref(), scratch_.q_full.ref()};
+      ctx_->dispatch(mod_moe_prod_, "htr_moe_fwht128_su_bf16_to_f16", 16, static_cast<uint32_t>(T), 10, pr, 4, &pa, sizeof(pa));
+    });
+    double t_wmma = time_ms([&]() {
+      struct { int32_t M, K; } wa{2048, 2048};
+      hrx_buffer_ref_t wr[9] = {scratch_.q_full.ref(), moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+                                scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                scratch_.moe_sorted.ref(), scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_w32soa4_bf16", 16, static_cast<uint32_t>(G), 1, wr, 9, &wa, sizeof(wa));
+    });
+    double t_situ = time_ms([&]() { run_situ_and_mul(scratch_.attn_out, scratch_.vha_out, scratch_.attn_out, T * 10 * 2048); });
+    double t_cmb = time_ms([&]() {
+      struct { int32_t H, topk, add_out; } ca{2048, 10, 0};
+      hrx_buffer_ref_t rc[3] = {scratch_.vha_out.ref(), scratch_.topk_w.ref(), scratch_.moe_red.ref()};
+      ctx_->dispatch(mod_moe_prod_, "moe_combine_topk_bf16", 16, static_cast<uint32_t>(T), 1, rc, 3, &ca, sizeof(ca));
+    });
+    std::printf("  [ROUTED-XRAY T=%d] G=%d (le16=%d le32=%d) | plan=%.2f 3xfwht=%.2f (1x=%.2f) 3xwmma=%.2f (1x=%.2f) situ=%.2f cmb=%.2f\n",
+                T, G, n_le16, n_le32, t_plan, 3*t_fwht, t_fwht, 3*t_wmma, t_wmma, t_situ, t_cmb);
+  }
+  std::printf("[SUBOP T=%4d] HCA(1L=%.2f -> 37L=%.0f): pre=%.2f nr_ins=%.2f c128=%.2f attn=%.2f VHA=%.2f woa=%.2f wob=%.2f | MoE(1L=%.2f -> 42L=%.0f): rt=%.2f fc1=%.2f ROUTED=%.2f sh+fc2=%.2f\n",
+              T, t_hpre+t_hnorm_rope+t_hc128+t_hattn+t_hvha+t_hwoa+t_hwob,
+              37.0*(t_hpre+t_hnorm_rope+t_hc128+t_hattn+t_hvha+t_hwoa+t_hwob),
+              t_hpre, t_hnorm_rope, t_hc128, t_hattn, t_hvha, t_hwoa, t_hwob,
+              t_mfull, 42.0*t_mfull, t_mrt, t_mfc1, t_mrouted, t_msh_fc2);
+  std::fflush(stdout);
+}
+
+
+
+void Ernie55Engine::profile_dsa_and_moe_hist(int T, int pos) {
+  auto time_ms = [&](auto&& fn) -> double {
+    ctx_->sync();
+    auto t0 = std::chrono::steady_clock::now();
+    fn();
+    ctx_->sync();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+  // 1) Profile L1 wo_a breakdown: fwht8g vs woa_8g_wmma_bn256 vs wo_b
+  {
+    const auto& hca = weights_.layers[1].hca;
+    double t_fwht8 = time_ms([&]() {
+      struct { int32_t G, N; } f8a{8, 4096};
+      hrx_buffer_ref_t f8r[3] = {scratch_.vha_out.ref(), hca.woa_su.ref(), scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_fwht128_su_8g_bf16_to_f16", 4096 / 128, 8, static_cast<uint32_t>(T),
+                     f8r, 3, &f8a, sizeof(f8a));
+    });
+    double t_woa_bn256 = time_ms([&]() {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {scratch_.attn_out.ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_bn256_t128_w32soa4_bf16", 1024 / 256,
+                     static_cast<uint32_t>((T + 127) / 128), 8, w8r, 5, &w8a, sizeof(w8a));
+    });
+    double t_woa_t128 = time_ms([&]() {
+      struct { int32_t T_d, G, M, K, add; } w8a{T, 8, 1024, 4096, 0};
+      hrx_buffer_ref_t w8r[5] = {scratch_.attn_out.ref(), hca.woa_qw.ref(), hca.woa_scales.ref(),
+                                 hca.woa_sv.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_k5_prod_, "htr_k5_woa_8g_wmma_t128_w32soa4_bf16", 1024 / 128,
+                     static_cast<uint32_t>((T + 127) / 128), 8, w8r, 5, &w8a, sizeof(w8a));
+    });
+    double t_sig = time_ms([&]() {
+      hrx_buffer_ref_t srefs[3] = {scratch_.o_gate.ref(), scratch_.wo_a.ref(), scratch_.wo_a.ref()};
+      ctx_->dispatch(mod_glue_, "sigmoid_mul_bf16", static_cast<uint32_t>((T * 8192) / 2048), 1, 1, srefs, 3);
+    });
+    double t_wob = time_ms([&]() {
+      run_htr_k5_linear(hca.wo_b, scratch_.wo_a, scratch_.sub_out, T, false);
+    });
+    std::printf("[WOA-XRAY T=%d] fwht8g=%.2fms woa_bn256=%.2fms (woa_t128=%.2fms) sig=%.2fms wob=%.2fms | 37L_woa=%.0fms vs 37L_wob=%.0fms\n",
+                T, t_fwht8, t_woa_bn256, t_woa_t128, t_sig, t_wob, 37.0*(t_fwht8+t_woa_bn256), 37.0*t_wob);
+  }
+
+  // 2) MoE 512-expert token-count histogram on real activations (L1..L6)
+  if (pos == 0) {
+    // Run real embedding + L0..L6 to get real router histograms
+    std::vector<int32_t> toks(T);
+    for (int i = 0; i < T; ++i) toks[i] = 1000 + (i * 37) % 30000;
+    std::memcpy(scratch_.tok_ids.host_ptr(), toks.data(), size_t(T) * 4ULL);
+    auto* pos_p = static_cast<int32_t*>(scratch_.positions.host_ptr());
+    auto* swa_p = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+    auto* dsa_p = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+    for (int i = 0; i < T; ++i) {
+      pos_p[i] = i;
+      swa_p[i] = i & (kv_.swa_cap - 1);
+      dsa_p[i] = i;
+    }
+    {
+      hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+      int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+      ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T),
+                     Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hidden_i32_words, 4);
+      run_mhc_broadcast(T);
+    }
+    const HrxBuffer* cur_res = &scratch_.res_a;
+    const HrxBuffer* nxt_res = &scratch_.res_b;
+    for (int l = 0; l < std::min<int>(7, weights_.layers.size()); ++l) {
+      const auto& L = weights_.layers[l];
+      if (l == 0) {
+        run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *cur_res, T);
+      } else {
+        run_mhc_fused_post_pre(scratch_.sub_out, *cur_res, *nxt_res, L.hc_attn, L.input_norm, T);
+        std::swap(cur_res, nxt_res);
+      }
+      run_hca_full(l, 0, scratch_.layer_in, scratch_.sub_out, T, 0, false);
+      run_mhc_fused_post_pre(scratch_.sub_out, *cur_res, *nxt_res, L.hc_ffn, L.post_attn_norm, T);
+      std::swap(cur_res, nxt_res);
+      if (l == 0) {
+        run_dense_mlp(l, scratch_.layer_in, scratch_.sub_out, T);
+      } else {
+        run_router_w(L.moe, scratch_.layer_in, T);
+        ctx_->sync();
+        const auto* eids = static_cast<const int32_t*>(scratch_.topk_ids.host_ptr());
+        std::vector<int> cnts(512, 0);
+        for (int s = 0; s < T * 10; ++s) {
+          int e = eids[s];
+          if (e >= 0 && e < 512) cnts[e]++;
+        }
+        std::vector<int> sc = cnts;
+        std::sort(sc.begin(), sc.end(), std::greater<int>());
+        int ge256 = 0, ge192 = 0, ge128 = 0, ge96 = 0, ge64 = 0, tok_ge128 = 0, tok_top32 = 0, tok_top64 = 0;
+        for (int i = 0; i < 512; ++i) {
+          if (sc[i] >= 256) ge256++;
+          if (sc[i] >= 192) ge192++;
+          if (sc[i] >= 128) { ge128++; tok_ge128 += sc[i]; }
+          if (sc[i] >= 96) ge96++;
+          if (sc[i] >= 64) ge64++;
+          if (i < 32) tok_top32 += sc[i];
+          if (i < 64) tok_top64 += sc[i];
+        }
+        std::printf("[MOE-HIST L%d T=%d] max=%d p16=%d p32=%d p64=%d med=%d | >=256:%d >=192:%d >=128:%d (%.1f%% toks) >=96:%d >=64:%d | top32=%.1f%% top64=%.1f%%\n",
+                    l, T, sc[0], sc[15], sc[31], sc[63], sc[255],
+                    ge256, ge192, ge128, 100.0 * tok_ge128 / (T * 10.0), ge96, ge64,
+                    100.0 * tok_top32 / (T * 10.0), 100.0 * tok_top64 / (T * 10.0));
+        run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T);
+      }
+    }
+    run_mhc_fused_post_pre(scratch_.sub_out, *cur_res, *nxt_res, weights_.layers[7].hc_attn, weights_.layers[7].input_norm, T);
+  }
+
+  // 3) Profile L7 DSA sub-ops at T, pos!
+  if (weights_.layers.size() > 7) {
+    const int l = 7;
+    const auto& dsa = weights_.layers[l].dsa;
+    const auto& lkv = kv_.dsa_layers[l];
+    const size_t kv_seq_bytes = size_t(kv_.max_seq_len) * 352ULL;
+    hrx_buffer_ref_t kv_ref{lkv.kv_nvfp4.handle(), 0, kv_seq_bytes};
+    const size_t ix_seq_bytes = size_t(kv_.max_seq_len) * 132ULL;
+    hrx_buffer_ref_t ix_ref{lkv.idx_k_fp8.handle(), 0, ix_seq_bytes};
+    const int idx_stride = 2048;
+    const int idx_max_keys = pos + T;
+    auto* pos_p = static_cast<int32_t*>(scratch_.positions.host_ptr());
+    auto* dsa_p = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+    auto* kl_p  = static_cast<int32_t*>(scratch_.idx_key_lens.host_ptr());
+    auto* dl_p  = static_cast<int32_t*>(scratch_.dsa_lens.host_ptr());
+    auto* di_p  = static_cast<int32_t*>(scratch_.dsa_idx.host_ptr());
+    for (int i = 0; i < T; ++i) {
+      int p = pos + i;
+      pos_p[i] = p;
+      dsa_p[i] = p;
+      kl_p[i]  = p + 1;
+      int len = std::min(p + 1, 2048);
+      dl_p[i] = len;
+      for (int j = 0; j < len; ++j) di_p[size_t(i) * idx_stride + j] = (p + 1 <= 2048) ? j : (p + 1 - 2048 + j);
+    }
+    uint32_t eps_u32 = f32_bits(1e-6f);
+    constexpr uint32_t WSCALE_U32 = 0x3C3504F3U;
+    double t_q_pre = time_ms([&]() {
+      run_htr_k5_linear(dsa.q_a, scratch_.layer_in, scratch_.q_c, T, false);
+      run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T, 1024);
+      run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
+      run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false);
+      struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
+      hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+      ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr, 3, &qra, sizeof(qra));
+      hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T * 64), 1, 1, sr, 3);
+    });
+    double t_wuk = time_ms([&]() {
+      hrx_buffer_ref_t dm_r[3] = {scratch_.dsa_q_nope.ref(), dsa.w_uk_bf16.ref(), scratch_.attn_out.ref()};
+      struct { int32_t T_d, H, M, K; } wargs{T, 64, 512, 192};
+      ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", 512 / 64, static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+      hrx_buffer_ref_t cr[3] = {scratch_.attn_out.ref(), scratch_.dsa_q_pe.ref(), scratch_.dsa_q_abs_f16.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "dsa_concat_q_abs_bf16", static_cast<uint32_t>(T * 64), 1, 1, cr, 3);
+    });
+    double t_kv_ins = time_ms([&]() {
+      hrx_buffer_ref_t kvr[3] = {scratch_.layer_in.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
+      struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
+      ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64, static_cast<uint32_t>((T + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
+      hrx_buffer_ref_t skv[3] = {scratch_.kv_c.ref(), scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "dsa_split_kv_bf16", static_cast<uint32_t>(T), 1, 1, skv, 3);
+      run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T, 512);
+      struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
+      hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+      ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
+      struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
+      hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(), scratch_.dsa_slots.ref(), kv_ref};
+      ctx_->dispatch(mod_dsa_prod_, "dsa_kv_insert_nvfp4", static_cast<uint32_t>(T), 1, 1, irefs, 4, &iargs, sizeof(iargs));
+    });
+    double t_idx_k = time_ms([&]() {
+      hrx_buffer_ref_t wkr[3] = {scratch_.layer_in.ref(), dsa.idx_wk.ref(), scratch_.idx_k.ref()};
+      struct { int32_t T_d, M, K; } wargs{T, 128, 4096};
+      ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 2, static_cast<uint32_t>((T + 127) / 128), 1, wkr, 3, &wargs, sizeof(wargs));
+      hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
+                                 scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.dsa_slots.ref(), ix_ref};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert", static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
+    });
+    double t_idx_qw = time_ms([&]() {
+      hrx_buffer_ref_t iqr[3] = {scratch_.q_c.ref(), dsa.idx_wq_b.ref(), scratch_.idx_q.ref()};
+      struct { int32_t T_d, M, K; } wargs{T, 8192, 1024};
+      ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 8192 / 64, static_cast<uint32_t>((T + 127) / 128), 1, iqr, 3, &wargs, sizeof(wargs));
+      hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.idx_q.ref()};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T), 1, qfr, 4);
+      hrx_buffer_ref_t iwr[3] = {scratch_.layer_in.ref(), dsa.idx_weights_proj.ref(), scratch_.idx_w.ref()};
+      struct { int32_t T_d, M, K; } wa2{T, 64, 4096};
+      ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 1, static_cast<uint32_t>((T + 127) / 128), 1, iwr, 3, &wa2, sizeof(wa2));
+      hrx_buffer_ref_t fgr[3] = {scratch_.layer_in.ref(), dsa.fi_gate_bf16.ref(), scratch_.idx_fi_gates.ref()};
+      ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 1, static_cast<uint32_t>((T + 127) / 128), 1, fgr, 3, &wa2, sizeof(wa2));
+      uint32_t ws_arg = WSCALE_U32;
+      hrx_buffer_ref_t fsr[5] = {scratch_.idx_fi_gates.ref(), dsa.fi_bias_bf16.ref(), scratch_.idx_w.ref(),
+                                 scratch_.idx_head_ids.ref(), scratch_.idx_w_sel.ref()};
+      ctx_->dispatch(mod_c128_idx_, "dsa_flashindexer_select_top8_heads", static_cast<uint32_t>(T), 1, 1, fsr, 5, &ws_arg, 4);
+    });
+    const int n_tiles = (idx_max_keys + 15) / 16;
+    const int n_splits = std::min(n_tiles, 32);
+    const int tps = (n_tiles + n_splits - 1) / n_splits;
+    double t_idx_score = 0.0, t_idx_topk = 0.0;
+    for (int t0 = 0; t0 < T; t0 += Ernie55Scratchpad::IDX_SCORE_TILE) {
+      const int tb = std::min(Ernie55Scratchpad::IDX_SCORE_TILE, T - t0);
+      const size_t toff = static_cast<size_t>(t0);
+      hrx_buffer_ref_t q_sl{scratch_.idx_q.handle(), toff * 64ULL * 128ULL * 2ULL, size_t(tb) * 64ULL * 128ULL * 2ULL};
+      hrx_buffer_ref_t hi_sl{scratch_.idx_head_ids.handle(), toff * 8ULL * 4ULL, size_t(tb) * 8ULL * 4ULL};
+      hrx_buffer_ref_t ws_sl{scratch_.idx_w_sel.handle(), toff * 8ULL * 4ULL, size_t(tb) * 8ULL * 4ULL};
+      hrx_buffer_ref_t kl_sl{scratch_.idx_key_lens.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+      hrx_buffer_ref_t pos_sl{scratch_.positions.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+      hrx_buffer_ref_t idx_sl{scratch_.dsa_idx.handle(), toff * size_t(idx_stride) * 4ULL, size_t(tb) * size_t(idx_stride) * 4ULL};
+      hrx_buffer_ref_t len_sl{scratch_.dsa_lens.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+      t_idx_score += time_ms([&]() {
+        struct { int32_t T_d, mk, tps_v; } s8a{tb, idx_max_keys, tps};
+        hrx_buffer_ref_t s8r[6] = {q_sl, ix_ref, hi_sl, ws_sl, kl_sl, scratch_.idx_scores.ref()};
+        ctx_->dispatch(mod_c128_idx_, "dsa_idx_score_fp8_top8", static_cast<uint32_t>(n_splits),
+                       static_cast<uint32_t>((tb + 7) / 8), 1, s8r, 6, &s8a, sizeof(s8a));
+      });
+      t_idx_topk += time_ms([&]() {
+        struct { int32_t sc_s, out_s, topk, swa; } tka{idx_max_keys, idx_stride, 2048, 128};
+        hrx_buffer_ref_t tkr[4] = {scratch_.idx_scores.ref(), pos_sl, idx_sl, len_sl};
+        static const bool use_p12_tkb = (!std::getenv("HTR_P12") || std::atoi(std::getenv("HTR_P12")) != 0);
+      if (has_p12_ && use_p12_tkb) {
+        ctx_->dispatch(mod_p12_, "dsa_idx_topk2048_select_v2", static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+      } else {
+        ctx_->dispatch(mod_c128_idx_, "dsa_idx_topk2048_select", static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+      }
+      });
+    }
+    const uint32_t dsa_scale_u32 = f32_bits(1.0f / 16.0f);
+    double t_dsa_attn = time_ms([&]() {
+      struct { int32_t idx_s; uint32_t scale_u32; } pargs{idx_stride, dsa_scale_u32};
+      hrx_buffer_ref_t prefs[6] = {scratch_.dsa_q_abs_f16.ref(), kv_ref, scratch_.dsa_idx.ref(),
+                                   scratch_.dsa_lens.ref(), dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
+      ctx_->dispatch(mod_dsa_prod_, "dsa_prefill_nvfp4_wmma_bf16", static_cast<uint32_t>(T), 1, 1, prefs, 6, &pargs, sizeof(pargs));
+    });
+    double t_wuv = time_ms([&]() {
+      hrx_buffer_ref_t dm_r[3] = {scratch_.vha_out.ref(), dsa.w_uv_bf16.ref(), scratch_.attn_out.ref()};
+      struct { int32_t T_d, H, M, K; } wargs{T, 64, 256, 512};
+      ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", 256 / 64, static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+    });
+    double t_vha = time_ms([&]() {
+      int32_t d_bytes = 256 * 2;
+      hrx_buffer_ref_t vrefs[3] = {dsa.vha_m_bf16.ref(), scratch_.attn_out.ref(), scratch_.vha_out.ref()};
+      struct { int32_t T_d, db; } va{T, d_bytes};
+      ctx_->dispatch(mod_vha_wmma_, "vha_mix_wmma_bf16", 256 / 64, static_cast<uint32_t>((T + 3) / 4), 1, vrefs, 3, &va, sizeof(va));
+    });
+    double t_oproj = time_ms([&]() {
+      hrx_buffer_ref_t srefs[3] = {scratch_.o_gate.ref(), scratch_.vha_out.ref(), scratch_.vha_out.ref()};
+      ctx_->dispatch(mod_glue_, "sigmoid_mul_bf16", static_cast<uint32_t>((T * 16384) / 2048), 1, 1, srefs, 3);
+      run_htr_k5_linear(dsa.o_proj, scratch_.vha_out, scratch_.sub_out, T, false);
+    });
+    double tot = t_q_pre + t_wuk + t_kv_ins + t_idx_k + t_idx_qw + t_idx_score + t_idx_topk + t_dsa_attn + t_wuv + t_vha + t_oproj;
+    std::printf("[DSA-XRAY T=%d pos=%d] tot=%.2fms (6L=%.0fms) | q_pre=%.2f wuk=%.2f kv_ins=%.2f idx_k=%.2f idx_qw=%.2f idx_sc=%.2f idx_tk=%.2f | ATTN=%.2f (6L=%.0fms) | wuv=%.2f vha=%.2f oproj=%.2f\n",
+                T, pos, tot, 6.0*tot, t_q_pre, t_wuk, t_kv_ins, t_idx_k, t_idx_qw, t_idx_score, t_idx_topk,
+                t_dsa_attn, 6.0*t_dsa_attn, t_wuv, t_vha, t_oproj);
+    std::fflush(stdout);
+  }
+}
+
+
+void Ernie55Engine::test_fullbox_routed_l1_parity() {
+  const int T = 4096;
+  const int l = 1;
+  const auto& L = weights_.layers[l];
+  const auto& moe = L.moe;
+  // Populate realistic layer_in via L0 + L1 HCA
+  std::vector<int32_t> toks(T);
+  for (int i = 0; i < T; ++i) toks[i] = 1000 + (i * 37) % 30000;
+  std::memcpy(scratch_.tok_ids.host_ptr(), toks.data(), size_t(T) * 4ULL);
+  auto* pos_p = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* swa_p = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  for (int i = 0; i < T; ++i) { pos_p[i] = i; swa_p[i] = i & (kv_.swa_cap - 1); }
+  {
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hw = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T), Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hw, 4);
+    run_mhc_broadcast(T);
+    run_mhc_proj_and_pre(weights_.layers[0].hc_attn, weights_.layers[0].input_norm, scratch_.res_a, T);
+    run_hca_full(0, 0, scratch_.layer_in, scratch_.sub_out, T, 0, false);
+    run_mhc_fused_post_pre(scratch_.sub_out, scratch_.res_a, scratch_.res_b, weights_.layers[0].hc_ffn, weights_.layers[0].post_attn_norm, T);
+    run_dense_mlp(0, scratch_.layer_in, scratch_.sub_out, T);
+    run_mhc_fused_post_pre(scratch_.sub_out, scratch_.res_b, scratch_.res_a, L.hc_attn, L.input_norm, T);
+    run_hca_full(1, 0, scratch_.layer_in, scratch_.sub_out, T, 0, false);
+    run_mhc_fused_post_pre(scratch_.sub_out, scratch_.res_a, scratch_.res_b, L.hc_ffn, L.post_attn_norm, T);
+  }
+  run_router_w(moe, scratch_.layer_in, T);
+  run_htr_k5_linear(moe.fc1_latent, scratch_.layer_in, scratch_.moe_lat, T, false, 0, 0);
+  struct { int32_t N, topk, ips; } pargs{2048, 10, 0};
+  hrx_buffer_ref_t pr[4] = {scratch_.moe_lat.ref(), scratch_.topk_ids.ref(), moe.w1_su.ref(), scratch_.q_full.ref()};
+  ctx_->dispatch(mod_moe_prod_, "htr_moe_fwht128_su_bf16_to_f16", 2048 / 128, static_cast<uint32_t>(T), 10, pr, 4, &pargs, sizeof(pargs));
+  ctx_->sync();
+
+  // Pick top 2 hot experts with >= 256 tokens (4 chunks total = 1024 slots)
+  const auto* eids = static_cast<const int32_t*>(scratch_.topk_ids.host_ptr());
+  std::vector<int32_t> buckets[512];
+  for (int s = 0; s < T * 10; ++s) if (eids[s] >= 0 && eids[s] < 512) buckets[eids[s]].push_back(s);
+  std::vector<int> ceids;
+  std::vector<int32_t> cslots;
+  for (int e = 0; e < 512 && ceids.size() < 4; ++e) {
+    for (size_t off = 0; off + 256 <= buckets[e].size() && ceids.size() < 4; off += 256) {
+      ceids.push_back(e);
+      cslots.insert(cslots.end(), buckets[e].begin() + off, buckets[e].begin() + off + 256);
+    }
+  }
+  // 1) Reference GPU output on those exact 4 chunks (8 groups of 128)
+  auto* grp_e = static_cast<int32_t*>(scratch_.moe_grp_e.host_ptr());
+  auto* grp_off = static_cast<int32_t*>(scratch_.moe_grp_off.host_ptr());
+  auto* grp_cnt = static_cast<int32_t*>(scratch_.moe_grp_cnt.host_ptr());
+  auto* sorted = static_cast<int32_t*>(scratch_.moe_sorted.host_ptr());
+  int G = 0;
+  for (size_t c = 0; c < ceids.size(); ++c) {
+    for (int h = 0; h < 2; ++h) {
+      grp_e[G] = ceids[c]; grp_off[G] = G * 128; grp_cnt[G] = 128;
+      for (int i = 0; i < 128; ++i) sorted[G * 128 + i] = cslots[c * 256 + h * 128 + i];
+      ++G;
+    }
+  }
+  struct { int32_t M, K; } wargs{2048, 2048};
+  hrx_buffer_ref_t wr13[13] = {
+      scratch_.q_full.ref(), moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+      moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(), moe.w2_su.ref(),
+      scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+      scratch_.moe_sorted.ref(), scratch_.attn_out.ref()};
+  ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_w1w3_situ_fwht_t128_w32soa4_bf16", 16, static_cast<uint32_t>(G), 1, wr13, 13, &wargs, sizeof(wargs));
+  hrx_buffer_ref_t wr2[9] = {
+      scratch_.attn_out.ref(), moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+      scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+      scratch_.moe_sorted.ref(), scratch_.vha_out.ref()};
+  ctx_->dispatch(mod_moe_prod_, "htr_k3_moe_prefill_wmma_bn256_t128_w32soa4_bf16", 8, static_cast<uint32_t>(G), 1, wr2, 9, &wargs, sizeof(wargs));
+  ctx_->sync();
+
+  std::vector<uint16_t> ref_rows(cslots.size() * 2048ULL);
+  for (size_t i = 0; i < cslots.size(); ++i) {
+    ctx_->copy_d2h(scratch_.vha_out, size_t(cslots[i]) * 2048ULL * 2ULL, ref_rows.data() + i * 2048ULL, 2048ULL * 2ULL);
+  }
+
+  // 2) FullBox Phase 2B NPU output on the exact same 4 chunks!
+  { std::vector<uint16_t> z(2048, 0); for (int32_t s : cslots) ctx_->copy_h2d(z.data(), scratch_.vha_out, size_t(s)*4096ULL, 4096ULL); }
+  fullbox_routed_->stage_gpu_async(moe, scratch_.q_full, ceids, cslots);
+  ctx_->sync();
+  fullbox_routed_->launch_npu_async({});
+  fullbox_routed_->wait_and_scatter(scratch_.vha_out);
+  ctx_->sync();
+
+  std::vector<uint16_t> got_rows(cslots.size() * 2048ULL);
+  for (size_t i = 0; i < cslots.size(); ++i) {
+    ctx_->copy_d2h(scratch_.vha_out, size_t(cslots[i]) * 2048ULL * 2ULL, got_rows.data() + i * 2048ULL, 2048ULL * 2ULL);
+  }
+
+  double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0;
+  for (size_t i = 0; i < ref_rows.size(); ++i) {
+    uint32_t rb = uint32_t(ref_rows[i]) << 16, gb = uint32_t(got_rows[i]) << 16;
+    float rf, gf; std::memcpy(&rf, &rb, 4); std::memcpy(&gf, &gb, 4);
+    dot += double(rf) * double(gf);
+    na += double(rf) * double(rf);
+    nb += double(gf) * double(gf);
+    double e = std::fabs(double(rf) - double(gf));
+    if (e > max_err) max_err = e;
+  }
+  double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+  std::printf("[FB-ROUTED-L1 PARITY] chunks=%zu (experts: %d,%d,%d,%d) cos_sim=%.6f max_err=%.4f rms_ref=%.4f rms_got=%.4f | npu_ms=%.2f\n",
+              ceids.size(), ceids[0], ceids[1], ceids[2], ceids[3], cos_sim, max_err,
+              std::sqrt(na / ref_rows.size()), std::sqrt(nb / got_rows.size()),
+              fullbox_routed_->total_npu_ms());
+
+  // 3) Measure full Layer-1 MoE time: GPU-only (fullbox_layer=-1) vs FullBox Phase 1 (CHUNKS=0) vs Phase 2B (CHUNKS=16)!
+  auto bench_l1 = [&](int fb_l, const char* label) {
+    for (int i = 0; i < 2; ++i) { run_moe_layer(moe, scratch_.layer_in, scratch_.sub_out, T, fb_l); ctx_->sync(); }
+    fullbox_routed_->reset_stats();
+    fullbox_sh_->reset_stats();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 4; ++i) { run_moe_layer(moe, scratch_.layer_in, scratch_.sub_out, T, fb_l); ctx_->sync(); }
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4.0;
+    std::printf("[FB-ROUTED-L1 BENCH %-12s] 1L=%.2f ms (42L=%.0f ms) | sh_npu=%.2f sh_wait=%.2f | rt_npu=%.2f rt_wait=%.2f (chunks=%.0f)\n",
+                label, ms, 42.0 * ms,
+                fullbox_sh_->total_calls() ? fullbox_sh_->total_npu_ms() / fullbox_sh_->total_calls() : 0.0,
+                fullbox_sh_->total_calls() ? fullbox_sh_->total_wait_ms() / fullbox_sh_->total_calls() : 0.0,
+                fullbox_routed_->total_calls() ? fullbox_routed_->total_npu_ms() / fullbox_routed_->total_calls() : 0.0,
+                fullbox_routed_->total_calls() ? fullbox_routed_->total_wait_ms() / fullbox_routed_->total_calls() : 0.0,
+                fullbox_routed_->total_calls() ? double(fullbox_routed_->total_chunks()) / fullbox_routed_->total_calls() : 0.0);
+  };
+  bench_l1(-1, "GPU-only");
+  bench_l1(1,  "FullBox-P2B");
+}
+
+int32_t Ernie55Engine::prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids,
+                                      bool use_dspark, int* out_prefix_hit) {
+  const int N = static_cast<int>(prompt_ids.size());
+  int start_pos = 0;
+  if (prefix_cache_.enabled() && N > 128) {
+    int p_hit = prefix_cache_.lookup_longest(prompt_ids, kv_.max_seq_len);
+    if (p_hit > 0) {
+      ctx_->sync();
+      if (prefix_cache_.restore(*ctx_, prompt_ids, p_hit, kv_, seq_id)) {
+        start_pos = p_hit;
+      }
+    }
+  }
+  if (out_prefix_hit) *out_prefix_hit = start_pos;
+
+  // Zero-split prefill: run [start_pos .. N) in ONE pass! Because kv_.swa_cap (4096) >> 256 and
+  // DSA/c128 KV caches are append-only, all KV state at p_save = ((N-1)/128)*128 stays 100% intact
+  // after writing the <=128-token tail [p_save .. N). We only extend draft context KV by (N - p_save) <= 128 tokens!
+  const int p_save = (prefix_cache_.enabled() && N >= 256) ? (((N - 1) / 128) * 128) : 0;
+  const int tail_after_save = N - p_save;  // in [1 .. 128]
+  std::vector<int32_t> delta(prompt_ids.begin() + start_pos, prompt_ids.end());
+  int32_t first_tok = forward_step_ex(seq_id, delta, start_pos, /*capture_aux=*/use_dspark, /*all_logits=*/false);
+  int draft_ctx_filled = 0;
+  if (use_dspark) {
+    const bool want_save_ctx = (p_save > start_pos && tail_after_save <= 128 &&
+                                last_prefill_chunk_len_ >= Ernie55Config::HCA_SWA_WINDOW + tail_after_save);
+    const int target_ctx = want_save_ctx ? (Ernie55Config::HCA_SWA_WINDOW + tail_after_save)
+                                         : Ernie55Config::HCA_SWA_WINDOW;
+    int n_ctx = std::min({N - start_pos, last_prefill_chunk_len_, target_ctx, 256});
+    int off = N - n_ctx;
+    int aux_off = last_prefill_chunk_len_ - n_ctx;
+    precompute_draft_context_kv(seq_id, off, n_ctx, aux_off);
+    draft_ctx_filled = n_ctx;
+    ctx_->sync();
+  }
+  if (prefix_cache_.enabled() && p_save > start_pos &&
+      tail_after_save <= (kv_.swa_cap - Ernie55Config::HCA_SWA_WINDOW) &&
+      (!use_dspark || draft_ctx_filled >= Ernie55Config::HCA_SWA_WINDOW + tail_after_save)) {
+    ctx_->sync();
+    prefix_cache_.save(*ctx_, prompt_ids, p_save, kv_, seq_id);
+  }
+  if (fullbox_sh_ && fullbox_sh_->total_calls() > 0) {
+    double nc = double(fullbox_sh_->total_calls());
+    std::printf("[FullBox SharedExpert] calls=%d npu_total=%.1f ms (%.1f ms/L: xq=%.1f w13=%.1f situ=%.1f w2=%.1f ydq=%.1f) | gpu_wait=%.1f ms (%.2f ms/L)\n",
+                fullbox_sh_->total_calls(), fullbox_sh_->total_npu_ms(), fullbox_sh_->total_npu_ms() / nc,
+                fullbox_sh_->total_xq_ms() / nc, fullbox_sh_->total_npu13_ms() / nc,
+                fullbox_sh_->total_situ_ms() / nc, fullbox_sh_->total_npu2_ms() / nc,
+                fullbox_sh_->total_ydq_ms() / nc,
+                fullbox_sh_->total_wait_ms(), fullbox_sh_->total_wait_ms() / nc);
+    fullbox_sh_->reset_stats();
+  }
+  if (fullbox_routed_ && fullbox_routed_->total_calls() > 0) {
+    int nc = fullbox_routed_->total_calls();
+    std::printf("[FullBox RoutedMoE] calls=%d chunks=%d (%.1f/L) npu=%.1f ms (%.2f ms/L) wait=%.1f ms (%.2f ms/L)\n",
+                nc, fullbox_routed_->total_chunks(), double(fullbox_routed_->total_chunks()) / nc,
+                fullbox_routed_->total_npu_ms(), fullbox_routed_->total_npu_ms() / nc,
+                fullbox_routed_->total_wait_ms(), fullbox_routed_->total_wait_ms() / nc);
+    fullbox_routed_->reset_stats();
+  }
+  return first_tok;
+}
+
+GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const TokenEmitFn& emit) {
+  GenerationStats st;
+  st.prompt_tokens = static_cast<int>(req.prompt_ids.size());
+  const bool use_dspark = dspark_enabled() && (req.max_tokens > 1);
+  const int K = cfg_.dspark_k;
+
+  SamplingParams sp;
+  sp.temperature = req.temperature;
+  sp.top_p = req.top_p;
+  sp.top_k = req.top_k;
+  sp.seed = req.seed;
+  sp.conf_trunc_thresh = req.conf_trunc_thresh;
+  if (sp.conf_trunc_thresh <= 0.0f) {
+    if (const char* ev = std::getenv("HTR_DSPARK_CONF_TRUNC")) sp.conf_trunc_thresh = std::atof(ev);
+  }
+  const bool prob_mode = (sp.temperature > 0.0f);
+  SamplerRng rng(sp.seed);
+  constexpr int V = Ernie55Config::VOCAB_SIZE;
+
+  auto t0 = std::chrono::steady_clock::now();
+  int32_t next_tok = prefill_prompt(0, req.prompt_ids, use_dspark);
+  if (prob_mode) {
+    std::vector<float> lg, pr;
+    copy_target_logits_f32(1, lg);
+    compute_filtered_probs(lg.data(), V, sp, pr);
+    next_tok = sample_from_probs(pr.data(), V, rng);
+  }
+  auto t1 = std::chrono::steady_clock::now();
+  st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  if (!use_dspark) {
+    int pos = st.prompt_tokens;
+    std::vector<float> lg, pr;
+    for (int step = 0; step < req.max_tokens; ++step) {
+      if (next_tok == tok_.eos_id() || next_tok == tok_.im_end_id()) {
+        st.finish_reason = "stop";
+        break;
+      }
+      if (!emit(next_tok)) {
+        st.finish_reason = "abort";
+        break;
+      }
+      ++st.completion_tokens;
+      if (step + 1 >= req.max_tokens) {
+        st.finish_reason = "length";
+        break;
+      }
+      next_tok = forward_step(0, {next_tok}, pos++);
+      if (prob_mode) {
+        copy_target_logits_f32(1, lg);
+        compute_filtered_probs(lg.data(), V, sp, pr);
+        next_tok = sample_from_probs(pr.data(), V, rng);
+      }
+    }
+    auto t2 = std::chrono::steady_clock::now();
+    st.decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    return st;
+  }
+
+  // DSpark 3-layer K=2 speculative decode loop (100% bit-exact greedy equivalence!)
+  auto emit_one = [&](int32_t tok_id) -> bool {
+    if (tok_id == tok_.eos_id() || tok_id == tok_.im_end_id()) {
+      st.finish_reason = "stop";
+      return false;
+    }
+    if (!emit(tok_id)) {
+      st.finish_reason = "abort";
+      return false;
+    }
+    ++st.completion_tokens;
+    if (st.completion_tokens >= req.max_tokens) {
+      st.finish_reason = "length";
+      return false;
+    }
+    return true;
+  };
+
+  if (!emit_one(next_tok)) {
+    auto t2 = std::chrono::steady_clock::now();
+    st.decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    return st;
+  }
+
+  int cur_pos = st.prompt_tokens;
+  int total_steps = 0;
+  int total_accepted = 0;
+  double draft_ms = 0.0, verify_ms = 0.0, ctx_ms = 0.0;
+  std::vector<int32_t> draft_toks;
+  std::vector<int32_t> verify_in(K + 1);
+  std::vector<int32_t> target_pred;
+
+  int hi_cooldown = 0;
+  {
+    const int n_chk = std::min(32, static_cast<int>(req.prompt_ids.size()));
+    for (int i = static_cast<int>(req.prompt_ids.size()) - n_chk; i < static_cast<int>(req.prompt_ids.size()); ++i) {
+      if (req.prompt_ids[i] >= 65536) { hi_cooldown = 32; break; }
+    }
+    if (next_tok >= 65536) hi_cooldown = 32;
+  }
+  bool allow_sl = (hi_cooldown == 0);
+  float conf_head_tau = 0.35f;
+  if (const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU")) conf_head_tau = std::atof(ev);
+  int conf_min_k = 0;
+  if (const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K")) conf_min_k = std::max(0, std::atoi(ev));
+  static const bool debug_steps = (std::getenv("HTR_DEBUG_STEPS") != nullptr);
+  std::vector<std::vector<float>> draft_probs;
+  std::vector<float> tgt_logits_f32, p_target, head_confs;
+  std::vector<int32_t> prev_toks_ch;
+  int total_k_eff = 0;
+  const bool use_dual_sam = (!std::getenv("HTR_DUAL_SAM") || std::atoi(std::getenv("HTR_DUAL_SAM")) != 0);
+  const int sam_min_match = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
+  static thread_local SuffixDraftMatcher sam;
+  int sam_cooldown = 0, sam_steps = 0, sam_acc = 0;
+  if (use_dual_sam) {
+    sam.reset();
+    sam.push_many(req.prompt_ids.data(), req.prompt_ids.size());
+    sam.push(next_tok);
+  }
+  while (st.completion_tokens < req.max_tokens) {
+    auto td0 = std::chrono::steady_clock::now();
+    int k_eff = K;
+    bool used_sam = false;
+    if (use_dual_sam && sam_cooldown == 0) {
+      int n_sam = sam.propose(K, sam_min_match, draft_toks);
+      if (n_sam >= 2) {
+        k_eff = n_sam;
+        used_sam = true;
+        ++sam_steps;
+      }
+    }
+    if (!used_sam) {
+      if (prob_mode) {
+        run_dspark_draft_prob(0, next_tok, cur_pos, K, sp, rng, draft_toks, draft_probs, k_eff);
+      } else {
+        run_dspark_draft(0, next_tok, cur_pos, K, draft_toks, allow_sl);
+      }
+      if (conf_head_tau > 0.0f && has_dspark_conf_head() && k_eff > conf_min_k) {
+        prev_toks_ch.resize(static_cast<size_t>(K));
+        prev_toks_ch[0] = next_tok;
+        for (int i = 1; i < K; ++i) prev_toks_ch[i] = (i - 1 < k_eff) ? draft_toks[i - 1] : 0;
+        compute_dspark_confidence_head(1, K, prev_toks_ch.data(), head_confs);
+        int cut = k_eff;
+        for (int i = conf_min_k; i < k_eff; ++i) {
+          if (head_confs[i] < conf_head_tau) { cut = i; break; }
+        }
+        k_eff = cut;
+      }
+    }
+    total_k_eff += k_eff;
+    auto td1 = std::chrono::steady_clock::now();
+    draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+    verify_in.resize(static_cast<size_t>(k_eff + 1));
+    verify_in[0] = next_tok;
+    for (int i = 0; i < k_eff; ++i) verify_in[i + 1] = draft_toks[i];
+    forward_step_ex(0, verify_in, cur_pos, /*capture_aux=*/true, /*all_logits=*/true, &target_pred);
+    auto td2 = std::chrono::steady_clock::now();
+    verify_ms += std::chrono::duration<double, std::milli>(td2 - td1).count();
+
+    int n_acc = 0;
+    int32_t bonus_tok = 0;
+    if (!prob_mode) {
+      while (n_acc < k_eff && target_pred[n_acc] == draft_toks[n_acc]) ++n_acc;
+      bonus_tok = target_pred[n_acc];
+    } else {
+      // Exact Leviathan/Chen probabilistic rejection sampling (TVD = 0.000000!)
+      copy_target_logits_f32(k_eff + 1, tgt_logits_f32);
+      bool rejected = false;
+      for (int i = 0; i < k_eff; ++i) {
+        compute_filtered_probs(tgt_logits_f32.data() + static_cast<size_t>(i) * V, V, sp, p_target);
+        int32_t x = draft_toks[i];
+        float px = p_target[x];
+        if (used_sam) {
+          if (rng.next_f32() < px) {
+            ++n_acc;
+          } else {
+            p_target[x] = 0.0f;
+            float sum = 0.0f;
+            for (int v = 0; v < V; ++v) sum += p_target[v];
+            if (sum > 0.0f) {
+              float inv = 1.0f / sum;
+              for (int v = 0; v < V; ++v) p_target[v] *= inv;
+              bonus_tok = sample_from_probs(p_target.data(), V, rng);
+            } else {
+              bonus_tok = x;
+            }
+            rejected = true;
+            break;
+          }
+        } else {
+          float qx = draft_probs[i][x];
+          float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
+          if (rng.next_f32() < acc_p) {
+            ++n_acc;
+          } else {
+            bonus_tok = sample_residual_probs(p_target.data(), draft_probs[i].data(), V, rng);
+            rejected = true;
+            break;
+          }
+        }
+      }
+      if (!rejected) {
+        compute_filtered_probs(tgt_logits_f32.data() + static_cast<size_t>(k_eff) * V, V, sp, p_target);
+        bonus_tok = sample_from_probs(p_target.data(), V, rng);
+      }
+    }
+    total_accepted += n_acc;
+    if (debug_steps && total_steps < 12 && !prob_mode) std::printf("  [step %d pos=%d] acc=%d/%d (d0=%d vs t0=%d)\n", total_steps, cur_pos, n_acc, k_eff, k_eff > 0 ? draft_toks[0] : -1, target_pred[0]);
+    ++total_steps;
+
+    if (use_dual_sam) {
+      for (int i = 0; i < n_acc; ++i) sam.push(draft_toks[i]);
+      sam.push(bonus_tok);
+      if (used_sam) {
+        sam_acc += n_acc;
+        if (n_acc < 2) sam_cooldown = 2;
+      } else if (sam_cooldown > 0) {
+        --sam_cooldown;
+      }
+    }
+    bool cont = true;
+    for (int i = 0; i < n_acc; ++i) {
+      if (!emit_one(draft_toks[i])) { cont = false; break; }
+    }
+    if (cont) {
+      cont = emit_one(bonus_tok);
+    }
+    if (!cont) break;
+
+    // Commit newly accepted target positions [cur_pos .. cur_pos + n_acc] to HCA c128 + draft context KV!
+    auto tc0 = std::chrono::steady_clock::now();
+    commit_c128_tokens(0, cur_pos, 0, n_acc + 1);
+    precompute_draft_context_kv(0, cur_pos, n_acc + 1, 0);
+    // Disjoint draft_ctx_{pos,slots} buffers + same in-order stream -> zero CPU-GPU stall before draft_graph!
+    auto tc1 = std::chrono::steady_clock::now();
+    ctx_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+
+    if (bonus_tok >= 65536) hi_cooldown = 32;
+    else if (hi_cooldown > 0) hi_cooldown = std::max(0, hi_cooldown - (n_acc + 1));
+    allow_sl = (hi_cooldown == 0);
+    cur_pos += (n_acc + 1);
+    next_tok = bonus_tok;
+  }
+
+  auto t2 = std::chrono::steady_clock::now();
+  st.decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  if (total_steps > 0) {
+    if (sam_steps > 0) std::printf("[DualSAM] steps=%d/%d mean_accept=%.2f\n", sam_steps, total_steps, double(sam_acc) / sam_steps);
+    if (prob_mode) std::printf("[DSpark PROB T=%.2f p=%.2f tau=%.2f K=%d avg_keff=%.2f] steps=%d mean_accept=%.2f (+1=%.2f tok/step) | draft=%.2f ms/st verify=%.2f ms/st ctx=%.2f ms/st\n", sp.temperature, sp.top_p, sp.conf_trunc_thresh, K, double(total_k_eff) / total_steps, total_steps, double(total_accepted) / total_steps, 1.0 + double(total_accepted) / total_steps, draft_ms / total_steps, verify_ms / total_steps, ctx_ms / total_steps); else std::printf("[DSpark K=%d] steps=%d mean_accept=%.2f (+1=%.2f tok/step) | draft=%.2f ms/st verify=%.2f ms/st ctx=%.2f ms/st\n",
+                K, total_steps, double(total_accepted) / total_steps,
+                1.0 + double(total_accepted) / total_steps,
+                draft_ms / total_steps, verify_ms / total_steps, ctx_ms / total_steps);
+  }
+  return st;
+}
+
+
+void Ernie55Engine::run_hca_layer_batch(const HcaAttnWeights& hca, const HcaLayerKv& lkv,
+                                        const std::vector<BatchSeqSpec>& batch,
+                                        const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T_total,
+                                        int hca_idx) {
+  // 1) Batched pre-projections across ALL T_total tokens!
+  (void)batch;
+  const int32_t swa_seq_stride = kv_.swa_cap * 584;
+  const int32_t cmp_seq_stride = kv_.max_comp * 584;
+  const uint32_t hca_scale_u32 = f32_bits(1.0f / 22.627416997969522f);
+  const int32_t swa_mask = kv_.swa_cap - 1;
+  constexpr int32_t S_SHIFT = 2;
+  constexpr int32_t S_VAL = 1 << S_SHIFT;
+  uint32_t eps_u32 = f32_bits(1e-6f);
+  const bool use_dag = (ctx_->capturing_graph() && T_total <= 64);
+
+  if (use_dag) ctx_->graph_fork_begin();
+  // Branch 0: q_down(xt=0) -> norm -> (o_gate(xt=0) || q_up(xt=3) -> rmsnorm_noweight -> rope)
+  run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T_total, false, 0, 0);
+  run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T_total, Ernie55Config::HCA_Q_LORA_RANK);
+  if (use_dag) ctx_->graph_fork_begin();
+  run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T_total, false, 0, 0);
+  if (use_dag) ctx_->graph_fork_branch();
+  run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T_total, false, 0, use_dag ? 3 : 0);
+  {
+    static const bool use_p9_qnr = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
+    if (use_p9_qnr) {
+      struct { uint32_t eps; int32_t sm; } qnr_a{eps_u32, 0};
+      hrx_buffer_ref_t qnr_r[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "q_rmsnorm_rope_gptj64_bf16_512", 64, static_cast<uint32_t>(T_total), 1,
+                     qnr_r, 3, &qnr_a, sizeof(qnr_a));
+    } else {
+      hrx_buffer_ref_t qn_ref[1] = {scratch_.q_full.ref()};
+      ctx_->dispatch(mod_attn_helpers_, "rmsnorm_noweight_bf16_512", static_cast<uint32_t>(T_total * 64), 1, 1,
+                     qn_ref, 1, &eps_u32, 4);
+      struct { int32_t tok_s, head_s, roff, sm; } q_rargs{64 * 512 * 2, 512 * 2, 448 * 2, 0};
+      hrx_buffer_ref_t qr_refs[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref()};
+      ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T_total), 1,
+                     qr_refs, 3, &q_rargs, sizeof(q_rargs));
+    }
+  }
+  if (use_dag) ctx_->graph_fork_join();
+
+  // Branch 1: kv_proj(xt=1) -> norm -> batched SWA KV insert
+  if (use_dag) ctx_->graph_fork_branch();
+  run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T_total, false, 0, use_dag ? 1 : 0);
+  run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T_total, Ernie55Config::HCA_KV_LORA_RANK);
+  struct { int32_t do_rope, seq_stride; } biargs{1, swa_seq_stride};
+  hrx_buffer_ref_t birefs[6] = {scratch_.kv_c.ref(), scratch_.swa_slots.ref(), scratch_.positions.ref(),
+                                kv_.rope_hca_cs.ref(), lkv.swa_kv.ref(), scratch_.seq_ids.ref()};
+  ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0_batch", static_cast<uint32_t>(T_total), 1, 1,
+                 birefs, 6, &biargs, sizeof(biargs));
+
+  // Branch 2: deferred c128 comp_wkv(xt=2) -> comp_wgate(xt=2)
+  if (hca_idx >= 0 && has_c128_idx_ && T_total <= Ernie55Scratchpad::C128_MAX_SAVE_T) {
+    if (use_dag) ctx_->graph_fork_branch();
+    const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
+    hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),   size_t(hca_idx) * layer_save_bytes, size_t(T_total) * 512ULL * 2ULL};
+    hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, size_t(T_total) * 512ULL * 2ULL};
+    run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T_total, false, 0, use_dag ? 2 : 0);
+    run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T_total, false, 0, use_dag ? 2 : 0);
+  }
+  if (use_dag) ctx_->graph_fork_join();
+
+  struct { int32_t swa_mask, s_shift; uint32_t scale_u32; int32_t swa_stride, cmp_stride; } bdargs{
+      swa_mask, S_SHIFT, hca_scale_u32, swa_seq_stride, cmp_seq_stride};
+  hrx_buffer_ref_t bdrefs[10] = {scratch_.q_full.ref(), lkv.swa_kv.ref(), lkv.comp_kv.ref(),
+                                 scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
+                                 scratch_.seq_ids.ref(), scratch_.attn_part_o.ref(),
+                                 scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+  ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial_batch", static_cast<uint32_t>(T_total), 4, S_VAL,
+                 bdrefs, 10, &bdargs, sizeof(bdargs));
+
+  struct { int32_t S, do_inv_rope; } rargs{S_VAL, 1};
+  hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                               hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
+                               scratch_.attn_out.ref()};
+  ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T_total), 64, 1,
+                 rrefs, 7, &rargs, sizeof(rargs));
+
+  // 3) Batched post-projections (VHA + 8-group wo_a + sigmoid_mul + wo_b) across ALL T_total tokens!
+  run_hca_post_proj_w(hca, scratch_.attn_out, out_bf16, T_total);
+}
+
+void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeqSpec>& batch,
+                                       const HrxBuffer& x_bf16, const HrxBuffer& out_bf16,
+                                       int T_total, int idx_stride, bool use_indexer, int idx_max_keys) {
+  // Exact 100% batched DSA across ALL sequences! dsa_slots & dsa_idx already carry seq_id * max_seq_len offset!
+  const auto& dsa = weights_.layers[layer_idx].dsa;
+  const auto& lkv = kv_.dsa_layers[layer_idx];
+  hrx_buffer_ref_t kv_ref = lkv.kv_nvfp4.ref();
+
+  const bool use_dag = (ctx_->capturing_graph() && T_total <= 64);
+  if (use_dag) ctx_->graph_fork_begin();
+  // Branch 0: Q path (q_a -> norm -> [o_gate || q_b -> rope -> split_q -> w_uk -> concat_q_abs])
+  run_htr_k5_linear(dsa.q_a, x_bf16, scratch_.q_c, T_total, false, 0, 0);
+  run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T_total, 1024);
+  if (use_dag) ctx_->graph_fork_begin();
+  run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T_total, false, 0, 1);
+  if (use_dag) ctx_->graph_fork_branch();
+  run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T_total, false, 0, 2);
+  struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
+  hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T_total), 1, qr, 3, &qra, sizeof(qra));
+  hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
+  ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T_total * 64), 1, 1, sr, 3);
+  hrx_buffer_ref_t dm_r[3] = {scratch_.dsa_q_nope.ref(), dsa.w_uk_bf16.ref(), scratch_.attn_out.ref()};
+  if (T_total >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, H, M, K; } wargs{T_total, 64, 512, 192};
+    ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (512 + 63) / 64,
+                   static_cast<uint32_t>((T_total + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+  } else if (T_total >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, H, M, Kb; } dm_a{T_total, 64, 512, 192 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "dsa_batched_bf16_gemm_t8", 512 / 8, 64, static_cast<uint32_t>((T_total + 7) / 8),
+                   dm_r, 3, &dm_a, sizeof(dm_a));
+  } else {
+    struct { int32_t H, M, Kb; } dm_a{64, 512, 192 * 2};
+    ctx_->dispatch(mod_misc_, "dsa_batched_bf16_gemv", 512 / 8, 64, static_cast<uint32_t>(T_total),
+                   dm_r, 3, &dm_a, sizeof(dm_a));
+  }
+  hrx_buffer_ref_t cr[3] = {scratch_.attn_out.ref(), scratch_.dsa_q_pe.ref(), scratch_.dsa_q_abs_f16.ref()};
+  ctx_->dispatch(mod_attn_helpers_, "dsa_concat_q_abs_bf16", static_cast<uint32_t>(T_total * 64), 1, 1, cr, 3);
+  if (use_dag) ctx_->graph_fork_join();
+
+  // Branch 1: KV insert path (BF16 GEMM, disjoint buffers)
+  if (use_dag) ctx_->graph_fork_branch();
+  hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
+  if (T_total >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T_total, 576, 4096};
+    ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64,
+                   static_cast<uint32_t>((T_total + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
+  } else if (T_total >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } kva{T_total, 576, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 576 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
+                   kvr, 3, &kva, sizeof(kva));
+  } else {
+    struct { int32_t m_dim, k_bytes; } kva{576, 4096 * 2};
+    ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 576 / 8, static_cast<uint32_t>(T_total), 1,
+                   kvr, 3, &kva, sizeof(kva));
+  }
+  hrx_buffer_ref_t skv[3] = {scratch_.kv_c.ref(), scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref()};
+  ctx_->dispatch(mod_attn_helpers_, "dsa_split_kv_bf16", static_cast<uint32_t>(T_total), 1, 1, skv, 3);
+  run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T_total, 512);
+  struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
+  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T_total), 1, kr, 3, &kra, sizeof(kra));
+  struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
+  hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(),
+                               scratch_.dsa_slots.ref(), kv_ref};
+  ctx_->dispatch(mod_dsa_prod_, "dsa_kv_insert_nvfp4", static_cast<uint32_t>(T_total), 1, 1,
+                 irefs, 4, &iargs, sizeof(iargs));
+
+  // Branch 2: idx_k_fp8 insert path (disjoint buffers)
+  if (has_c128_idx_) {
+    if (use_dag) ctx_->graph_fork_branch();
+    hrx_buffer_ref_t wkr[3] = {x_bf16.ref(), dsa.idx_wk.ref(), scratch_.idx_k.ref()};
+    if (T_total >= 2 && has_bf16_mt_) {
+      struct { int32_t T_d, m_dim, k_bytes; } wka{T_total, 128, 4096 * 2};
+      ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 128 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
+                     wkr, 3, &wka, sizeof(wka));
+    } else {
+      struct { int32_t m_dim, k_bytes; } wka{128, 4096 * 2};
+      ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 128 / 8, static_cast<uint32_t>(T_total), 1,
+                     wkr, 3, &wka, sizeof(wka));
+    }
+    uint32_t eps_u32 = f32_bits(1e-6f);
+    hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
+                               scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.dsa_slots.ref(),
+                               lkv.idx_k_fp8.ref()};
+    ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
+                   static_cast<uint32_t>(T_total), 1, 1, ikr, 7, &eps_u32, 4);
+  }
+  if (use_dag) ctx_->graph_fork_join();
+
+  const uint32_t dsa_scale_u32 = f32_bits(1.0f / 16.0f);
+  if (use_indexer && has_c128_idx_ && idx_max_keys > 2048) {
+    constexpr uint32_t WSCALE_U32 = 0x3C3504F3U;
+    hrx_buffer_ref_t iqr[3] = {scratch_.q_c.ref(), dsa.idx_wq_b.ref(), scratch_.idx_q.ref()};
+    struct { int32_t T_d, m_dim, k_bytes; } iqa{T_total, 8192, 1024 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
+                   iqr, 3, &iqa, sizeof(iqa));
+    hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(),
+                               kv_.rope_dsa_cs.ref(), scratch_.idx_q.ref()};
+    ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T_total), 1, qfr, 4);
+    hrx_buffer_ref_t iwr[3] = {x_bf16.ref(), dsa.idx_weights_proj.ref(), scratch_.idx_w.ref()};
+    struct { int32_t T_d, m_dim, k_bytes; } iwa{T_total, 64, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
+                   iwr, 3, &iwa, sizeof(iwa));
+
+    const size_t kv_seq_bytes = size_t(kv_.max_seq_len) * 352ULL;
+    const size_t ix_seq_bytes = size_t(kv_.max_seq_len) * 132ULL;
+    const int n_tiles = (idx_max_keys + 15) / 16;
+    const int n_splits = std::min(n_tiles, 64);
+    const int tps = (n_tiles + n_splits - 1) / n_splits;
+    constexpr int32_t S_SHIFT = 2;
+    constexpr int32_t S_VAL = 1 << S_SHIFT;
+    for (const auto& sp : batch) {
+      const int tb = sp.t_len;
+      const size_t toff = static_cast<size_t>(sp.tok_off);
+      hrx_buffer_ref_t ix_ref{lkv.idx_k_fp8.handle(), size_t(sp.seq_id) * ix_seq_bytes, ix_seq_bytes};
+      hrx_buffer_ref_t kv_sref{lkv.kv_nvfp4.handle(), size_t(sp.seq_id) * kv_seq_bytes, kv_seq_bytes};
+      hrx_buffer_ref_t q_ix{scratch_.idx_q.handle(), toff * 64ULL * 128ULL * 2ULL, size_t(tb) * 64ULL * 128ULL * 2ULL};
+      hrx_buffer_ref_t w_ix{scratch_.idx_w.handle(), toff * 64ULL * 2ULL, size_t(tb) * 64ULL * 2ULL};
+      hrx_buffer_ref_t kl_sl{scratch_.idx_key_lens.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+      hrx_buffer_ref_t pos_sl{scratch_.positions.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+      hrx_buffer_ref_t idx_sl{scratch_.dsa_idx.handle(), toff * size_t(idx_stride) * 4ULL, size_t(tb) * size_t(idx_stride) * 4ULL};
+      hrx_buffer_ref_t len_sl{scratch_.dsa_lens.handle(), toff * 4ULL, size_t(tb) * 4ULL};
+      hrx_buffer_ref_t q_sl{scratch_.dsa_q_abs_f16.handle(), toff * 64ULL * 576ULL * 2ULL, size_t(tb) * 64ULL * 576ULL * 2ULL};
+      hrx_buffer_ref_t o_sl{scratch_.vha_out.handle(), toff * 64ULL * 512ULL * 2ULL, size_t(tb) * 64ULL * 512ULL * 2ULL};
+      struct { int32_t mk, tps_v; uint32_t ws; } s64a{idx_max_keys, tps, WSCALE_U32};
+      hrx_buffer_ref_t s64r[5] = {q_ix, ix_ref, w_ix, kl_sl, scratch_.idx_scores.ref()};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_score_fp8", static_cast<uint32_t>(n_splits), static_cast<uint32_t>(tb), 1,
+                     s64r, 5, &s64a, sizeof(s64a));
+      struct { int32_t sc_s, out_s, topk, swa; } tka{idx_max_keys, idx_stride, 2048, 128};
+      hrx_buffer_ref_t tkr[4] = {scratch_.idx_scores.ref(), pos_sl, idx_sl, len_sl};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_topk2048_select", static_cast<uint32_t>(tb), 1, 1, tkr, 4, &tka, sizeof(tka));
+      struct { int32_t idx_s, s_shift; uint32_t scale_u32; } dargs{idx_stride, S_SHIFT, dsa_scale_u32};
+      hrx_buffer_ref_t drefs[7] = {q_sl, kv_sref, idx_sl, len_sl,
+                                   scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+      ctx_->dispatch(mod_dsa_prod_, "dsa_decode_nvfp4_partial", static_cast<uint32_t>(tb), 4, S_VAL,
+                     drefs, 7, &dargs, sizeof(dargs));
+      int32_t s_val = S_VAL;
+      hrx_buffer_ref_t rrefs[5] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                                   dsa.softmax_offset.ref(), o_sl};
+      ctx_->dispatch(mod_dsa_prod_, "dsa_decode_split_reduce_bf16", static_cast<uint32_t>(tb), 64, 1,
+                     rrefs, 5, &s_val, 4);
+    }
+  } else if (T_total >= 8) {
+    struct { int32_t idx_s; uint32_t scale_u32; } pargs{idx_stride, dsa_scale_u32};
+    hrx_buffer_ref_t prefs[6] = {scratch_.dsa_q_abs_f16.ref(), kv_ref, scratch_.dsa_idx.ref(),
+                                 scratch_.dsa_lens.ref(), dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
+    ctx_->dispatch(mod_dsa_prod_, "dsa_prefill_nvfp4_wmma_bf16", static_cast<uint32_t>(T_total), 1, 1,
+                   prefs, 6, &pargs, sizeof(pargs));
+  } else {
+    constexpr int32_t S_SHIFT = 2;
+    constexpr int32_t S_VAL = 1 << S_SHIFT;
+    struct { int32_t idx_s, s_shift; uint32_t scale_u32; } dargs{idx_stride, S_SHIFT, dsa_scale_u32};
+    hrx_buffer_ref_t drefs[7] = {scratch_.dsa_q_abs_f16.ref(), kv_ref, scratch_.dsa_idx.ref(),
+                                 scratch_.dsa_lens.ref(), scratch_.attn_part_o.ref(),
+                                 scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+    ctx_->dispatch(mod_dsa_prod_, "dsa_decode_nvfp4_partial", static_cast<uint32_t>(T_total), 4, S_VAL,
+                   drefs, 7, &dargs, sizeof(dargs));
+    int32_t s_val = S_VAL;
+    hrx_buffer_ref_t rrefs[5] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                                 dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
+    ctx_->dispatch(mod_dsa_prod_, "dsa_decode_split_reduce_bf16", static_cast<uint32_t>(T_total), 64, 1,
+                   rrefs, 5, &s_val, 4);
+  }
+  run_dsa_post_proj(layer_idx, scratch_.vha_out, out_bf16, T_total);
+}
+
+void Ernie55Engine::forward_batch_step(std::vector<BatchSeqSpec>& batch, bool capture_aux,
+                                       bool all_logits, std::vector<int32_t>& out_toks) {
+  int T_total = 0;
+  int max_pos_end = 0;
+  for (auto& sp : batch) {
+    sp.tok_off = T_total;
+    sp.t_len = static_cast<int>(sp.tokens.size());
+    T_total += sp.t_len;
+    max_pos_end = std::max(max_pos_end, sp.start_pos + sp.t_len);
+  }
+  if (T_total <= 0) { out_toks.clear(); return; }
+
+  auto* tok_p  = static_cast<int32_t*>(scratch_.tok_ids.host_ptr());
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+  auto* ds_sl  = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+  auto* ds_len = static_cast<int32_t*>(scratch_.dsa_lens.host_ptr());
+  auto* ds_idx = static_cast<int32_t*>(scratch_.dsa_idx.host_ptr());
+
+  auto* ix_kl = static_cast<int32_t*>(scratch_.idx_key_lens.host_ptr());
+  auto* sid_p = static_cast<int32_t*>(scratch_.seq_ids.host_ptr());
+  const int swa_mask = kv_.swa_cap - 1;
+  const bool use_indexer = (has_c128_idx_ && max_pos_end > 2048);
+  const int idx_max_keys = use_indexer ? std::min(kv_.max_seq_len, ((max_pos_end + 4095) / 4096) * 4096) : 0;
+  const int idx_stride = Ernie55Scratchpad::DSA_IDX_STRIDE;
+
+  for (const auto& sp : batch) {
+    const int dsa_base = sp.seq_id * kv_.max_seq_len;
+    for (int i = 0; i < sp.t_len; ++i) {
+      int t = sp.tok_off + i;
+      int p = sp.start_pos + i;
+      tok_p[t] = sp.tokens[i];
+      pos_p[t] = p;
+      sid_p[t] = sp.seq_id;
+      sw_sl[t] = p & swa_mask;
+      int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, p + 1);
+      sw_len[t] = slen;
+      sw_beg[t] = (p + 1 - slen) & swa_mask;
+      cp_len[t] = has_c128_idx_ ? (p >> 7) : 0;
+      ds_sl[t] = dsa_base + p;
+      ix_kl[t] = p + 1;
+      if (!use_indexer) {
+        int dlen = std::min(idx_stride, p + 1);
+        ds_len[t] = dlen;
+        int32_t* row = ds_idx + size_t(t) * idx_stride;
+        for (int j = 0; j < dlen; ++j) row[j] = dsa_base + j;
+        for (int j = dlen; j < idx_stride; ++j) row[j] = -1;
+      }
+    }
+  }
+
+  auto emit_batch_layers = [&]() {
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T_total),
+                   Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hidden_i32_words, 4);
+    run_mhc_broadcast(T_total);
+
+    const HrxBuffer* res_cur = &scratch_.res_a;
+    const HrxBuffer* res_nxt = &scratch_.res_b;
+    const int nlayers = static_cast<int>(weights_.layers.size());
+    for (int l = 0; l < nlayers; ++l) {
+      const auto& L = weights_.layers[l];
+      if (l == 0) {
+        run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, T_total);
+      } else {
+        run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, T_total);
+        std::swap(res_cur, res_nxt);
+      }
+      if (capture_aux && has_dspark_ops_ && (l == 40 || l == 41 || l == 42)) {
+        int32_t slot = l - 40;
+        hrx_buffer_ref_t arefs[2] = {res_cur->ref(), scratch_.dspark_aux_cat.ref()};
+        ctx_->dispatch(mod_dspark_ops_, "mhc_mean4_into_cat3_bf16", 8, static_cast<uint32_t>(T_total), 1,
+                       arefs, 2, &slot, 4);
+      }
+      if (L.is_dsa) {
+        run_dsa_full_batch(l, batch, scratch_.layer_in, scratch_.sub_out, T_total, idx_stride, use_indexer, idx_max_keys);
+      } else {
+        run_hca_layer_batch(L.hca, kv_.hca_layers[l], batch, scratch_.layer_in, scratch_.sub_out, T_total, hca_layer_ord_[l]);
+      }
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, T_total);
+      std::swap(res_cur, res_nxt);
+      if (L.is_dense_mlp) {
+        run_dense_mlp(l, scratch_.layer_in, scratch_.sub_out, T_total);
+      } else {
+        run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T_total);
+      }
+    }
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T_total);
+    (void)all_logits;
+    run_lm_head_and_argmax(*res_nxt, T_total);
+  };
+
+  if (cfg_.use_decode_graph && T_total <= 50) {
+    BatchGraphKey key;
+    key.B = static_cast<int>(batch.size());
+    key.T_total = T_total;
+    key.capture_aux = capture_aux;
+    key.all_logits = all_logits;
+    key.use_indexer = use_indexer;
+    key.idx_max_keys = idx_max_keys;
+    key.seq_ids.reserve(batch.size());
+    key.t_lens.reserve(batch.size());
+    for (const auto& sp : batch) {
+      key.seq_ids.push_back(sp.seq_id);
+      key.t_lens.push_back(sp.t_len);
+    }
+    HrxGraph* g_hit = nullptr;
+    for (size_t ci = 0; ci < batch_verify_cache_.size(); ++ci) {
+      if (batch_verify_cache_[ci].key == key) {
+        if (ci + 1 < batch_verify_cache_.size()) {
+          auto ent = std::move(batch_verify_cache_[ci]);
+          batch_verify_cache_.erase(batch_verify_cache_.begin() + ci);
+          batch_verify_cache_.push_back(std::move(ent));
+        }
+        g_hit = batch_verify_cache_.back().graph.get();
+        break;
+      }
+    }
+    if (!g_hit) {
+      auto tg0 = std::chrono::steady_clock::now();
+      auto g = std::make_unique<HrxGraph>();
+      g->begin(ctx_->gpu());
+      ctx_->set_capture_graph(g.get());
+      emit_batch_layers();
+      ctx_->set_capture_graph(nullptr);
+      g->instantiate(ctx_->compute_queue());
+      g_hit = g.get();
+      if (batch_verify_cache_.size() >= MAX_CACHED_BATCH_GRAPHS) {
+        batch_verify_cache_.erase(batch_verify_cache_.begin());
+      }
+      batch_verify_cache_.push_back({std::move(key), std::move(g)});
+      double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+      std::printf("[HrxGraph] Instantiated 43L batch graph (B=%d T=%d idx=%d, cache=%zu) in %.1f ms\n",
+                  int(batch.size()), T_total, int(use_indexer), batch_verify_cache_.size(), gms);
+    }
+    g_hit->launch(ctx_->stream());
+    ctx_->sync();
+  } else {
+    emit_batch_layers();
+    ctx_->sync();
+  }
+
+  const auto* out_p = static_cast<const int32_t*>(scratch_.out_tok.host_ptr());
+  out_toks.assign(out_p, out_p + T_total);
+}
+
+void Ernie55Engine::precompute_draft_context_kv_batch(const std::vector<BatchSeqSpec>& batch,
+                                                      const std::vector<int>& valid_lens) {
+  if (!draft_.loaded || !has_dspark_ops_ || batch.empty()) return;
+  int T_total = 0;
+  for (const auto& sp : batch) T_total += sp.t_len;
+  if (T_total <= 0) return;
+
+  const int swa_mask = kv_.swa_cap - 1;
+  auto* pos_p = static_cast<int32_t*>(scratch_.draft_ctx_pos.host_ptr());
+  auto* sw_sl = static_cast<int32_t*>(scratch_.draft_ctx_slots.host_ptr());
+  auto* sid_p = static_cast<int32_t*>(scratch_.draft_ctx_seq.host_ptr());
+  for (size_t b = 0; b < batch.size(); ++b) {
+    const auto& sp = batch[b];
+    const int vlen = valid_lens[b];
+    for (int i = 0; i < sp.t_len; ++i) {
+      int t = sp.tok_off + i;
+      int p = sp.start_pos + i;
+      pos_p[t] = p;
+      sw_sl[t] = (i < vlen) ? (p & swa_mask) : -1;  // <0 skipped by hca_kv_insert_fp8_ue8m0_batch!
+      sid_p[t] = sp.seq_id;
+    }
+  }
+
+  // Batched feature_proj + feature_norm across ALL T_total tokens!
+  hrx_buffer_ref_t frefs[3] = {scratch_.dspark_aux_cat.ref(), draft_.feature_proj.ref(), scratch_.dspark_main_x.ref()};
+  if (T_total >= 2 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } fargs{T_total, 4096, 12288 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 4096 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  } else {
+    struct { int32_t m_dim, k_bytes; } fargs{4096, 12288 * 2};
+    ctx_->dispatch(mod_dspark_ops_, "bf16_gemv_nt_bf16", 4096 / 8, static_cast<uint32_t>(T_total), 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  }
+  run_rmsnorm(scratch_.dspark_main_x, draft_.feature_norm, scratch_.dspark_main_x, T_total, 4096);
+
+  const int32_t swa_seq_stride = kv_.swa_cap * 584;
+  for (int d = 0; d < 3; ++d) {
+    const auto& hca = draft_.layers[d].hca;
+    run_htr_k5_linear(hca.kv_proj, scratch_.dspark_main_x, scratch_.kv_c, T_total, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T_total, Ernie55Config::HCA_KV_LORA_RANK);
+    struct { int32_t do_rope, seq_stride; } biargs{1, swa_seq_stride};
+    hrx_buffer_ref_t birefs[6] = {scratch_.kv_c.ref(), scratch_.draft_ctx_slots.ref(), scratch_.draft_ctx_pos.ref(),
+                                  kv_.rope_hca_cs.ref(), kv_.draft_hca_layers[d].swa_kv.ref(), scratch_.draft_ctx_seq.ref()};
+    ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0_batch", static_cast<uint32_t>(T_total), 1, 1,
+                   birefs, 6, &biargs, sizeof(biargs));
+  }
+}
+
+void Ernie55Engine::run_dspark_draft_batch(const std::vector<int>& seq_ids,
+                                           const std::vector<int32_t>& anchor_toks,
+                                           const std::vector<int>& cur_pos, int K,
+                                           std::vector<std::vector<int32_t>>& out_drafts,
+                                           bool allow_shortlist, bool run_markov_argmax) {
+  const int B = static_cast<int>(seq_ids.size());
+  const int T_draft = B * K;
+  constexpr int32_t NOISE_TOK = 1024;
+  bool any_hi = !allow_shortlist;
+  for (int32_t a : anchor_toks) if (a >= 65536) any_hi = true;
+  const int32_t V = (cfg_.dspark_shortlist && !any_hi) ? 65536 : Ernie55Config::VOCAB_SIZE;
+  const int32_t GX = V / 256;
+  const int swa_mask = kv_.swa_cap - 1;
+
+  auto* tok_p  = static_cast<int32_t*>(scratch_.tok_ids.host_ptr());
+  auto* dtok_p = static_cast<int32_t*>(scratch_.dspark_tok_buf.host_ptr());
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+  auto* sid_p  = static_cast<int32_t*>(scratch_.seq_ids.host_ptr());
+
+  std::vector<BatchSeqSpec> batch(B);
+  for (int b = 0; b < B; ++b) {
+    batch[b].seq_id = seq_ids[b];
+    batch[b].start_pos = cur_pos[b];
+    batch[b].tok_off = b * K;
+    batch[b].t_len = K;
+    dtok_p[b * 16 + 0] = anchor_toks[b];
+    tok_p[b * K + 0] = anchor_toks[b];
+    for (int i = 1; i < K; ++i) tok_p[b * K + i] = NOISE_TOK;
+    int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, cur_pos[b] + K);
+    int sbeg = (cur_pos[b] + K - slen) & swa_mask;
+    int n_anc = 0;
+    if (cur_pos[b] + K > Ernie55Config::HCA_SWA_WINDOW &&
+        seq_ids[b] >= 0 && seq_ids[b] < static_cast<int>(draft_anchor_len_.size()) &&
+        draft_anchor_len_[seq_ids[b]] > 0) {
+      n_anc = draft_anchor_len_[seq_ids[b]];
+      refresh_draft_anchor_comp_kv(seq_ids[b], cur_pos[b], K, n_anc, b);
+    }
+    for (int i = 0; i < K; ++i) {
+      int t = b * K + i;
+      pos_p[t] = cur_pos[b] + i;
+      sw_sl[t] = (cur_pos[b] + i) & swa_mask;
+      sw_len[t] = slen;
+      sw_beg[t] = sbeg;
+      cp_len[t] = n_anc;
+      sid_p[t] = seq_ids[b];
+    }
+  }
+
+  auto emit_batch_draft = [&]() {
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T_draft),
+                   Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hidden_i32_words, 4);
+    run_mhc_broadcast(T_draft);
+
+    const HrxBuffer* res_cur = &scratch_.res_a;
+    const HrxBuffer* res_nxt = &scratch_.res_b;
+    for (int d = 0; d < 3; ++d) {
+      const auto& L = draft_.layers[d];
+      if (d == 0) {
+        run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, T_draft);
+      } else {
+        run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, T_draft);
+        std::swap(res_cur, res_nxt);
+      }
+      run_hca_layer_batch(L.hca, kv_.draft_hca_layers[d], batch, scratch_.layer_in, scratch_.sub_out, T_draft, -1);
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, T_draft);
+      std::swap(res_cur, res_nxt);
+      run_moe_layer(L.moe, scratch_.layer_in, scratch_.sub_out, T_draft);
+    }
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T_draft);
+    run_mhc_head_contract_w(*res_nxt, draft_.hc_head_fn_f32, draft_.hc_head_base_f32,
+                            draft_.hc_head_scale_f32, scratch_.sub_out, T_draft);
+    run_rmsnorm(scratch_.sub_out, draft_.final_norm, scratch_.final_h, T_draft, Ernie55Config::HIDDEN_SIZE);
+    run_htr_k5_linear(weights_.lm_head, scratch_.final_h, scratch_.logits_bf16, T_draft, false, V);
+
+    if (run_markov_argmax) for (int step = 0; step < K; ++step) {
+      hrx_buffer_ref_t mrefs[9] = {
+          scratch_.dspark_tok_buf.ref(), draft_.markov_w1_t.ref(),
+          draft_.markov_w2_q4.ref(), draft_.markov_w2_sc.ref(),
+          scratch_.logits_bf16.ref(), weights_.multimax_ranges.ref(), weights_.multimax_ts.ref(),
+          scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref()};
+      if (has_p29_dspark_ && B >= 2 && B <= 8) {
+        // Bundle P29: Multi-Batch Weight-Sharing Markov Q4 (1x weight read across all B seqs, 1.16-1.37x faster!)
+        struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, gx_dim, b_dim; } mbargs{
+            step, 16, step * V * 2, K * V * 2, GX, B};
+        ctx_->dispatch(mod_p29_dspark_, "dspark_markov_q4_multimax_argmax_s1_mb",
+                       static_cast<uint32_t>(GX), 1, 1, mrefs, 9, &mbargs, sizeof(mbargs));
+      } else {
+        struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, gx_dim; } margs{
+            step, 16, step * V * 2, K * V * 2, GX};
+        ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_argmax_s1_batch",
+                       static_cast<uint32_t>(GX), static_cast<uint32_t>(B), 1,
+                       mrefs, 9, &margs, sizeof(margs));
+      }
+      struct { int32_t gx_dim, out_base, out_stride; } s2args{GX, step + 1, 16};
+      hrx_buffer_ref_t s2[3] = {scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref(),
+                                scratch_.dspark_tok_buf.ref()};
+      ctx_->dispatch(mod_dspark_ops_, "dspark_argmax_stage2_batch",
+                     static_cast<uint32_t>(B), 1, 1, s2, 3, &s2args, sizeof(s2args));
+    }
+  };
+
+  if (cfg_.use_decode_graph && T_draft <= 50) {
+    BatchGraphKey key;
+    key.B = B;
+    key.T_total = T_draft;
+    key.vocab_v = run_markov_argmax ? V : -V;
+    key.seq_ids = seq_ids;
+    HrxGraph* g_hit = nullptr;
+    for (size_t ci = 0; ci < batch_draft_cache_.size(); ++ci) {
+      if (batch_draft_cache_[ci].key == key) {
+        if (ci + 1 < batch_draft_cache_.size()) {
+          auto ent = std::move(batch_draft_cache_[ci]);
+          batch_draft_cache_.erase(batch_draft_cache_.begin() + ci);
+          batch_draft_cache_.push_back(std::move(ent));
+        }
+        g_hit = batch_draft_cache_.back().graph.get();
+        break;
+      }
+    }
+    if (!g_hit) {
+      auto tg0 = std::chrono::steady_clock::now();
+      auto g = std::make_unique<HrxGraph>();
+      g->begin(ctx_->gpu());
+      ctx_->set_capture_graph(g.get());
+      emit_batch_draft();
+      ctx_->set_capture_graph(nullptr);
+      g->instantiate(ctx_->compute_queue());
+      g_hit = g.get();
+      if (batch_draft_cache_.size() >= MAX_CACHED_BATCH_GRAPHS) {
+        batch_draft_cache_.erase(batch_draft_cache_.begin());
+      }
+      batch_draft_cache_.push_back({std::move(key), std::move(g)});
+      double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+      std::printf("[HrxGraph] Instantiated 3L batch draft graph (B=%d K=%d, cache=%zu) in %.1f ms\n",
+                  B, K, batch_draft_cache_.size(), gms);
+    }
+    g_hit->launch(ctx_->stream());
+    ctx_->sync();
+  } else {
+    emit_batch_draft();
+    ctx_->sync();
+  }
+
+  out_drafts.resize(B);
+  for (int b = 0; b < B; ++b) {
+    out_drafts[b].resize(K);
+    for (int i = 0; i < K; ++i) out_drafts[b][i] = dtok_p[b * 16 + i + 1];
+  }
+}
+
+}  // namespace htr

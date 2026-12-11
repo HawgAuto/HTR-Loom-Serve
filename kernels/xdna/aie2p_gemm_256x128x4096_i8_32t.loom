@@ -1,0 +1,1673 @@
+// 32-Tile (8 cols x 4 rows) 2-MM2S Streaming 2x2 INT8 GEMM: M=256, N=128, K=4096
+aie2p.target<array> @device
+
+func.def noinline @tile_i8_32x32x128_acc(%lhs_local: view<4x16x64xi8>, %rhs_all: view<4x4x16x64xi8>, %out_local: view<16x64xi32>, %row_id: index, %first: index) {
+  %m = index.constant 8 : index
+  %n = index.constant 8 : index
+  %k = index.constant 8 : index
+  %b0 = index.constant 0 : index
+  %b1 = index.constant 1 : index
+  %b2 = index.constant 2 : index
+  %b4 = index.constant 4 : index
+  %b16 = index.constant 16 : index
+  %is_first = index.cmp eq, %first, %b0 : index
+  scf.for %mi = [%b0 to %b4 step %b2] {
+    %mi1 = index.add %mi, %b1 : index
+    scf.for %ni = [%b0 to %b4 step %b2] {
+      %ni1 = index.add %ni, %b1 : index
+      %r00_i = index.mul %mi, %b4 : index
+      %r00_j = index.add %r00_i, %ni : index
+      %r01_j = index.add %r00_i, %ni1 : index
+      %r10_i = index.mul %mi1, %b4 : index
+      %r10_j = index.add %r10_i, %ni : index
+      %r11_j = index.add %r10_i, %ni1 : index
+      %z = vector.splati 0 : vector<64xi32>
+      %p00 = scf.if %is_first -> (vector<64xi32>) {
+        scf.yield %z : vector<64xi32>
+      } else {
+        %v = vector.load %out_local[%r00_j, 0] : view<16x64xi32> -> vector<64xi32>
+        scf.yield %v : vector<64xi32>
+      }
+      %p01 = scf.if %is_first -> (vector<64xi32>) {
+        scf.yield %z : vector<64xi32>
+      } else {
+        %v = vector.load %out_local[%r01_j, 0] : view<16x64xi32> -> vector<64xi32>
+        scf.yield %v : vector<64xi32>
+      }
+      %p10 = scf.if %is_first -> (vector<64xi32>) {
+        scf.yield %z : vector<64xi32>
+      } else {
+        %v = vector.load %out_local[%r10_j, 0] : view<16x64xi32> -> vector<64xi32>
+        scf.yield %v : vector<64xi32>
+      }
+      %p11 = scf.if %is_first -> (vector<64xi32>) {
+        scf.yield %z : vector<64xi32>
+      } else {
+        %v = vector.load %out_local[%r11_j, 0] : view<16x64xi32> -> vector<64xi32>
+        scf.yield %v : vector<64xi32>
+      }
+      %a00_0 = vector.fragment<init> %p00 shape [%m, %n] : vector<64xi32>
+      %a01_0 = vector.fragment<init> %p01 shape [%m, %n] : vector<64xi32>
+      %a10_0 = vector.fragment<init> %p10 shape [%m, %n] : vector<64xi32>
+      %a11_0 = vector.fragment<init> %p11 shape [%m, %n] : vector<64xi32>
+      %a00, %a01, %a10, %a11 = scf.for %ki = [%b0 to %b16 step %b1](%c00 = %a00_0 : vector<64xi32>, %c01 = %a01_0 : vector<64xi32>, %c10 = %a10_0 : vector<64xi32>, %c11 = %a11_0 : vector<64xi32>) -> (vector<64xi32>, vector<64xi32>, vector<64xi32>, vector<64xi32>) {
+        %lv0 = vector.load %lhs_local[%mi, %ki, 0] : view<4x16x64xi8> -> vector<64xi8>
+        %lv1 = vector.load %lhs_local[%mi1, %ki, 0] : view<4x16x64xi8> -> vector<64xi8>
+        %rv0 = vector.load %rhs_all[%row_id, %ni, %ki, 0] : view<4x4x16x64xi8> -> vector<64xi8>
+        %rv1 = vector.load %rhs_all[%row_id, %ni1, %ki, 0] : view<4x4x16x64xi8> -> vector<64xi8>
+        %lf0 = vector.fragment<lhs> %lv0 shape [%m, %k] : vector<64xi8>
+        %lf1 = vector.fragment<lhs> %lv1 shape [%m, %k] : vector<64xi8>
+        %rf0 = vector.fragment<rhs> %rv0 shape [%k, %n] : vector<64xi8>
+        %rf1 = vector.fragment<rhs> %rv1 shape [%k, %n] : vector<64xi8>
+        %n00 = vector.mma %lf0, %rf0, %c00 : vector<64xi8>, vector<64xi8>, vector<64xi32>
+        %n01 = vector.mma %lf0, %rf1, %c01 : vector<64xi8>, vector<64xi8>, vector<64xi32>
+        %n10 = vector.mma %lf1, %rf0, %c10 : vector<64xi8>, vector<64xi8>, vector<64xi32>
+        %n11 = vector.mma %lf1, %rf1, %c11 : vector<64xi8>, vector<64xi8>, vector<64xi32>
+        scf.yield %n00, %n01, %n10, %n11 : vector<64xi32>, vector<64xi32>, vector<64xi32>, vector<64xi32>
+      }
+      vector.store %a00, %out_local[%r00_j, 0] : vector<64xi32>, view<16x64xi32>
+      vector.store %a01, %out_local[%r01_j, 0] : vector<64xi32>, view<16x64xi32>
+      vector.store %a10, %out_local[%r10_j, 0] : vector<64xi32>, view<16x64xi32>
+      vector.store %a11, %out_local[%r11_j, 0] : vector<64xi32>, view<16x64xi32>
+    }
+  }
+  func.return
+}
+
+pipeline.def<kernel> public retain target(@device) @gemm_256x128x4096_i8_32t() run(%lhs_arg: buffer, %rhs_arg: buffer, %out_arg: buffer) {
+  %lhs_u, %rhs_u, %out_u = buffer.assume.noalias %lhs_arg, %rhs_arg, %out_arg : buffer, buffer, buffer
+  %lhs, %rhs, %out = buffer.assume.alignment %lhs_u, %rhs_u, %out_u {minimum_alignment = 64} : buffer, buffer, buffer
+  %o0 = index.constant 0 : offset
+  %b8k = index.constant 8192 : offset
+  %b32k = index.constant 32768 : offset
+  %b4k = index.constant 4096 : offset
+  %cap1 = index.constant 1 : index
+  %cap2 = index.constant 2 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %cK = index.constant 32 : index
+  %c4096 = index.constant 4096 : index
+  %c16384 = index.constant 16384 : index
+  %mp0 = pipeline.memory<workgroup>[0, 1] : pool
+  %ml0_buf = buffer.alloca<workgroup> pool(%mp0) align(64) %b8k : buffer
+  %ml0_v = buffer.view %ml0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml0_ch = channel.bind<fifo> %ml0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr0_buf = buffer.alloca<workgroup> pool(%mp0) align(64) %b32k : buffer
+  %mr0_v = buffer.view %mr0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr0_ch = channel.bind<fifo> %mr0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo0_0_buf = buffer.alloca<workgroup> pool(%mp0) align(64) %b4k : buffer
+  %mo0_0_v = buffer.view %mo0_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo0_0_ch = channel.bind<fifo> %mo0_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo0_1_buf = buffer.alloca<workgroup> pool(%mp0) align(64) %b4k : buffer
+  %mo0_1_v = buffer.view %mo0_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo0_1_ch = channel.bind<fifo> %mo0_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo0_2_buf = buffer.alloca<workgroup> pool(%mp0) align(64) %b4k : buffer
+  %mo0_2_v = buffer.view %mo0_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo0_2_ch = channel.bind<fifo> %mo0_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo0_3_buf = buffer.alloca<workgroup> pool(%mp0) align(64) %b4k : buffer
+  %mo0_3_v = buffer.view %mo0_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo0_3_ch = channel.bind<fifo> %mo0_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp0_0 = pipeline.memory<workgroup>[0, 2] : pool
+  %cl0_0_buf = buffer.alloca<workgroup> pool(%cp0_0) align(64) %b8k : buffer
+  %cl0_0_v = buffer.view %cl0_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl0_0_ch = channel.bind<fifo> %cl0_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr0_0_buf = buffer.alloca<workgroup> pool(%cp0_0) align(64) %b32k : buffer
+  %cr0_0_v = buffer.view %cr0_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr0_0_ch = channel.bind<fifo> %cr0_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co0_0_buf = buffer.alloca<workgroup> pool(%cp0_0) align(64) %b4k : buffer
+  %co0_0_v = buffer.view %co0_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co0_0_ch = channel.bind<fifo> %co0_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp0_1 = pipeline.memory<workgroup>[0, 3] : pool
+  %cl0_1_buf = buffer.alloca<workgroup> pool(%cp0_1) align(64) %b8k : buffer
+  %cl0_1_v = buffer.view %cl0_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl0_1_ch = channel.bind<fifo> %cl0_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr0_1_buf = buffer.alloca<workgroup> pool(%cp0_1) align(64) %b32k : buffer
+  %cr0_1_v = buffer.view %cr0_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr0_1_ch = channel.bind<fifo> %cr0_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co0_1_buf = buffer.alloca<workgroup> pool(%cp0_1) align(64) %b4k : buffer
+  %co0_1_v = buffer.view %co0_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co0_1_ch = channel.bind<fifo> %co0_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp0_2 = pipeline.memory<workgroup>[0, 4] : pool
+  %cl0_2_buf = buffer.alloca<workgroup> pool(%cp0_2) align(64) %b8k : buffer
+  %cl0_2_v = buffer.view %cl0_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl0_2_ch = channel.bind<fifo> %cl0_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr0_2_buf = buffer.alloca<workgroup> pool(%cp0_2) align(64) %b32k : buffer
+  %cr0_2_v = buffer.view %cr0_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr0_2_ch = channel.bind<fifo> %cr0_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co0_2_buf = buffer.alloca<workgroup> pool(%cp0_2) align(64) %b4k : buffer
+  %co0_2_v = buffer.view %co0_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co0_2_ch = channel.bind<fifo> %co0_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp0_3 = pipeline.memory<workgroup>[0, 5] : pool
+  %cl0_3_buf = buffer.alloca<workgroup> pool(%cp0_3) align(64) %b8k : buffer
+  %cl0_3_v = buffer.view %cl0_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl0_3_ch = channel.bind<fifo> %cl0_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr0_3_buf = buffer.alloca<workgroup> pool(%cp0_3) align(64) %b32k : buffer
+  %cr0_3_v = buffer.view %cr0_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr0_3_ch = channel.bind<fifo> %cr0_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co0_3_buf = buffer.alloca<workgroup> pool(%cp0_3) align(64) %b4k : buffer
+  %co0_3_v = buffer.view %co0_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co0_3_ch = channel.bind<fifo> %co0_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp1 = pipeline.memory<workgroup>[1, 1] : pool
+  %ml1_buf = buffer.alloca<workgroup> pool(%mp1) align(64) %b8k : buffer
+  %ml1_v = buffer.view %ml1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml1_ch = channel.bind<fifo> %ml1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr1_buf = buffer.alloca<workgroup> pool(%mp1) align(64) %b32k : buffer
+  %mr1_v = buffer.view %mr1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr1_ch = channel.bind<fifo> %mr1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo1_0_buf = buffer.alloca<workgroup> pool(%mp1) align(64) %b4k : buffer
+  %mo1_0_v = buffer.view %mo1_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo1_0_ch = channel.bind<fifo> %mo1_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo1_1_buf = buffer.alloca<workgroup> pool(%mp1) align(64) %b4k : buffer
+  %mo1_1_v = buffer.view %mo1_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo1_1_ch = channel.bind<fifo> %mo1_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo1_2_buf = buffer.alloca<workgroup> pool(%mp1) align(64) %b4k : buffer
+  %mo1_2_v = buffer.view %mo1_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo1_2_ch = channel.bind<fifo> %mo1_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo1_3_buf = buffer.alloca<workgroup> pool(%mp1) align(64) %b4k : buffer
+  %mo1_3_v = buffer.view %mo1_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo1_3_ch = channel.bind<fifo> %mo1_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp1_0 = pipeline.memory<workgroup>[1, 2] : pool
+  %cl1_0_buf = buffer.alloca<workgroup> pool(%cp1_0) align(64) %b8k : buffer
+  %cl1_0_v = buffer.view %cl1_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl1_0_ch = channel.bind<fifo> %cl1_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr1_0_buf = buffer.alloca<workgroup> pool(%cp1_0) align(64) %b32k : buffer
+  %cr1_0_v = buffer.view %cr1_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr1_0_ch = channel.bind<fifo> %cr1_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co1_0_buf = buffer.alloca<workgroup> pool(%cp1_0) align(64) %b4k : buffer
+  %co1_0_v = buffer.view %co1_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co1_0_ch = channel.bind<fifo> %co1_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp1_1 = pipeline.memory<workgroup>[1, 3] : pool
+  %cl1_1_buf = buffer.alloca<workgroup> pool(%cp1_1) align(64) %b8k : buffer
+  %cl1_1_v = buffer.view %cl1_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl1_1_ch = channel.bind<fifo> %cl1_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr1_1_buf = buffer.alloca<workgroup> pool(%cp1_1) align(64) %b32k : buffer
+  %cr1_1_v = buffer.view %cr1_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr1_1_ch = channel.bind<fifo> %cr1_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co1_1_buf = buffer.alloca<workgroup> pool(%cp1_1) align(64) %b4k : buffer
+  %co1_1_v = buffer.view %co1_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co1_1_ch = channel.bind<fifo> %co1_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp1_2 = pipeline.memory<workgroup>[1, 4] : pool
+  %cl1_2_buf = buffer.alloca<workgroup> pool(%cp1_2) align(64) %b8k : buffer
+  %cl1_2_v = buffer.view %cl1_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl1_2_ch = channel.bind<fifo> %cl1_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr1_2_buf = buffer.alloca<workgroup> pool(%cp1_2) align(64) %b32k : buffer
+  %cr1_2_v = buffer.view %cr1_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr1_2_ch = channel.bind<fifo> %cr1_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co1_2_buf = buffer.alloca<workgroup> pool(%cp1_2) align(64) %b4k : buffer
+  %co1_2_v = buffer.view %co1_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co1_2_ch = channel.bind<fifo> %co1_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp1_3 = pipeline.memory<workgroup>[1, 5] : pool
+  %cl1_3_buf = buffer.alloca<workgroup> pool(%cp1_3) align(64) %b8k : buffer
+  %cl1_3_v = buffer.view %cl1_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl1_3_ch = channel.bind<fifo> %cl1_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr1_3_buf = buffer.alloca<workgroup> pool(%cp1_3) align(64) %b32k : buffer
+  %cr1_3_v = buffer.view %cr1_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr1_3_ch = channel.bind<fifo> %cr1_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co1_3_buf = buffer.alloca<workgroup> pool(%cp1_3) align(64) %b4k : buffer
+  %co1_3_v = buffer.view %co1_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co1_3_ch = channel.bind<fifo> %co1_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp2 = pipeline.memory<workgroup>[2, 1] : pool
+  %ml2_buf = buffer.alloca<workgroup> pool(%mp2) align(64) %b8k : buffer
+  %ml2_v = buffer.view %ml2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml2_ch = channel.bind<fifo> %ml2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr2_buf = buffer.alloca<workgroup> pool(%mp2) align(64) %b32k : buffer
+  %mr2_v = buffer.view %mr2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr2_ch = channel.bind<fifo> %mr2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo2_0_buf = buffer.alloca<workgroup> pool(%mp2) align(64) %b4k : buffer
+  %mo2_0_v = buffer.view %mo2_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo2_0_ch = channel.bind<fifo> %mo2_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo2_1_buf = buffer.alloca<workgroup> pool(%mp2) align(64) %b4k : buffer
+  %mo2_1_v = buffer.view %mo2_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo2_1_ch = channel.bind<fifo> %mo2_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo2_2_buf = buffer.alloca<workgroup> pool(%mp2) align(64) %b4k : buffer
+  %mo2_2_v = buffer.view %mo2_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo2_2_ch = channel.bind<fifo> %mo2_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo2_3_buf = buffer.alloca<workgroup> pool(%mp2) align(64) %b4k : buffer
+  %mo2_3_v = buffer.view %mo2_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo2_3_ch = channel.bind<fifo> %mo2_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp2_0 = pipeline.memory<workgroup>[2, 2] : pool
+  %cl2_0_buf = buffer.alloca<workgroup> pool(%cp2_0) align(64) %b8k : buffer
+  %cl2_0_v = buffer.view %cl2_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl2_0_ch = channel.bind<fifo> %cl2_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr2_0_buf = buffer.alloca<workgroup> pool(%cp2_0) align(64) %b32k : buffer
+  %cr2_0_v = buffer.view %cr2_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr2_0_ch = channel.bind<fifo> %cr2_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co2_0_buf = buffer.alloca<workgroup> pool(%cp2_0) align(64) %b4k : buffer
+  %co2_0_v = buffer.view %co2_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co2_0_ch = channel.bind<fifo> %co2_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp2_1 = pipeline.memory<workgroup>[2, 3] : pool
+  %cl2_1_buf = buffer.alloca<workgroup> pool(%cp2_1) align(64) %b8k : buffer
+  %cl2_1_v = buffer.view %cl2_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl2_1_ch = channel.bind<fifo> %cl2_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr2_1_buf = buffer.alloca<workgroup> pool(%cp2_1) align(64) %b32k : buffer
+  %cr2_1_v = buffer.view %cr2_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr2_1_ch = channel.bind<fifo> %cr2_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co2_1_buf = buffer.alloca<workgroup> pool(%cp2_1) align(64) %b4k : buffer
+  %co2_1_v = buffer.view %co2_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co2_1_ch = channel.bind<fifo> %co2_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp2_2 = pipeline.memory<workgroup>[2, 4] : pool
+  %cl2_2_buf = buffer.alloca<workgroup> pool(%cp2_2) align(64) %b8k : buffer
+  %cl2_2_v = buffer.view %cl2_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl2_2_ch = channel.bind<fifo> %cl2_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr2_2_buf = buffer.alloca<workgroup> pool(%cp2_2) align(64) %b32k : buffer
+  %cr2_2_v = buffer.view %cr2_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr2_2_ch = channel.bind<fifo> %cr2_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co2_2_buf = buffer.alloca<workgroup> pool(%cp2_2) align(64) %b4k : buffer
+  %co2_2_v = buffer.view %co2_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co2_2_ch = channel.bind<fifo> %co2_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp2_3 = pipeline.memory<workgroup>[2, 5] : pool
+  %cl2_3_buf = buffer.alloca<workgroup> pool(%cp2_3) align(64) %b8k : buffer
+  %cl2_3_v = buffer.view %cl2_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl2_3_ch = channel.bind<fifo> %cl2_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr2_3_buf = buffer.alloca<workgroup> pool(%cp2_3) align(64) %b32k : buffer
+  %cr2_3_v = buffer.view %cr2_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr2_3_ch = channel.bind<fifo> %cr2_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co2_3_buf = buffer.alloca<workgroup> pool(%cp2_3) align(64) %b4k : buffer
+  %co2_3_v = buffer.view %co2_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co2_3_ch = channel.bind<fifo> %co2_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp3 = pipeline.memory<workgroup>[3, 1] : pool
+  %ml3_buf = buffer.alloca<workgroup> pool(%mp3) align(64) %b8k : buffer
+  %ml3_v = buffer.view %ml3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml3_ch = channel.bind<fifo> %ml3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr3_buf = buffer.alloca<workgroup> pool(%mp3) align(64) %b32k : buffer
+  %mr3_v = buffer.view %mr3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr3_ch = channel.bind<fifo> %mr3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo3_0_buf = buffer.alloca<workgroup> pool(%mp3) align(64) %b4k : buffer
+  %mo3_0_v = buffer.view %mo3_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo3_0_ch = channel.bind<fifo> %mo3_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo3_1_buf = buffer.alloca<workgroup> pool(%mp3) align(64) %b4k : buffer
+  %mo3_1_v = buffer.view %mo3_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo3_1_ch = channel.bind<fifo> %mo3_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo3_2_buf = buffer.alloca<workgroup> pool(%mp3) align(64) %b4k : buffer
+  %mo3_2_v = buffer.view %mo3_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo3_2_ch = channel.bind<fifo> %mo3_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo3_3_buf = buffer.alloca<workgroup> pool(%mp3) align(64) %b4k : buffer
+  %mo3_3_v = buffer.view %mo3_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo3_3_ch = channel.bind<fifo> %mo3_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp3_0 = pipeline.memory<workgroup>[3, 2] : pool
+  %cl3_0_buf = buffer.alloca<workgroup> pool(%cp3_0) align(64) %b8k : buffer
+  %cl3_0_v = buffer.view %cl3_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl3_0_ch = channel.bind<fifo> %cl3_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr3_0_buf = buffer.alloca<workgroup> pool(%cp3_0) align(64) %b32k : buffer
+  %cr3_0_v = buffer.view %cr3_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr3_0_ch = channel.bind<fifo> %cr3_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co3_0_buf = buffer.alloca<workgroup> pool(%cp3_0) align(64) %b4k : buffer
+  %co3_0_v = buffer.view %co3_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co3_0_ch = channel.bind<fifo> %co3_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp3_1 = pipeline.memory<workgroup>[3, 3] : pool
+  %cl3_1_buf = buffer.alloca<workgroup> pool(%cp3_1) align(64) %b8k : buffer
+  %cl3_1_v = buffer.view %cl3_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl3_1_ch = channel.bind<fifo> %cl3_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr3_1_buf = buffer.alloca<workgroup> pool(%cp3_1) align(64) %b32k : buffer
+  %cr3_1_v = buffer.view %cr3_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr3_1_ch = channel.bind<fifo> %cr3_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co3_1_buf = buffer.alloca<workgroup> pool(%cp3_1) align(64) %b4k : buffer
+  %co3_1_v = buffer.view %co3_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co3_1_ch = channel.bind<fifo> %co3_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp3_2 = pipeline.memory<workgroup>[3, 4] : pool
+  %cl3_2_buf = buffer.alloca<workgroup> pool(%cp3_2) align(64) %b8k : buffer
+  %cl3_2_v = buffer.view %cl3_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl3_2_ch = channel.bind<fifo> %cl3_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr3_2_buf = buffer.alloca<workgroup> pool(%cp3_2) align(64) %b32k : buffer
+  %cr3_2_v = buffer.view %cr3_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr3_2_ch = channel.bind<fifo> %cr3_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co3_2_buf = buffer.alloca<workgroup> pool(%cp3_2) align(64) %b4k : buffer
+  %co3_2_v = buffer.view %co3_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co3_2_ch = channel.bind<fifo> %co3_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp3_3 = pipeline.memory<workgroup>[3, 5] : pool
+  %cl3_3_buf = buffer.alloca<workgroup> pool(%cp3_3) align(64) %b8k : buffer
+  %cl3_3_v = buffer.view %cl3_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl3_3_ch = channel.bind<fifo> %cl3_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr3_3_buf = buffer.alloca<workgroup> pool(%cp3_3) align(64) %b32k : buffer
+  %cr3_3_v = buffer.view %cr3_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr3_3_ch = channel.bind<fifo> %cr3_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co3_3_buf = buffer.alloca<workgroup> pool(%cp3_3) align(64) %b4k : buffer
+  %co3_3_v = buffer.view %co3_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co3_3_ch = channel.bind<fifo> %co3_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp4 = pipeline.memory<workgroup>[4, 1] : pool
+  %ml4_buf = buffer.alloca<workgroup> pool(%mp4) align(64) %b8k : buffer
+  %ml4_v = buffer.view %ml4_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml4_ch = channel.bind<fifo> %ml4_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr4_buf = buffer.alloca<workgroup> pool(%mp4) align(64) %b32k : buffer
+  %mr4_v = buffer.view %mr4_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr4_ch = channel.bind<fifo> %mr4_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo4_0_buf = buffer.alloca<workgroup> pool(%mp4) align(64) %b4k : buffer
+  %mo4_0_v = buffer.view %mo4_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo4_0_ch = channel.bind<fifo> %mo4_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo4_1_buf = buffer.alloca<workgroup> pool(%mp4) align(64) %b4k : buffer
+  %mo4_1_v = buffer.view %mo4_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo4_1_ch = channel.bind<fifo> %mo4_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo4_2_buf = buffer.alloca<workgroup> pool(%mp4) align(64) %b4k : buffer
+  %mo4_2_v = buffer.view %mo4_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo4_2_ch = channel.bind<fifo> %mo4_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo4_3_buf = buffer.alloca<workgroup> pool(%mp4) align(64) %b4k : buffer
+  %mo4_3_v = buffer.view %mo4_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo4_3_ch = channel.bind<fifo> %mo4_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp4_0 = pipeline.memory<workgroup>[4, 2] : pool
+  %cl4_0_buf = buffer.alloca<workgroup> pool(%cp4_0) align(64) %b8k : buffer
+  %cl4_0_v = buffer.view %cl4_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl4_0_ch = channel.bind<fifo> %cl4_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr4_0_buf = buffer.alloca<workgroup> pool(%cp4_0) align(64) %b32k : buffer
+  %cr4_0_v = buffer.view %cr4_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr4_0_ch = channel.bind<fifo> %cr4_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co4_0_buf = buffer.alloca<workgroup> pool(%cp4_0) align(64) %b4k : buffer
+  %co4_0_v = buffer.view %co4_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co4_0_ch = channel.bind<fifo> %co4_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp4_1 = pipeline.memory<workgroup>[4, 3] : pool
+  %cl4_1_buf = buffer.alloca<workgroup> pool(%cp4_1) align(64) %b8k : buffer
+  %cl4_1_v = buffer.view %cl4_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl4_1_ch = channel.bind<fifo> %cl4_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr4_1_buf = buffer.alloca<workgroup> pool(%cp4_1) align(64) %b32k : buffer
+  %cr4_1_v = buffer.view %cr4_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr4_1_ch = channel.bind<fifo> %cr4_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co4_1_buf = buffer.alloca<workgroup> pool(%cp4_1) align(64) %b4k : buffer
+  %co4_1_v = buffer.view %co4_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co4_1_ch = channel.bind<fifo> %co4_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp4_2 = pipeline.memory<workgroup>[4, 4] : pool
+  %cl4_2_buf = buffer.alloca<workgroup> pool(%cp4_2) align(64) %b8k : buffer
+  %cl4_2_v = buffer.view %cl4_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl4_2_ch = channel.bind<fifo> %cl4_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr4_2_buf = buffer.alloca<workgroup> pool(%cp4_2) align(64) %b32k : buffer
+  %cr4_2_v = buffer.view %cr4_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr4_2_ch = channel.bind<fifo> %cr4_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co4_2_buf = buffer.alloca<workgroup> pool(%cp4_2) align(64) %b4k : buffer
+  %co4_2_v = buffer.view %co4_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co4_2_ch = channel.bind<fifo> %co4_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp4_3 = pipeline.memory<workgroup>[4, 5] : pool
+  %cl4_3_buf = buffer.alloca<workgroup> pool(%cp4_3) align(64) %b8k : buffer
+  %cl4_3_v = buffer.view %cl4_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl4_3_ch = channel.bind<fifo> %cl4_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr4_3_buf = buffer.alloca<workgroup> pool(%cp4_3) align(64) %b32k : buffer
+  %cr4_3_v = buffer.view %cr4_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr4_3_ch = channel.bind<fifo> %cr4_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co4_3_buf = buffer.alloca<workgroup> pool(%cp4_3) align(64) %b4k : buffer
+  %co4_3_v = buffer.view %co4_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co4_3_ch = channel.bind<fifo> %co4_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp5 = pipeline.memory<workgroup>[5, 1] : pool
+  %ml5_buf = buffer.alloca<workgroup> pool(%mp5) align(64) %b8k : buffer
+  %ml5_v = buffer.view %ml5_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml5_ch = channel.bind<fifo> %ml5_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr5_buf = buffer.alloca<workgroup> pool(%mp5) align(64) %b32k : buffer
+  %mr5_v = buffer.view %mr5_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr5_ch = channel.bind<fifo> %mr5_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo5_0_buf = buffer.alloca<workgroup> pool(%mp5) align(64) %b4k : buffer
+  %mo5_0_v = buffer.view %mo5_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo5_0_ch = channel.bind<fifo> %mo5_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo5_1_buf = buffer.alloca<workgroup> pool(%mp5) align(64) %b4k : buffer
+  %mo5_1_v = buffer.view %mo5_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo5_1_ch = channel.bind<fifo> %mo5_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo5_2_buf = buffer.alloca<workgroup> pool(%mp5) align(64) %b4k : buffer
+  %mo5_2_v = buffer.view %mo5_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo5_2_ch = channel.bind<fifo> %mo5_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo5_3_buf = buffer.alloca<workgroup> pool(%mp5) align(64) %b4k : buffer
+  %mo5_3_v = buffer.view %mo5_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo5_3_ch = channel.bind<fifo> %mo5_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp5_0 = pipeline.memory<workgroup>[5, 2] : pool
+  %cl5_0_buf = buffer.alloca<workgroup> pool(%cp5_0) align(64) %b8k : buffer
+  %cl5_0_v = buffer.view %cl5_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl5_0_ch = channel.bind<fifo> %cl5_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr5_0_buf = buffer.alloca<workgroup> pool(%cp5_0) align(64) %b32k : buffer
+  %cr5_0_v = buffer.view %cr5_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr5_0_ch = channel.bind<fifo> %cr5_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co5_0_buf = buffer.alloca<workgroup> pool(%cp5_0) align(64) %b4k : buffer
+  %co5_0_v = buffer.view %co5_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co5_0_ch = channel.bind<fifo> %co5_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp5_1 = pipeline.memory<workgroup>[5, 3] : pool
+  %cl5_1_buf = buffer.alloca<workgroup> pool(%cp5_1) align(64) %b8k : buffer
+  %cl5_1_v = buffer.view %cl5_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl5_1_ch = channel.bind<fifo> %cl5_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr5_1_buf = buffer.alloca<workgroup> pool(%cp5_1) align(64) %b32k : buffer
+  %cr5_1_v = buffer.view %cr5_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr5_1_ch = channel.bind<fifo> %cr5_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co5_1_buf = buffer.alloca<workgroup> pool(%cp5_1) align(64) %b4k : buffer
+  %co5_1_v = buffer.view %co5_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co5_1_ch = channel.bind<fifo> %co5_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp5_2 = pipeline.memory<workgroup>[5, 4] : pool
+  %cl5_2_buf = buffer.alloca<workgroup> pool(%cp5_2) align(64) %b8k : buffer
+  %cl5_2_v = buffer.view %cl5_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl5_2_ch = channel.bind<fifo> %cl5_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr5_2_buf = buffer.alloca<workgroup> pool(%cp5_2) align(64) %b32k : buffer
+  %cr5_2_v = buffer.view %cr5_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr5_2_ch = channel.bind<fifo> %cr5_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co5_2_buf = buffer.alloca<workgroup> pool(%cp5_2) align(64) %b4k : buffer
+  %co5_2_v = buffer.view %co5_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co5_2_ch = channel.bind<fifo> %co5_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp5_3 = pipeline.memory<workgroup>[5, 5] : pool
+  %cl5_3_buf = buffer.alloca<workgroup> pool(%cp5_3) align(64) %b8k : buffer
+  %cl5_3_v = buffer.view %cl5_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl5_3_ch = channel.bind<fifo> %cl5_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr5_3_buf = buffer.alloca<workgroup> pool(%cp5_3) align(64) %b32k : buffer
+  %cr5_3_v = buffer.view %cr5_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr5_3_ch = channel.bind<fifo> %cr5_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co5_3_buf = buffer.alloca<workgroup> pool(%cp5_3) align(64) %b4k : buffer
+  %co5_3_v = buffer.view %co5_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co5_3_ch = channel.bind<fifo> %co5_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp6 = pipeline.memory<workgroup>[6, 1] : pool
+  %ml6_buf = buffer.alloca<workgroup> pool(%mp6) align(64) %b8k : buffer
+  %ml6_v = buffer.view %ml6_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml6_ch = channel.bind<fifo> %ml6_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr6_buf = buffer.alloca<workgroup> pool(%mp6) align(64) %b32k : buffer
+  %mr6_v = buffer.view %mr6_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr6_ch = channel.bind<fifo> %mr6_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo6_0_buf = buffer.alloca<workgroup> pool(%mp6) align(64) %b4k : buffer
+  %mo6_0_v = buffer.view %mo6_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo6_0_ch = channel.bind<fifo> %mo6_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo6_1_buf = buffer.alloca<workgroup> pool(%mp6) align(64) %b4k : buffer
+  %mo6_1_v = buffer.view %mo6_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo6_1_ch = channel.bind<fifo> %mo6_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo6_2_buf = buffer.alloca<workgroup> pool(%mp6) align(64) %b4k : buffer
+  %mo6_2_v = buffer.view %mo6_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo6_2_ch = channel.bind<fifo> %mo6_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo6_3_buf = buffer.alloca<workgroup> pool(%mp6) align(64) %b4k : buffer
+  %mo6_3_v = buffer.view %mo6_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo6_3_ch = channel.bind<fifo> %mo6_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp6_0 = pipeline.memory<workgroup>[6, 2] : pool
+  %cl6_0_buf = buffer.alloca<workgroup> pool(%cp6_0) align(64) %b8k : buffer
+  %cl6_0_v = buffer.view %cl6_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl6_0_ch = channel.bind<fifo> %cl6_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr6_0_buf = buffer.alloca<workgroup> pool(%cp6_0) align(64) %b32k : buffer
+  %cr6_0_v = buffer.view %cr6_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr6_0_ch = channel.bind<fifo> %cr6_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co6_0_buf = buffer.alloca<workgroup> pool(%cp6_0) align(64) %b4k : buffer
+  %co6_0_v = buffer.view %co6_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co6_0_ch = channel.bind<fifo> %co6_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp6_1 = pipeline.memory<workgroup>[6, 3] : pool
+  %cl6_1_buf = buffer.alloca<workgroup> pool(%cp6_1) align(64) %b8k : buffer
+  %cl6_1_v = buffer.view %cl6_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl6_1_ch = channel.bind<fifo> %cl6_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr6_1_buf = buffer.alloca<workgroup> pool(%cp6_1) align(64) %b32k : buffer
+  %cr6_1_v = buffer.view %cr6_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr6_1_ch = channel.bind<fifo> %cr6_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co6_1_buf = buffer.alloca<workgroup> pool(%cp6_1) align(64) %b4k : buffer
+  %co6_1_v = buffer.view %co6_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co6_1_ch = channel.bind<fifo> %co6_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp6_2 = pipeline.memory<workgroup>[6, 4] : pool
+  %cl6_2_buf = buffer.alloca<workgroup> pool(%cp6_2) align(64) %b8k : buffer
+  %cl6_2_v = buffer.view %cl6_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl6_2_ch = channel.bind<fifo> %cl6_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr6_2_buf = buffer.alloca<workgroup> pool(%cp6_2) align(64) %b32k : buffer
+  %cr6_2_v = buffer.view %cr6_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr6_2_ch = channel.bind<fifo> %cr6_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co6_2_buf = buffer.alloca<workgroup> pool(%cp6_2) align(64) %b4k : buffer
+  %co6_2_v = buffer.view %co6_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co6_2_ch = channel.bind<fifo> %co6_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp6_3 = pipeline.memory<workgroup>[6, 5] : pool
+  %cl6_3_buf = buffer.alloca<workgroup> pool(%cp6_3) align(64) %b8k : buffer
+  %cl6_3_v = buffer.view %cl6_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl6_3_ch = channel.bind<fifo> %cl6_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr6_3_buf = buffer.alloca<workgroup> pool(%cp6_3) align(64) %b32k : buffer
+  %cr6_3_v = buffer.view %cr6_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr6_3_ch = channel.bind<fifo> %cr6_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co6_3_buf = buffer.alloca<workgroup> pool(%cp6_3) align(64) %b4k : buffer
+  %co6_3_v = buffer.view %co6_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co6_3_ch = channel.bind<fifo> %co6_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mp7 = pipeline.memory<workgroup>[7, 1] : pool
+  %ml7_buf = buffer.alloca<workgroup> pool(%mp7) align(64) %b8k : buffer
+  %ml7_v = buffer.view %ml7_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %ml7_ch = channel.bind<fifo> %ml7_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %mr7_buf = buffer.alloca<workgroup> pool(%mp7) align(64) %b32k : buffer
+  %mr7_v = buffer.view %mr7_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %mr7_ch = channel.bind<fifo> %mr7_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %mo7_0_buf = buffer.alloca<workgroup> pool(%mp7) align(64) %b4k : buffer
+  %mo7_0_v = buffer.view %mo7_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo7_0_ch = channel.bind<fifo> %mo7_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo7_1_buf = buffer.alloca<workgroup> pool(%mp7) align(64) %b4k : buffer
+  %mo7_1_v = buffer.view %mo7_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo7_1_ch = channel.bind<fifo> %mo7_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo7_2_buf = buffer.alloca<workgroup> pool(%mp7) align(64) %b4k : buffer
+  %mo7_2_v = buffer.view %mo7_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo7_2_ch = channel.bind<fifo> %mo7_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %mo7_3_buf = buffer.alloca<workgroup> pool(%mp7) align(64) %b4k : buffer
+  %mo7_3_v = buffer.view %mo7_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %mo7_3_ch = channel.bind<fifo> %mo7_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp7_0 = pipeline.memory<workgroup>[7, 2] : pool
+  %cl7_0_buf = buffer.alloca<workgroup> pool(%cp7_0) align(64) %b8k : buffer
+  %cl7_0_v = buffer.view %cl7_0_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl7_0_ch = channel.bind<fifo> %cl7_0_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr7_0_buf = buffer.alloca<workgroup> pool(%cp7_0) align(64) %b32k : buffer
+  %cr7_0_v = buffer.view %cr7_0_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr7_0_ch = channel.bind<fifo> %cr7_0_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co7_0_buf = buffer.alloca<workgroup> pool(%cp7_0) align(64) %b4k : buffer
+  %co7_0_v = buffer.view %co7_0_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co7_0_ch = channel.bind<fifo> %co7_0_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp7_1 = pipeline.memory<workgroup>[7, 3] : pool
+  %cl7_1_buf = buffer.alloca<workgroup> pool(%cp7_1) align(64) %b8k : buffer
+  %cl7_1_v = buffer.view %cl7_1_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl7_1_ch = channel.bind<fifo> %cl7_1_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr7_1_buf = buffer.alloca<workgroup> pool(%cp7_1) align(64) %b32k : buffer
+  %cr7_1_v = buffer.view %cr7_1_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr7_1_ch = channel.bind<fifo> %cr7_1_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co7_1_buf = buffer.alloca<workgroup> pool(%cp7_1) align(64) %b4k : buffer
+  %co7_1_v = buffer.view %co7_1_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co7_1_ch = channel.bind<fifo> %co7_1_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp7_2 = pipeline.memory<workgroup>[7, 4] : pool
+  %cl7_2_buf = buffer.alloca<workgroup> pool(%cp7_2) align(64) %b8k : buffer
+  %cl7_2_v = buffer.view %cl7_2_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl7_2_ch = channel.bind<fifo> %cl7_2_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr7_2_buf = buffer.alloca<workgroup> pool(%cp7_2) align(64) %b32k : buffer
+  %cr7_2_v = buffer.view %cr7_2_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr7_2_ch = channel.bind<fifo> %cr7_2_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co7_2_buf = buffer.alloca<workgroup> pool(%cp7_2) align(64) %b4k : buffer
+  %co7_2_v = buffer.view %co7_2_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co7_2_ch = channel.bind<fifo> %co7_2_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %cp7_3 = pipeline.memory<workgroup>[7, 5] : pool
+  %cl7_3_buf = buffer.alloca<workgroup> pool(%cp7_3) align(64) %b8k : buffer
+  %cl7_3_v = buffer.view %cl7_3_buf[%o0] : buffer -> view<2x4x16x64xi8>
+  %cl7_3_ch = channel.bind<fifo> %cl7_3_v, %cap2 : view<2x4x16x64xi8>, index -> channel<tile<4x16x64xi8>>
+  %cr7_3_buf = buffer.alloca<workgroup> pool(%cp7_3) align(64) %b32k : buffer
+  %cr7_3_v = buffer.view %cr7_3_buf[%o0] : buffer -> view<2x4x4x16x64xi8>
+  %cr7_3_ch = channel.bind<fifo> %cr7_3_v, %cap2 : view<2x4x4x16x64xi8>, index -> channel<tile<4x4x16x64xi8>>
+  %co7_3_buf = buffer.alloca<workgroup> pool(%cp7_3) align(64) %b4k : buffer
+  %co7_3_v = buffer.view %co7_3_buf[%o0] : buffer -> view<1x16x64xi32>
+  %co7_3_ch = channel.bind<fifo> %co7_3_v, %cap1 : view<1x16x64xi32>, index -> channel<tile<16x64xi32>>
+  %lbase_0 = index.constant 0 : index
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_0, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_1 = index.constant 131072 : index
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_1, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([1, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_2 = index.constant 262144 : index
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_2, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([2, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_3 = index.constant 393216 : index
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_3, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([3, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_4 = index.constant 524288 : index
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_4, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml4_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([4, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr4_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_5 = index.constant 655360 : index
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_5, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml5_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([5, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr5_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_6 = index.constant 786432 : index
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_6, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml6_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([6, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr6_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  %lbase_7 = index.constant 917504 : index
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c4096 : index
+      %off_b = index.add %lbase_7, %off_i : index
+      %off = index.cast %off_b : index to offset
+      %src = buffer.view %lhs[%off] : buffer -> view<4x16x64xi8>
+      %w, %dst = channel.reserve %ml7_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x16x64xi8> to view<4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([7, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %off_i = index.mul %kc, %c16384 : index
+      %off = index.cast %off_i : index to offset
+      %src = buffer.view %rhs[%off] : buffer -> view<4x4x16x64xi8>
+      %w, %dst = channel.reserve %mr7_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %tok = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4x4x16x64xi8> to view<4x4x16x64xi8> -> kernel.async.token
+      %grp = kernel.async.group %tok : kernel.async.token -> kernel.async.group
+      kernel.async.wait %grp {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl0_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl0_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl0_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl0_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr0_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr0_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr0_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr0_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl1_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl1_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl1_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl1_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([1, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr1_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr1_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr1_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr1_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl2_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl2_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl2_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl2_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([2, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr2_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr2_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr2_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr2_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl3_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl3_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl3_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl3_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([3, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr3_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr3_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr3_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr3_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml4_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl4_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl4_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl4_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl4_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([4, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr4_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr4_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr4_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr4_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr4_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml5_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl5_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl5_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl5_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl5_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([5, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr5_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr5_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr5_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr5_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr5_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml6_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl6_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl6_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl6_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl6_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([6, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr6_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr6_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr6_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr6_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr6_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %_vl = channel.acquire %ml7_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rl : read<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>, read<tile<4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cl7_0_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cl7_1_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cl7_2_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cl7_3_ch : channel<tile<4x16x64xi8>> -> (write<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x16x64xi8>>, write<tile<4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([7, 3], [1, 1], [1, 1]) {
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rr, %_vr = channel.acquire %mr7_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      %f0, %f1, %f2, %f3 = channel.fanout %rr : read<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>, read<tile<4x4x16x64xi8>>)
+      %w0, %_v0 = channel.reserve %cr7_0_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f0 -> %w0 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w1, %_v1 = channel.reserve %cr7_1_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f1 -> %w1 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w2, %_v2 = channel.reserve %cr7_2_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f2 -> %w2 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+      %w3, %_v3 = channel.reserve %cr7_3_ch : channel<tile<4x4x16x64xi8>> -> (write<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      channel.copy %f3 -> %w3 : read<tile<4x4x16x64xi8>>, write<tile<4x4x16x64xi8>>
+    }
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co0_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl0_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr0_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co0_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl0_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr0_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co0_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl0_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr0_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co0_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl0_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr0_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co1_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl1_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr1_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co1_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl1_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr1_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co1_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl1_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr1_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co1_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl1_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr1_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co2_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl2_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr2_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co2_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl2_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr2_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co2_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl2_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr2_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co2_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl2_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr2_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co3_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl3_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr3_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co3_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl3_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr3_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co3_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl3_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr3_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co3_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl3_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr3_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co4_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl4_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr4_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co4_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl4_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr4_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co4_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl4_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr4_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co4_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl4_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr4_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co5_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl5_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr5_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co5_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl5_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr5_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co5_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl5_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr5_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co5_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl5_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr5_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co6_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl6_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr6_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co6_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl6_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr6_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co6_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl6_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr6_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co6_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl6_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr6_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co7_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl7_0_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr7_0_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c0, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 3], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co7_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl7_1_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr7_1_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c1, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 4], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co7_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl7_2_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr7_2_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c2, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 5], [1, 1], [1, 1]) {
+    %wo, %vo = channel.reserve %co7_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    scf.for %kc = [%c0 to %cK step %c1] {
+      %rl, %vl = channel.acquire %cl7_3_ch : channel<tile<4x16x64xi8>> -> (read<tile<4x16x64xi8>>, view<4x16x64xi8>)
+      %rr, %vr = channel.acquire %cr7_3_ch : channel<tile<4x4x16x64xi8>> -> (read<tile<4x4x16x64xi8>>, view<4x4x16x64xi8>)
+      func.call @tile_i8_32x32x128_acc(%vl, %vr, %vo, %c3, %kc) : (view<4x16x64xi8>, view<4x4x16x64xi8>, view<16x64xi32>, index, index) -> ()
+      channel.release %rl : read<tile<4x16x64xi8>>
+      channel.release %rr : read<tile<4x4x16x64xi8>>
+    }
+    channel.publish %wo : write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co0_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo0_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co0_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo0_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co0_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo0_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([0, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co0_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo0_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co1_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo1_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co1_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo1_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co1_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo1_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([1, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co1_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo1_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co2_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo2_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co2_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo2_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co2_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo2_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([2, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co2_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo2_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co3_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo3_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co3_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo3_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co3_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo3_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([3, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co3_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo3_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co4_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo4_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co4_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo4_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co4_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo4_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([4, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co4_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo4_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co5_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo5_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co5_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo5_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co5_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo5_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([5, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co5_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo5_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co6_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo6_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co6_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo6_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co6_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo6_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([6, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co6_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo6_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co7_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo7_0_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 3], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co7_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo7_1_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 4], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co7_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo7_2_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  pipeline.strand workers([7, 5], [1, 1], [1, 1]) {
+    %ro, %_vo = channel.acquire %co7_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %wm, %_vm = channel.reserve %mo7_3_ch : channel<tile<16x64xi32>> -> (write<tile<16x64xi32>>, view<16x64xi32>)
+    channel.copy %ro -> %wm : read<tile<16x64xi32>>, write<tile<16x64xi32>>
+  }
+  %oo_0_0 = index.constant 0 : offset
+  %oo_0_1 = index.constant 4096 : offset
+  %oo_0_2 = index.constant 8192 : offset
+  %oo_0_3 = index.constant 12288 : offset
+  %oo_1_0 = index.constant 16384 : offset
+  %oo_1_1 = index.constant 20480 : offset
+  %oo_1_2 = index.constant 24576 : offset
+  %oo_1_3 = index.constant 28672 : offset
+  %oo_2_0 = index.constant 32768 : offset
+  %oo_2_1 = index.constant 36864 : offset
+  %oo_2_2 = index.constant 40960 : offset
+  %oo_2_3 = index.constant 45056 : offset
+  %oo_3_0 = index.constant 49152 : offset
+  %oo_3_1 = index.constant 53248 : offset
+  %oo_3_2 = index.constant 57344 : offset
+  %oo_3_3 = index.constant 61440 : offset
+  %oo_4_0 = index.constant 65536 : offset
+  %oo_4_1 = index.constant 69632 : offset
+  %oo_4_2 = index.constant 73728 : offset
+  %oo_4_3 = index.constant 77824 : offset
+  %oo_5_0 = index.constant 81920 : offset
+  %oo_5_1 = index.constant 86016 : offset
+  %oo_5_2 = index.constant 90112 : offset
+  %oo_5_3 = index.constant 94208 : offset
+  %oo_6_0 = index.constant 98304 : offset
+  %oo_6_1 = index.constant 102400 : offset
+  %oo_6_2 = index.constant 106496 : offset
+  %oo_6_3 = index.constant 110592 : offset
+  %oo_7_0 = index.constant 114688 : offset
+  %oo_7_1 = index.constant 118784 : offset
+  %oo_7_2 = index.constant 122880 : offset
+  %oo_7_3 = index.constant 126976 : offset
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %ro_0_0, %vo_0_0 = channel.acquire %mo0_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_0_0 = buffer.view %out[%oo_0_0] : buffer -> view<16x64xi32>
+    %to_0_0 = kernel.async.copy %vo_0_0 to %do_0_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_0_1, %vo_0_1 = channel.acquire %mo0_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_0_1 = buffer.view %out[%oo_0_1] : buffer -> view<16x64xi32>
+    %to_0_1 = kernel.async.copy %vo_0_1 to %do_0_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_0_2, %vo_0_2 = channel.acquire %mo0_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_0_2 = buffer.view %out[%oo_0_2] : buffer -> view<16x64xi32>
+    %to_0_2 = kernel.async.copy %vo_0_2 to %do_0_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_0_3, %vo_0_3 = channel.acquire %mo0_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_0_3 = buffer.view %out[%oo_0_3] : buffer -> view<16x64xi32>
+    %to_0_3 = kernel.async.copy %vo_0_3 to %do_0_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_1_0, %vo_1_0 = channel.acquire %mo1_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_1_0 = buffer.view %out[%oo_1_0] : buffer -> view<16x64xi32>
+    %to_1_0 = kernel.async.copy %vo_1_0 to %do_1_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_1_1, %vo_1_1 = channel.acquire %mo1_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_1_1 = buffer.view %out[%oo_1_1] : buffer -> view<16x64xi32>
+    %to_1_1 = kernel.async.copy %vo_1_1 to %do_1_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_1_2, %vo_1_2 = channel.acquire %mo1_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_1_2 = buffer.view %out[%oo_1_2] : buffer -> view<16x64xi32>
+    %to_1_2 = kernel.async.copy %vo_1_2 to %do_1_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_1_3, %vo_1_3 = channel.acquire %mo1_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_1_3 = buffer.view %out[%oo_1_3] : buffer -> view<16x64xi32>
+    %to_1_3 = kernel.async.copy %vo_1_3 to %do_1_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_2_0, %vo_2_0 = channel.acquire %mo2_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_2_0 = buffer.view %out[%oo_2_0] : buffer -> view<16x64xi32>
+    %to_2_0 = kernel.async.copy %vo_2_0 to %do_2_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_2_1, %vo_2_1 = channel.acquire %mo2_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_2_1 = buffer.view %out[%oo_2_1] : buffer -> view<16x64xi32>
+    %to_2_1 = kernel.async.copy %vo_2_1 to %do_2_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_2_2, %vo_2_2 = channel.acquire %mo2_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_2_2 = buffer.view %out[%oo_2_2] : buffer -> view<16x64xi32>
+    %to_2_2 = kernel.async.copy %vo_2_2 to %do_2_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_2_3, %vo_2_3 = channel.acquire %mo2_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_2_3 = buffer.view %out[%oo_2_3] : buffer -> view<16x64xi32>
+    %to_2_3 = kernel.async.copy %vo_2_3 to %do_2_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_3_0, %vo_3_0 = channel.acquire %mo3_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_3_0 = buffer.view %out[%oo_3_0] : buffer -> view<16x64xi32>
+    %to_3_0 = kernel.async.copy %vo_3_0 to %do_3_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_3_1, %vo_3_1 = channel.acquire %mo3_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_3_1 = buffer.view %out[%oo_3_1] : buffer -> view<16x64xi32>
+    %to_3_1 = kernel.async.copy %vo_3_1 to %do_3_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_3_2, %vo_3_2 = channel.acquire %mo3_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_3_2 = buffer.view %out[%oo_3_2] : buffer -> view<16x64xi32>
+    %to_3_2 = kernel.async.copy %vo_3_2 to %do_3_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_3_3, %vo_3_3 = channel.acquire %mo3_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_3_3 = buffer.view %out[%oo_3_3] : buffer -> view<16x64xi32>
+    %to_3_3 = kernel.async.copy %vo_3_3 to %do_3_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_4_0, %vo_4_0 = channel.acquire %mo4_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_4_0 = buffer.view %out[%oo_4_0] : buffer -> view<16x64xi32>
+    %to_4_0 = kernel.async.copy %vo_4_0 to %do_4_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_4_1, %vo_4_1 = channel.acquire %mo4_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_4_1 = buffer.view %out[%oo_4_1] : buffer -> view<16x64xi32>
+    %to_4_1 = kernel.async.copy %vo_4_1 to %do_4_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_4_2, %vo_4_2 = channel.acquire %mo4_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_4_2 = buffer.view %out[%oo_4_2] : buffer -> view<16x64xi32>
+    %to_4_2 = kernel.async.copy %vo_4_2 to %do_4_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_4_3, %vo_4_3 = channel.acquire %mo4_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_4_3 = buffer.view %out[%oo_4_3] : buffer -> view<16x64xi32>
+    %to_4_3 = kernel.async.copy %vo_4_3 to %do_4_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_5_0, %vo_5_0 = channel.acquire %mo5_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_5_0 = buffer.view %out[%oo_5_0] : buffer -> view<16x64xi32>
+    %to_5_0 = kernel.async.copy %vo_5_0 to %do_5_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_5_1, %vo_5_1 = channel.acquire %mo5_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_5_1 = buffer.view %out[%oo_5_1] : buffer -> view<16x64xi32>
+    %to_5_1 = kernel.async.copy %vo_5_1 to %do_5_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_5_2, %vo_5_2 = channel.acquire %mo5_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_5_2 = buffer.view %out[%oo_5_2] : buffer -> view<16x64xi32>
+    %to_5_2 = kernel.async.copy %vo_5_2 to %do_5_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_5_3, %vo_5_3 = channel.acquire %mo5_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_5_3 = buffer.view %out[%oo_5_3] : buffer -> view<16x64xi32>
+    %to_5_3 = kernel.async.copy %vo_5_3 to %do_5_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_6_0, %vo_6_0 = channel.acquire %mo6_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_6_0 = buffer.view %out[%oo_6_0] : buffer -> view<16x64xi32>
+    %to_6_0 = kernel.async.copy %vo_6_0 to %do_6_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_6_1, %vo_6_1 = channel.acquire %mo6_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_6_1 = buffer.view %out[%oo_6_1] : buffer -> view<16x64xi32>
+    %to_6_1 = kernel.async.copy %vo_6_1 to %do_6_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_6_2, %vo_6_2 = channel.acquire %mo6_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_6_2 = buffer.view %out[%oo_6_2] : buffer -> view<16x64xi32>
+    %to_6_2 = kernel.async.copy %vo_6_2 to %do_6_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_6_3, %vo_6_3 = channel.acquire %mo6_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_6_3 = buffer.view %out[%oo_6_3] : buffer -> view<16x64xi32>
+    %to_6_3 = kernel.async.copy %vo_6_3 to %do_6_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_7_0, %vo_7_0 = channel.acquire %mo7_0_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_7_0 = buffer.view %out[%oo_7_0] : buffer -> view<16x64xi32>
+    %to_7_0 = kernel.async.copy %vo_7_0 to %do_7_0 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_7_1, %vo_7_1 = channel.acquire %mo7_1_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_7_1 = buffer.view %out[%oo_7_1] : buffer -> view<16x64xi32>
+    %to_7_1 = kernel.async.copy %vo_7_1 to %do_7_1 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_7_2, %vo_7_2 = channel.acquire %mo7_2_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_7_2 = buffer.view %out[%oo_7_2] : buffer -> view<16x64xi32>
+    %to_7_2 = kernel.async.copy %vo_7_2 to %do_7_2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ro_7_3, %vo_7_3 = channel.acquire %mo7_3_ch : channel<tile<16x64xi32>> -> (read<tile<16x64xi32>>, view<16x64xi32>)
+    %do_7_3 = buffer.view %out[%oo_7_3] : buffer -> view<16x64xi32>
+    %to_7_3 = kernel.async.copy %vo_7_3 to %do_7_3 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<16x64xi32> to view<16x64xi32> -> kernel.async.token
+    %ogrp = kernel.async.group %to_0_0, %to_0_1, %to_0_2, %to_0_3, %to_1_0, %to_1_1, %to_1_2, %to_1_3, %to_2_0, %to_2_1, %to_2_2, %to_2_3, %to_3_0, %to_3_1, %to_3_2, %to_3_3, %to_4_0, %to_4_1, %to_4_2, %to_4_3, %to_5_0, %to_5_1, %to_5_2, %to_5_3, %to_6_0, %to_6_1, %to_6_2, %to_6_3, %to_7_0, %to_7_1, %to_7_2, %to_7_3 : kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token, kernel.async.token -> kernel.async.group
+    kernel.async.wait %ogrp {newer_groups = 0} : kernel.async.group
+    channel.release %ro_0_0 : read<tile<16x64xi32>>
+    channel.release %ro_0_1 : read<tile<16x64xi32>>
+    channel.release %ro_0_2 : read<tile<16x64xi32>>
+    channel.release %ro_0_3 : read<tile<16x64xi32>>
+    channel.release %ro_1_0 : read<tile<16x64xi32>>
+    channel.release %ro_1_1 : read<tile<16x64xi32>>
+    channel.release %ro_1_2 : read<tile<16x64xi32>>
+    channel.release %ro_1_3 : read<tile<16x64xi32>>
+    channel.release %ro_2_0 : read<tile<16x64xi32>>
+    channel.release %ro_2_1 : read<tile<16x64xi32>>
+    channel.release %ro_2_2 : read<tile<16x64xi32>>
+    channel.release %ro_2_3 : read<tile<16x64xi32>>
+    channel.release %ro_3_0 : read<tile<16x64xi32>>
+    channel.release %ro_3_1 : read<tile<16x64xi32>>
+    channel.release %ro_3_2 : read<tile<16x64xi32>>
+    channel.release %ro_3_3 : read<tile<16x64xi32>>
+    channel.release %ro_4_0 : read<tile<16x64xi32>>
+    channel.release %ro_4_1 : read<tile<16x64xi32>>
+    channel.release %ro_4_2 : read<tile<16x64xi32>>
+    channel.release %ro_4_3 : read<tile<16x64xi32>>
+    channel.release %ro_5_0 : read<tile<16x64xi32>>
+    channel.release %ro_5_1 : read<tile<16x64xi32>>
+    channel.release %ro_5_2 : read<tile<16x64xi32>>
+    channel.release %ro_5_3 : read<tile<16x64xi32>>
+    channel.release %ro_6_0 : read<tile<16x64xi32>>
+    channel.release %ro_6_1 : read<tile<16x64xi32>>
+    channel.release %ro_6_2 : read<tile<16x64xi32>>
+    channel.release %ro_6_3 : read<tile<16x64xi32>>
+    channel.release %ro_7_0 : read<tile<16x64xi32>>
+    channel.release %ro_7_1 : read<tile<16x64xi32>>
+    channel.release %ro_7_2 : read<tile<16x64xi32>>
+    channel.release %ro_7_3 : read<tile<16x64xi32>>
+  }
+}

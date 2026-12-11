@@ -1,0 +1,1231 @@
+// Bundle P19: Fused DSA Q-absorb -> BF16 + Q_pe RoPE -> BF16 (0-ULP, eliminates split_q + concat_q_abs + rope_q_full!)
+amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}
+
+low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsa_batched_bf16_wmma_qabs_bf16(
+    %tid: reg<amdgpu.vgpr>,
+    %m_blk: reg<amdgpu.sgpr>,
+    %t_blk: reg<amdgpu.sgpr>,
+    %h_id: reg<amdgpu.sgpr>,
+    %a_in_base: reg<amdgpu.sgpr x2>,
+    %b_in_base: reg<amdgpu.sgpr x2>,
+    %c_in_base: reg<amdgpu.sgpr x2>,
+    %T_dim: reg<amdgpu.sgpr>,
+    %H_dim: reg<amdgpu.sgpr>,
+    %M_dim: reg<amdgpu.sgpr>,
+    %K_dim: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 24576} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_2 = s_mov_b32 2
+  %s_6 = s_mov_b32 6
+  %s_7 = s_mov_b32 7
+  %s_8 = s_mov_b32 8
+  %s_16 = s_mov_b32 16
+  %s_32 = s_mov_b32 32
+  %s_63 = s_mov_b32 63
+  %s_64 = s_mov_b32 64
+  %s_127 = s_mov_b32 127
+  %s_128 = s_mov_b32 128
+  %s_m2 = s_mov_b32 4294967294
+  %gy0 = s_add_u32 %T_dim, %s_127
+  %gy_s = s_lshr_b32 %gy0, %s_7
+  %is_h64 = s_cmp_eq_i32 %H_dim, %s_64
+  %lin_yz0 = s_mul_i32 %h_id, %gy_s
+  %lin_yz = s_add_u32 %lin_yz0, %t_blk
+  %h_sw = s_and_b32 %lin_yz, %s_63
+  %t_sw = s_lshr_b32 %lin_yz, %s_6
+  %m_eff = copy %m_blk : reg<amdgpu.sgpr> -> reg<amdgpu.sgpr>
+  %t_eff = s_cselect_b32 %t_sw, %t_blk, %is_h64
+  %h_eff = s_cselect_b32 %h_sw, %h_id, %is_h64
+  %wg_m = s_lshl_b32 %m_eff, %s_6
+  %wg_t = s_lshl_b32 %t_eff, %s_7
+  %ok_t = s_cmp_lt_u32 %wg_t, %T_dim
+  low.cond_br %ok_t, ^chk_m, ^ret : reg<amdgpu.scc>
+^chk_m:
+  %ok_m = s_cmp_lt_u32 %wg_m, %M_dim
+  low.cond_br %ok_m, ^go, ^ret : reg<amdgpu.scc>
+^go:
+  %K_b = s_lshl_b32 %K_dim, %s_1
+  %s_512_a = s_mov_b32 512
+  %s_1152_c = s_mov_b32 1152
+  %a_row_b = s_mul_i32 %H_dim, %s_512_a
+  %b_row_b = copy %K_b : reg<amdgpu.sgpr> -> reg<amdgpu.sgpr>
+  %c_row_b = s_mul_i32 %H_dim, %s_1152_c
+  %b_h_str = s_mul_i32 %M_dim, %K_b
+  %ah_blo = slice %a_in_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ah_bhi = slice %a_in_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ah_olo = s_mul_i32 %h_eff, %s_512_a
+  %ah_ohi = s_mul_hi_u32 %h_eff, %s_512_a
+  %ah_nlo, %ah_c0 = s_add_co_u32 %ah_blo, %ah_olo
+  %ah_nhi, %ah_c1 = s_addc_u32 %ah_bhi, %ah_ohi, %ah_c0
+  %a_base = concat(%ah_nlo, %ah_nhi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %bh_blo = slice %b_in_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %bh_bhi = slice %b_in_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %bh_olo = s_mul_i32 %h_eff, %b_h_str
+  %bh_ohi = s_mul_hi_u32 %h_eff, %b_h_str
+  %bh_nlo, %bh_c0 = s_add_co_u32 %bh_blo, %bh_olo
+  %bh_nhi, %bh_c1 = s_addc_u32 %bh_bhi, %bh_ohi, %bh_c0
+  %b_base = concat(%bh_nlo, %bh_nhi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %ch_blo = slice %c_in_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ch_bhi = slice %c_in_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ch_olo = s_mul_i32 %h_eff, %s_1152_c
+  %ch_ohi = s_mul_hi_u32 %h_eff, %s_1152_c
+  %ch_nlo, %ch_c0 = s_add_co_u32 %ch_blo, %ch_olo
+  %ch_nhi, %ch_c1 = s_addc_u32 %ch_bhi, %ch_ohi, %ch_c0
+  %c_base = concat(%ch_nlo, %ch_nhi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %t_rem_s = s_sub_u32 %T_dim, %wg_t
+  %t_rem_m1_s = s_sub_u32 %t_rem_s, %s_1
+  %m_rem_s = s_sub_u32 %M_dim, %wg_m
+  %m_rem_m1_s = s_sub_u32 %m_rem_s, %s_1
+  %at_blo = slice %a_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %at_bhi = slice %a_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %at_olo = s_mul_i32 %wg_t, %a_row_b
+  %at_ohi = s_mul_hi_u32 %wg_t, %a_row_b
+  %at_nlo, %at_c0 = s_add_co_u32 %at_blo, %at_olo
+  %at_nhi, %at_c1 = s_addc_u32 %at_bhi, %at_ohi, %at_c0
+  %a_wg_base = concat(%at_nlo, %at_nhi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %bm_blo = slice %b_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %bm_bhi = slice %b_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %bm_olo = s_mul_i32 %wg_m, %b_row_b
+  %bm_ohi = s_mul_hi_u32 %wg_m, %b_row_b
+  %bm_nlo, %bm_c0 = s_add_co_u32 %bm_blo, %bm_olo
+  %bm_nhi, %bm_c1 = s_addc_u32 %bm_bhi, %bm_ohi, %bm_c0
+  %b_wg_base = concat(%bm_nlo, %bm_nhi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %ct_blo = slice %c_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ct_bhi = slice %c_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ct_olo = s_mul_i32 %wg_t, %c_row_b
+  %ct_ohi = s_mul_hi_u32 %wg_t, %c_row_b
+  %ct_nlo, %ct_c0 = s_add_co_u32 %ct_blo, %ct_olo
+  %ct_nhi, %ct_c1 = s_addc_u32 %ct_bhi, %ct_ohi, %ct_c0
+  %c_wg_base = concat(%ct_nlo, %ct_nhi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %wt_s = s_lshr_b32 %w_s, %s_1
+  %wm_s = s_and_b32 %w_s, %s_1
+  %lane = v_and_b32_src0_inline %tid, 31
+  %l16 = v_and_b32_src0_inline %lane, 15
+  %l7 = v_and_b32_src0_inline %lane, 7
+  %hrow = v_lshrrev_b32_src0_inline %lane, 4
+  %r_sub = v_lshrrev_b32_src0_inline %tid, 3
+  %c8 = v_and_b32_src0_inline %tid, 7
+  %c8_x8 = v_lshlrev_b32_src0_inline %c8, 3
+  %zero_v = v_mov_b32 0
+  %t_rm1_v = v_mov_b32_copy %t_rem_m1_s
+  %m_rm1_v = v_mov_b32_copy %m_rem_m1_s
+  %a_rb_v = v_mov_b32_copy %a_row_b
+  %b_rb_v = v_mov_b32_copy %b_row_b
+  %rp_0 = v_mov_b32_copy %r_sub
+  %ar_cl_0 = v_min_u32 %rp_0, %t_rm1_v
+  %a_roff_0 = v_mul_lo_u32 %ar_cl_0, %a_rb_v
+  %br_cl_0 = v_min_u32 %rp_0, %m_rm1_v
+  %b_roff_0 = v_mul_lo_u32 %br_cl_0, %b_rb_v
+  %cp_1 = v_mov_b32 32
+  %rp_1 = v_add_u32 %r_sub, %cp_1
+  %ar_cl_1 = v_min_u32 %rp_1, %t_rm1_v
+  %a_roff_1 = v_mul_lo_u32 %ar_cl_1, %a_rb_v
+  %br_cl_1 = v_min_u32 %rp_1, %m_rm1_v
+  %b_roff_1 = v_mul_lo_u32 %br_cl_1, %b_rb_v
+  %cp_2 = v_mov_b32 64
+  %rp_2 = v_add_u32 %r_sub, %cp_2
+  %ar_cl_2 = v_min_u32 %rp_2, %t_rm1_v
+  %a_roff_2 = v_mul_lo_u32 %ar_cl_2, %a_rb_v
+  %cp_3 = v_mov_b32 96
+  %rp_3 = v_add_u32 %r_sub, %cp_3
+  %ar_cl_3 = v_min_u32 %rp_3, %t_rm1_v
+  %a_roff_3 = v_mul_lo_u32 %ar_cl_3, %a_rb_v
+  %rs_7 = v_and_b32_src0_inline %r_sub, 7
+  %c_sw_w = v_xor_b32 %c8, %rs_7
+  %rs_x128 = v_lshlrev_b32_src0_inline %r_sub, 7
+  %csw_x16 = v_lshlrev_b32_src0_inline %c_sw_w, 4
+  %lw0 = v_add_u32 %lds_base, %rs_x128
+  %lds_wr_base = v_add_u32 %lw0, %csw_x16
+  %s_4096 = s_mov_b32 4096
+  %wt_x4096 = s_mul_i32 %wt_s, %s_4096
+  %wm_x4096 = s_mul_i32 %wm_s, %s_4096
+  %wt_v = v_mov_b32_copy %wt_x4096
+  %wm_v = v_mov_b32_copy %wm_x4096
+  %l16_x128 = v_lshlrev_b32_src0_inline %l16, 7
+  %ar0 = v_add_u32 %lds_base, %wt_v
+  %a_rd_row = v_add_u32 %ar0, %l16_x128
+  %br0 = v_add_u32 %lds_base, %wm_v
+  %b_rd_row = v_add_u32 %br0, %l16_x128
+  %sw_0 = v_lshlrev_b32_src0_inline %l7, 4
+  %cc_1 = v_mov_b32 1
+  %sx_1 = v_xor_b32 %l7, %cc_1
+  %sw_1 = v_lshlrev_b32_src0_inline %sx_1, 4
+  %cc_2 = v_mov_b32 2
+  %sx_2 = v_xor_b32 %l7, %cc_2
+  %sw_2 = v_lshlrev_b32_src0_inline %sx_2, 4
+  %cc_3 = v_mov_b32 3
+  %sx_3 = v_xor_b32 %l7, %cc_3
+  %sw_3 = v_lshlrev_b32_src0_inline %sx_3, 4
+  %cc_4 = v_mov_b32 4
+  %sx_4 = v_xor_b32 %l7, %cc_4
+  %sw_4 = v_lshlrev_b32_src0_inline %sx_4, 4
+  %cc_5 = v_mov_b32 5
+  %sx_5 = v_xor_b32 %l7, %cc_5
+  %sw_5 = v_lshlrev_b32_src0_inline %sx_5, 4
+  %cc_6 = v_mov_b32 6
+  %sx_6 = v_xor_b32 %l7, %cc_6
+  %sw_6 = v_lshlrev_b32_src0_inline %sx_6, 4
+  %cc_7 = v_mov_b32 7
+  %sx_7 = v_xor_b32 %l7, %cc_7
+  %sw_7 = v_lshlrev_b32_src0_inline %sx_7, 4
+  %K_dim_v = v_mov_b32_copy %K_dim
+  %K_m8_s = s_sub_u32 %K_dim, %s_8
+  %K_m8_v = v_mov_b32_copy %K_m8_s
+  %pro_k0v = v_mov_b32_copy %s_0
+  %pro_col = v_add_u32 %pro_k0v, %c8_x8
+  %pro_kok = v_cmp_lt_u32 %pro_col, %K_dim_v
+  %pro_ccl = v_min_u32 %pro_col, %K_m8_v
+  %pro_cb = v_lshlrev_b32_src0_inline %pro_ccl, 1
+  %pro_aa_0 = v_add_u32 %a_roff_0, %pro_cb
+  %pro_aa_1 = v_add_u32 %a_roff_1, %pro_cb
+  %pro_aa_2 = v_add_u32 %a_roff_2, %pro_cb
+  %pro_aa_3 = v_add_u32 %a_roff_3, %pro_cb
+  %pro_ba_0 = v_add_u32 %b_roff_0, %pro_cb
+  %pro_ba_1 = v_add_u32 %b_roff_1, %pro_cb
+  low.schedule.phase
+  %pro_aq_0 = global_load_b128_saddr %pro_aa_0, %a_wg_base
+  %pro_aq_1 = global_load_b128_saddr %pro_aa_1, %a_wg_base
+  %pro_aq_2 = global_load_b128_saddr %pro_aa_2, %a_wg_base
+  %pro_aq_3 = global_load_b128_saddr %pro_aa_3, %a_wg_base
+  %pro_bq_0 = global_load_b128_saddr %pro_ba_0, %b_wg_base
+  %pro_bq_1 = global_load_b128_saddr %pro_ba_1, %b_wg_base
+  low.schedule.phase
+  %pro_aw_0_0 = slice %pro_aq_0[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_0_0 = v_cndmask_b32 %zero_v, %pro_aw_0_0, %pro_kok
+  %pro_aw_0_1 = slice %pro_aq_0[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_0_1 = v_cndmask_b32 %zero_v, %pro_aw_0_1, %pro_kok
+  %pro_aw_0_2 = slice %pro_aq_0[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_0_2 = v_cndmask_b32 %zero_v, %pro_aw_0_2, %pro_kok
+  %pro_aw_0_3 = slice %pro_aq_0[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_0_3 = v_cndmask_b32 %zero_v, %pro_aw_0_3, %pro_kok
+  %pro_af_0 = concat(%pro_am_0_0, %pro_am_0_1, %pro_am_0_2, %pro_am_0_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pro_af_0
+  %pro_aw_1_0 = slice %pro_aq_1[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_1_0 = v_cndmask_b32 %zero_v, %pro_aw_1_0, %pro_kok
+  %pro_aw_1_1 = slice %pro_aq_1[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_1_1 = v_cndmask_b32 %zero_v, %pro_aw_1_1, %pro_kok
+  %pro_aw_1_2 = slice %pro_aq_1[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_1_2 = v_cndmask_b32 %zero_v, %pro_aw_1_2, %pro_kok
+  %pro_aw_1_3 = slice %pro_aq_1[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_1_3 = v_cndmask_b32 %zero_v, %pro_aw_1_3, %pro_kok
+  %pro_af_1 = concat(%pro_am_1_0, %pro_am_1_1, %pro_am_1_2, %pro_am_1_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pro_af_1 {offset = 4096}
+  %pro_aw_2_0 = slice %pro_aq_2[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_2_0 = v_cndmask_b32 %zero_v, %pro_aw_2_0, %pro_kok
+  %pro_aw_2_1 = slice %pro_aq_2[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_2_1 = v_cndmask_b32 %zero_v, %pro_aw_2_1, %pro_kok
+  %pro_aw_2_2 = slice %pro_aq_2[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_2_2 = v_cndmask_b32 %zero_v, %pro_aw_2_2, %pro_kok
+  %pro_aw_2_3 = slice %pro_aq_2[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_2_3 = v_cndmask_b32 %zero_v, %pro_aw_2_3, %pro_kok
+  %pro_af_2 = concat(%pro_am_2_0, %pro_am_2_1, %pro_am_2_2, %pro_am_2_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pro_af_2 {offset = 8192}
+  %pro_aw_3_0 = slice %pro_aq_3[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_3_0 = v_cndmask_b32 %zero_v, %pro_aw_3_0, %pro_kok
+  %pro_aw_3_1 = slice %pro_aq_3[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_3_1 = v_cndmask_b32 %zero_v, %pro_aw_3_1, %pro_kok
+  %pro_aw_3_2 = slice %pro_aq_3[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_3_2 = v_cndmask_b32 %zero_v, %pro_aw_3_2, %pro_kok
+  %pro_aw_3_3 = slice %pro_aq_3[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pro_am_3_3 = v_cndmask_b32 %zero_v, %pro_aw_3_3, %pro_kok
+  %pro_af_3 = concat(%pro_am_3_0, %pro_am_3_1, %pro_am_3_2, %pro_am_3_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pro_af_3 {offset = 12288}
+  ds_write_b128 %lds_wr_base, %pro_bq_0 {offset = 16384}
+  ds_write_b128 %lds_wr_base, %pro_bq_1 {offset = 20480}
+  s_barrier
+  %z8 = concat(%zero_v, %zero_v, %zero_v, %zero_v, %zero_v, %zero_v, %zero_v, %zero_v) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  low.br ^kl(%s_0: reg<amdgpu.sgpr>, %z8: reg<amdgpu.vgpr x8>, %z8: reg<amdgpu.vgpr x8>, %z8: reg<amdgpu.vgpr x8>, %z8: reg<amdgpu.vgpr x8>)
+^kl(%k0: reg<amdgpu.sgpr>, %cl_0: reg<amdgpu.vgpr x8>, %cl_1: reg<amdgpu.vgpr x8>, %cl_2: reg<amdgpu.vgpr x8>, %cl_3: reg<amdgpu.vgpr x8>):
+  %kn = s_add_u32 %k0, %s_64
+  %hm = s_cmp_lt_u32 %kn, %K_dim
+  low.cond_br %hm, ^kb, ^ke : reg<amdgpu.scc>
+^kb:
+  %pf_k0v = v_mov_b32_copy %kn
+  %pf_col = v_add_u32 %pf_k0v, %c8_x8
+  %pf_kok = v_cmp_lt_u32 %pf_col, %K_dim_v
+  %pf_ccl = v_min_u32 %pf_col, %K_m8_v
+  %pf_cb = v_lshlrev_b32_src0_inline %pf_ccl, 1
+  %pf_aa_0 = v_add_u32 %a_roff_0, %pf_cb
+  %pf_aa_1 = v_add_u32 %a_roff_1, %pf_cb
+  %pf_aa_2 = v_add_u32 %a_roff_2, %pf_cb
+  %pf_aa_3 = v_add_u32 %a_roff_3, %pf_cb
+  %pf_ba_0 = v_add_u32 %b_roff_0, %pf_cb
+  %pf_ba_1 = v_add_u32 %b_roff_1, %pf_cb
+  low.schedule.phase
+  %pf_aq_0 = global_load_b128_saddr %pf_aa_0, %a_wg_base
+  %pf_aq_1 = global_load_b128_saddr %pf_aa_1, %a_wg_base
+  %pf_aq_2 = global_load_b128_saddr %pf_aa_2, %a_wg_base
+  %pf_aq_3 = global_load_b128_saddr %pf_aa_3, %a_wg_base
+  %pf_bq_0 = global_load_b128_saddr %pf_ba_0, %b_wg_base
+  %pf_bq_1 = global_load_b128_saddr %pf_ba_1, %b_wg_base
+  low.schedule.phase
+  %wm_k0_ard0 = v_add_u32 %a_rd_row, %sw_0
+  %wm_k0_ard1 = v_add_u32 %a_rd_row, %sw_1
+  %wm_k0_brd0 = v_add_u32 %b_rd_row, %sw_0
+  %wm_k0_brd1 = v_add_u32 %b_rd_row, %sw_1
+  %wm_k0_a00 = ds_read_b128 %wm_k0_ard0
+  %wm_k0_a01 = ds_read_b128 %wm_k0_ard1
+  %wm_k0_a10 = ds_read_b128 %wm_k0_ard0 {offset = 2048}
+  %wm_k0_a11 = ds_read_b128 %wm_k0_ard1 {offset = 2048}
+  %wm_k0_b00 = ds_read_b128 %wm_k0_brd0 {offset = 16384}
+  %wm_k0_b01 = ds_read_b128 %wm_k0_brd1 {offset = 16384}
+  %wm_k0_A0 = concat(%wm_k0_a00, %wm_k0_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k0_A1 = concat(%wm_k0_a10, %wm_k0_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k0_B0 = concat(%wm_k0_b00, %wm_k0_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k0_c00i = copy %cl_0 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k0_c00o = v_wmma_f32_16x16x16_bf16 %wm_k0_A0, %wm_k0_B0, %wm_k0_c00i
+  %wm_k0_c10i = copy %cl_2 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k0_c10o = v_wmma_f32_16x16x16_bf16 %wm_k0_A1, %wm_k0_B0, %wm_k0_c10i
+  %wm_k0_b10 = ds_read_b128 %wm_k0_brd0 {offset = 18432}
+  %wm_k0_b11 = ds_read_b128 %wm_k0_brd1 {offset = 18432}
+  %wm_k0_B1 = concat(%wm_k0_b10, %wm_k0_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k0_c01i = copy %cl_1 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k0_c01o = v_wmma_f32_16x16x16_bf16 %wm_k0_A0, %wm_k0_B1, %wm_k0_c01i
+  %wm_k0_c11i = copy %cl_3 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k0_c11o = v_wmma_f32_16x16x16_bf16 %wm_k0_A1, %wm_k0_B1, %wm_k0_c11i
+  low.schedule.phase
+  %wm_k1_ard0 = v_add_u32 %a_rd_row, %sw_2
+  %wm_k1_ard1 = v_add_u32 %a_rd_row, %sw_3
+  %wm_k1_brd0 = v_add_u32 %b_rd_row, %sw_2
+  %wm_k1_brd1 = v_add_u32 %b_rd_row, %sw_3
+  %wm_k1_a00 = ds_read_b128 %wm_k1_ard0
+  %wm_k1_a01 = ds_read_b128 %wm_k1_ard1
+  %wm_k1_a10 = ds_read_b128 %wm_k1_ard0 {offset = 2048}
+  %wm_k1_a11 = ds_read_b128 %wm_k1_ard1 {offset = 2048}
+  %wm_k1_b00 = ds_read_b128 %wm_k1_brd0 {offset = 16384}
+  %wm_k1_b01 = ds_read_b128 %wm_k1_brd1 {offset = 16384}
+  %wm_k1_A0 = concat(%wm_k1_a00, %wm_k1_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k1_A1 = concat(%wm_k1_a10, %wm_k1_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k1_B0 = concat(%wm_k1_b00, %wm_k1_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k1_c00i = copy %wm_k0_c00o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k1_c00o = v_wmma_f32_16x16x16_bf16 %wm_k1_A0, %wm_k1_B0, %wm_k1_c00i
+  %wm_k1_c10i = copy %wm_k0_c10o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k1_c10o = v_wmma_f32_16x16x16_bf16 %wm_k1_A1, %wm_k1_B0, %wm_k1_c10i
+  %wm_k1_b10 = ds_read_b128 %wm_k1_brd0 {offset = 18432}
+  %wm_k1_b11 = ds_read_b128 %wm_k1_brd1 {offset = 18432}
+  %wm_k1_B1 = concat(%wm_k1_b10, %wm_k1_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k1_c01i = copy %wm_k0_c01o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k1_c01o = v_wmma_f32_16x16x16_bf16 %wm_k1_A0, %wm_k1_B1, %wm_k1_c01i
+  %wm_k1_c11i = copy %wm_k0_c11o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k1_c11o = v_wmma_f32_16x16x16_bf16 %wm_k1_A1, %wm_k1_B1, %wm_k1_c11i
+  low.schedule.phase
+  %wm_k2_ard0 = v_add_u32 %a_rd_row, %sw_4
+  %wm_k2_ard1 = v_add_u32 %a_rd_row, %sw_5
+  %wm_k2_brd0 = v_add_u32 %b_rd_row, %sw_4
+  %wm_k2_brd1 = v_add_u32 %b_rd_row, %sw_5
+  %wm_k2_a00 = ds_read_b128 %wm_k2_ard0
+  %wm_k2_a01 = ds_read_b128 %wm_k2_ard1
+  %wm_k2_a10 = ds_read_b128 %wm_k2_ard0 {offset = 2048}
+  %wm_k2_a11 = ds_read_b128 %wm_k2_ard1 {offset = 2048}
+  %wm_k2_b00 = ds_read_b128 %wm_k2_brd0 {offset = 16384}
+  %wm_k2_b01 = ds_read_b128 %wm_k2_brd1 {offset = 16384}
+  %wm_k2_A0 = concat(%wm_k2_a00, %wm_k2_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k2_A1 = concat(%wm_k2_a10, %wm_k2_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k2_B0 = concat(%wm_k2_b00, %wm_k2_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k2_c00i = copy %wm_k1_c00o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k2_c00o = v_wmma_f32_16x16x16_bf16 %wm_k2_A0, %wm_k2_B0, %wm_k2_c00i
+  %wm_k2_c10i = copy %wm_k1_c10o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k2_c10o = v_wmma_f32_16x16x16_bf16 %wm_k2_A1, %wm_k2_B0, %wm_k2_c10i
+  %wm_k2_b10 = ds_read_b128 %wm_k2_brd0 {offset = 18432}
+  %wm_k2_b11 = ds_read_b128 %wm_k2_brd1 {offset = 18432}
+  %wm_k2_B1 = concat(%wm_k2_b10, %wm_k2_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k2_c01i = copy %wm_k1_c01o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k2_c01o = v_wmma_f32_16x16x16_bf16 %wm_k2_A0, %wm_k2_B1, %wm_k2_c01i
+  %wm_k2_c11i = copy %wm_k1_c11o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k2_c11o = v_wmma_f32_16x16x16_bf16 %wm_k2_A1, %wm_k2_B1, %wm_k2_c11i
+  low.schedule.phase
+  %wm_k3_ard0 = v_add_u32 %a_rd_row, %sw_6
+  %wm_k3_ard1 = v_add_u32 %a_rd_row, %sw_7
+  %wm_k3_brd0 = v_add_u32 %b_rd_row, %sw_6
+  %wm_k3_brd1 = v_add_u32 %b_rd_row, %sw_7
+  %wm_k3_a00 = ds_read_b128 %wm_k3_ard0
+  %wm_k3_a01 = ds_read_b128 %wm_k3_ard1
+  %wm_k3_a10 = ds_read_b128 %wm_k3_ard0 {offset = 2048}
+  %wm_k3_a11 = ds_read_b128 %wm_k3_ard1 {offset = 2048}
+  %wm_k3_b00 = ds_read_b128 %wm_k3_brd0 {offset = 16384}
+  %wm_k3_b01 = ds_read_b128 %wm_k3_brd1 {offset = 16384}
+  %wm_k3_A0 = concat(%wm_k3_a00, %wm_k3_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k3_A1 = concat(%wm_k3_a10, %wm_k3_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k3_B0 = concat(%wm_k3_b00, %wm_k3_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k3_c00i = copy %wm_k2_c00o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k3_c00o = v_wmma_f32_16x16x16_bf16 %wm_k3_A0, %wm_k3_B0, %wm_k3_c00i
+  %wm_k3_c10i = copy %wm_k2_c10o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k3_c10o = v_wmma_f32_16x16x16_bf16 %wm_k3_A1, %wm_k3_B0, %wm_k3_c10i
+  %wm_k3_b10 = ds_read_b128 %wm_k3_brd0 {offset = 18432}
+  %wm_k3_b11 = ds_read_b128 %wm_k3_brd1 {offset = 18432}
+  %wm_k3_B1 = concat(%wm_k3_b10, %wm_k3_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %wm_k3_c01i = copy %wm_k2_c01o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k3_c01o = v_wmma_f32_16x16x16_bf16 %wm_k3_A0, %wm_k3_B1, %wm_k3_c01i
+  %wm_k3_c11i = copy %wm_k2_c11o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %wm_k3_c11o = v_wmma_f32_16x16x16_bf16 %wm_k3_A1, %wm_k3_B1, %wm_k3_c11i
+  s_barrier
+  %pf_aw_0_0 = slice %pf_aq_0[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_0_0 = v_cndmask_b32 %zero_v, %pf_aw_0_0, %pf_kok
+  %pf_aw_0_1 = slice %pf_aq_0[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_0_1 = v_cndmask_b32 %zero_v, %pf_aw_0_1, %pf_kok
+  %pf_aw_0_2 = slice %pf_aq_0[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_0_2 = v_cndmask_b32 %zero_v, %pf_aw_0_2, %pf_kok
+  %pf_aw_0_3 = slice %pf_aq_0[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_0_3 = v_cndmask_b32 %zero_v, %pf_aw_0_3, %pf_kok
+  %pf_af_0 = concat(%pf_am_0_0, %pf_am_0_1, %pf_am_0_2, %pf_am_0_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pf_af_0
+  %pf_aw_1_0 = slice %pf_aq_1[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_1_0 = v_cndmask_b32 %zero_v, %pf_aw_1_0, %pf_kok
+  %pf_aw_1_1 = slice %pf_aq_1[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_1_1 = v_cndmask_b32 %zero_v, %pf_aw_1_1, %pf_kok
+  %pf_aw_1_2 = slice %pf_aq_1[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_1_2 = v_cndmask_b32 %zero_v, %pf_aw_1_2, %pf_kok
+  %pf_aw_1_3 = slice %pf_aq_1[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_1_3 = v_cndmask_b32 %zero_v, %pf_aw_1_3, %pf_kok
+  %pf_af_1 = concat(%pf_am_1_0, %pf_am_1_1, %pf_am_1_2, %pf_am_1_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pf_af_1 {offset = 4096}
+  %pf_aw_2_0 = slice %pf_aq_2[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_2_0 = v_cndmask_b32 %zero_v, %pf_aw_2_0, %pf_kok
+  %pf_aw_2_1 = slice %pf_aq_2[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_2_1 = v_cndmask_b32 %zero_v, %pf_aw_2_1, %pf_kok
+  %pf_aw_2_2 = slice %pf_aq_2[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_2_2 = v_cndmask_b32 %zero_v, %pf_aw_2_2, %pf_kok
+  %pf_aw_2_3 = slice %pf_aq_2[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_2_3 = v_cndmask_b32 %zero_v, %pf_aw_2_3, %pf_kok
+  %pf_af_2 = concat(%pf_am_2_0, %pf_am_2_1, %pf_am_2_2, %pf_am_2_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pf_af_2 {offset = 8192}
+  %pf_aw_3_0 = slice %pf_aq_3[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_3_0 = v_cndmask_b32 %zero_v, %pf_aw_3_0, %pf_kok
+  %pf_aw_3_1 = slice %pf_aq_3[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_3_1 = v_cndmask_b32 %zero_v, %pf_aw_3_1, %pf_kok
+  %pf_aw_3_2 = slice %pf_aq_3[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_3_2 = v_cndmask_b32 %zero_v, %pf_aw_3_2, %pf_kok
+  %pf_aw_3_3 = slice %pf_aq_3[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %pf_am_3_3 = v_cndmask_b32 %zero_v, %pf_aw_3_3, %pf_kok
+  %pf_af_3 = concat(%pf_am_3_0, %pf_am_3_1, %pf_am_3_2, %pf_am_3_3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  ds_write_b128 %lds_wr_base, %pf_af_3 {offset = 12288}
+  ds_write_b128 %lds_wr_base, %pf_bq_0 {offset = 16384}
+  ds_write_b128 %lds_wr_base, %pf_bq_1 {offset = 20480}
+  s_barrier
+  low.br ^kl(%kn: reg<amdgpu.sgpr>, %wm_k3_c00o: reg<amdgpu.vgpr x8>, %wm_k3_c01o: reg<amdgpu.vgpr x8>, %wm_k3_c10o: reg<amdgpu.vgpr x8>, %wm_k3_c11o: reg<amdgpu.vgpr x8>)
+^ke:
+  %we_k0_ard0 = v_add_u32 %a_rd_row, %sw_0
+  %we_k0_ard1 = v_add_u32 %a_rd_row, %sw_1
+  %we_k0_brd0 = v_add_u32 %b_rd_row, %sw_0
+  %we_k0_brd1 = v_add_u32 %b_rd_row, %sw_1
+  %we_k0_a00 = ds_read_b128 %we_k0_ard0
+  %we_k0_a01 = ds_read_b128 %we_k0_ard1
+  %we_k0_a10 = ds_read_b128 %we_k0_ard0 {offset = 2048}
+  %we_k0_a11 = ds_read_b128 %we_k0_ard1 {offset = 2048}
+  %we_k0_b00 = ds_read_b128 %we_k0_brd0 {offset = 16384}
+  %we_k0_b01 = ds_read_b128 %we_k0_brd1 {offset = 16384}
+  %we_k0_A0 = concat(%we_k0_a00, %we_k0_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k0_A1 = concat(%we_k0_a10, %we_k0_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k0_B0 = concat(%we_k0_b00, %we_k0_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k0_c00i = copy %cl_0 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k0_c00o = v_wmma_f32_16x16x16_bf16 %we_k0_A0, %we_k0_B0, %we_k0_c00i
+  %we_k0_c10i = copy %cl_2 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k0_c10o = v_wmma_f32_16x16x16_bf16 %we_k0_A1, %we_k0_B0, %we_k0_c10i
+  %we_k0_b10 = ds_read_b128 %we_k0_brd0 {offset = 18432}
+  %we_k0_b11 = ds_read_b128 %we_k0_brd1 {offset = 18432}
+  %we_k0_B1 = concat(%we_k0_b10, %we_k0_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k0_c01i = copy %cl_1 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k0_c01o = v_wmma_f32_16x16x16_bf16 %we_k0_A0, %we_k0_B1, %we_k0_c01i
+  %we_k0_c11i = copy %cl_3 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k0_c11o = v_wmma_f32_16x16x16_bf16 %we_k0_A1, %we_k0_B1, %we_k0_c11i
+  low.schedule.phase
+  %we_k1_ard0 = v_add_u32 %a_rd_row, %sw_2
+  %we_k1_ard1 = v_add_u32 %a_rd_row, %sw_3
+  %we_k1_brd0 = v_add_u32 %b_rd_row, %sw_2
+  %we_k1_brd1 = v_add_u32 %b_rd_row, %sw_3
+  %we_k1_a00 = ds_read_b128 %we_k1_ard0
+  %we_k1_a01 = ds_read_b128 %we_k1_ard1
+  %we_k1_a10 = ds_read_b128 %we_k1_ard0 {offset = 2048}
+  %we_k1_a11 = ds_read_b128 %we_k1_ard1 {offset = 2048}
+  %we_k1_b00 = ds_read_b128 %we_k1_brd0 {offset = 16384}
+  %we_k1_b01 = ds_read_b128 %we_k1_brd1 {offset = 16384}
+  %we_k1_A0 = concat(%we_k1_a00, %we_k1_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k1_A1 = concat(%we_k1_a10, %we_k1_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k1_B0 = concat(%we_k1_b00, %we_k1_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k1_c00i = copy %we_k0_c00o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k1_c00o = v_wmma_f32_16x16x16_bf16 %we_k1_A0, %we_k1_B0, %we_k1_c00i
+  %we_k1_c10i = copy %we_k0_c10o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k1_c10o = v_wmma_f32_16x16x16_bf16 %we_k1_A1, %we_k1_B0, %we_k1_c10i
+  %we_k1_b10 = ds_read_b128 %we_k1_brd0 {offset = 18432}
+  %we_k1_b11 = ds_read_b128 %we_k1_brd1 {offset = 18432}
+  %we_k1_B1 = concat(%we_k1_b10, %we_k1_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k1_c01i = copy %we_k0_c01o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k1_c01o = v_wmma_f32_16x16x16_bf16 %we_k1_A0, %we_k1_B1, %we_k1_c01i
+  %we_k1_c11i = copy %we_k0_c11o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k1_c11o = v_wmma_f32_16x16x16_bf16 %we_k1_A1, %we_k1_B1, %we_k1_c11i
+  low.schedule.phase
+  %we_k2_ard0 = v_add_u32 %a_rd_row, %sw_4
+  %we_k2_ard1 = v_add_u32 %a_rd_row, %sw_5
+  %we_k2_brd0 = v_add_u32 %b_rd_row, %sw_4
+  %we_k2_brd1 = v_add_u32 %b_rd_row, %sw_5
+  %we_k2_a00 = ds_read_b128 %we_k2_ard0
+  %we_k2_a01 = ds_read_b128 %we_k2_ard1
+  %we_k2_a10 = ds_read_b128 %we_k2_ard0 {offset = 2048}
+  %we_k2_a11 = ds_read_b128 %we_k2_ard1 {offset = 2048}
+  %we_k2_b00 = ds_read_b128 %we_k2_brd0 {offset = 16384}
+  %we_k2_b01 = ds_read_b128 %we_k2_brd1 {offset = 16384}
+  %we_k2_A0 = concat(%we_k2_a00, %we_k2_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k2_A1 = concat(%we_k2_a10, %we_k2_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k2_B0 = concat(%we_k2_b00, %we_k2_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k2_c00i = copy %we_k1_c00o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k2_c00o = v_wmma_f32_16x16x16_bf16 %we_k2_A0, %we_k2_B0, %we_k2_c00i
+  %we_k2_c10i = copy %we_k1_c10o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k2_c10o = v_wmma_f32_16x16x16_bf16 %we_k2_A1, %we_k2_B0, %we_k2_c10i
+  %we_k2_b10 = ds_read_b128 %we_k2_brd0 {offset = 18432}
+  %we_k2_b11 = ds_read_b128 %we_k2_brd1 {offset = 18432}
+  %we_k2_B1 = concat(%we_k2_b10, %we_k2_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k2_c01i = copy %we_k1_c01o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k2_c01o = v_wmma_f32_16x16x16_bf16 %we_k2_A0, %we_k2_B1, %we_k2_c01i
+  %we_k2_c11i = copy %we_k1_c11o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k2_c11o = v_wmma_f32_16x16x16_bf16 %we_k2_A1, %we_k2_B1, %we_k2_c11i
+  low.schedule.phase
+  %we_k3_ard0 = v_add_u32 %a_rd_row, %sw_6
+  %we_k3_ard1 = v_add_u32 %a_rd_row, %sw_7
+  %we_k3_brd0 = v_add_u32 %b_rd_row, %sw_6
+  %we_k3_brd1 = v_add_u32 %b_rd_row, %sw_7
+  %we_k3_a00 = ds_read_b128 %we_k3_ard0
+  %we_k3_a01 = ds_read_b128 %we_k3_ard1
+  %we_k3_a10 = ds_read_b128 %we_k3_ard0 {offset = 2048}
+  %we_k3_a11 = ds_read_b128 %we_k3_ard1 {offset = 2048}
+  %we_k3_b00 = ds_read_b128 %we_k3_brd0 {offset = 16384}
+  %we_k3_b01 = ds_read_b128 %we_k3_brd1 {offset = 16384}
+  %we_k3_A0 = concat(%we_k3_a00, %we_k3_a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k3_A1 = concat(%we_k3_a10, %we_k3_a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k3_B0 = concat(%we_k3_b00, %we_k3_b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k3_c00i = copy %we_k2_c00o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k3_c00o = v_wmma_f32_16x16x16_bf16 %we_k3_A0, %we_k3_B0, %we_k3_c00i
+  %we_k3_c10i = copy %we_k2_c10o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k3_c10o = v_wmma_f32_16x16x16_bf16 %we_k3_A1, %we_k3_B0, %we_k3_c10i
+  %we_k3_b10 = ds_read_b128 %we_k3_brd0 {offset = 18432}
+  %we_k3_b11 = ds_read_b128 %we_k3_brd1 {offset = 18432}
+  %we_k3_B1 = concat(%we_k3_b10, %we_k3_b11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %we_k3_c01i = copy %we_k2_c01o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k3_c01o = v_wmma_f32_16x16x16_bf16 %we_k3_A0, %we_k3_B1, %we_k3_c01i
+  %we_k3_c11i = copy %we_k2_c11o : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %we_k3_c11o = v_wmma_f32_16x16x16_bf16 %we_k3_A1, %we_k3_B1, %we_k3_c11i
+  low.br ^epi(%we_k3_c00o: reg<amdgpu.vgpr x8>, %we_k3_c01o: reg<amdgpu.vgpr x8>, %we_k3_c10o: reg<amdgpu.vgpr x8>, %we_k3_c11o: reg<amdgpu.vgpr x8>)
+^epi(%cf_0: reg<amdgpu.vgpr x8>, %cf_1: reg<amdgpu.vgpr x8>, %cf_2: reg<amdgpu.vgpr x8>, %cf_3: reg<amdgpu.vgpr x8>):
+  s_barrier
+  %c_7fff = v_mov_b32 32767
+  %sel_7632 = v_mov_b32 117834498
+  %l16_odd = v_and_b32_src0_inline %l16, 1
+  %is_odd = v_cmp_ne_i32 %l16_odd, %zero_v
+  %l16_ev = v_and_b32_src0_inline %l16, 14
+  %l16_ev_x2 = v_lshlrev_b32_src0_inline %l16_ev, 1
+  %wt_e0 = s_mul_i32 %wt_s, %s_4096
+  %wm_e0 = s_mul_i32 %wm_s, %s_64
+  %we_s = s_add_u32 %wt_e0, %wm_e0
+  %we_v = v_mov_b32_copy %we_s
+  %hr_x128 = v_lshlrev_b32_src0_inline %hrow, 7
+  %cw0 = v_add_u32 %lds_base, %we_v
+  %cw1 = v_add_u32 %cw0, %hr_x128
+  %cw_ad = v_add_u32 %cw1, %l16_ev_x2
+  %eb_0_0_v = slice %cf_0[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_0_nb = v_mov_b32_dpp16 %eb_0_0_v {dpp_ctrl = 353}
+  %eb_0_0_lo = v_cndmask_b32 %eb_0_0_v, %eb_0_0_nb, %is_odd
+  %eb_0_0_hi = v_cndmask_b32 %eb_0_0_nb, %eb_0_0_v, %is_odd
+  %eb_0_0_al = v_lshrrev_b32_src0_inline %eb_0_0_lo, 16
+  %eb_0_0_ab = v_and_b32_src0_inline %eb_0_0_al, 1
+  %eb_0_0_a0 = v_add_u32 %eb_0_0_lo, %c_7fff
+  %eb_0_0_ar = v_add_u32 %eb_0_0_a0, %eb_0_0_ab
+  %eb_0_0_bl = v_lshrrev_b32_src0_inline %eb_0_0_hi, 16
+  %eb_0_0_bb = v_and_b32_src0_inline %eb_0_0_bl, 1
+  %eb_0_0_b0 = v_add_u32 %eb_0_0_hi, %c_7fff
+  %eb_0_0_br = v_add_u32 %eb_0_0_b0, %eb_0_0_bb
+  %eb_0_0_pk = v_perm_b32 %eb_0_0_br, %eb_0_0_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_0_pk
+  %eb_0_1_v = slice %cf_0[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_1_nb = v_mov_b32_dpp16 %eb_0_1_v {dpp_ctrl = 353}
+  %eb_0_1_lo = v_cndmask_b32 %eb_0_1_v, %eb_0_1_nb, %is_odd
+  %eb_0_1_hi = v_cndmask_b32 %eb_0_1_nb, %eb_0_1_v, %is_odd
+  %eb_0_1_al = v_lshrrev_b32_src0_inline %eb_0_1_lo, 16
+  %eb_0_1_ab = v_and_b32_src0_inline %eb_0_1_al, 1
+  %eb_0_1_a0 = v_add_u32 %eb_0_1_lo, %c_7fff
+  %eb_0_1_ar = v_add_u32 %eb_0_1_a0, %eb_0_1_ab
+  %eb_0_1_bl = v_lshrrev_b32_src0_inline %eb_0_1_hi, 16
+  %eb_0_1_bb = v_and_b32_src0_inline %eb_0_1_bl, 1
+  %eb_0_1_b0 = v_add_u32 %eb_0_1_hi, %c_7fff
+  %eb_0_1_br = v_add_u32 %eb_0_1_b0, %eb_0_1_bb
+  %eb_0_1_pk = v_perm_b32 %eb_0_1_br, %eb_0_1_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_1_pk {offset = 256}
+  %eb_0_2_v = slice %cf_0[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_2_nb = v_mov_b32_dpp16 %eb_0_2_v {dpp_ctrl = 353}
+  %eb_0_2_lo = v_cndmask_b32 %eb_0_2_v, %eb_0_2_nb, %is_odd
+  %eb_0_2_hi = v_cndmask_b32 %eb_0_2_nb, %eb_0_2_v, %is_odd
+  %eb_0_2_al = v_lshrrev_b32_src0_inline %eb_0_2_lo, 16
+  %eb_0_2_ab = v_and_b32_src0_inline %eb_0_2_al, 1
+  %eb_0_2_a0 = v_add_u32 %eb_0_2_lo, %c_7fff
+  %eb_0_2_ar = v_add_u32 %eb_0_2_a0, %eb_0_2_ab
+  %eb_0_2_bl = v_lshrrev_b32_src0_inline %eb_0_2_hi, 16
+  %eb_0_2_bb = v_and_b32_src0_inline %eb_0_2_bl, 1
+  %eb_0_2_b0 = v_add_u32 %eb_0_2_hi, %c_7fff
+  %eb_0_2_br = v_add_u32 %eb_0_2_b0, %eb_0_2_bb
+  %eb_0_2_pk = v_perm_b32 %eb_0_2_br, %eb_0_2_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_2_pk {offset = 512}
+  %eb_0_3_v = slice %cf_0[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_3_nb = v_mov_b32_dpp16 %eb_0_3_v {dpp_ctrl = 353}
+  %eb_0_3_lo = v_cndmask_b32 %eb_0_3_v, %eb_0_3_nb, %is_odd
+  %eb_0_3_hi = v_cndmask_b32 %eb_0_3_nb, %eb_0_3_v, %is_odd
+  %eb_0_3_al = v_lshrrev_b32_src0_inline %eb_0_3_lo, 16
+  %eb_0_3_ab = v_and_b32_src0_inline %eb_0_3_al, 1
+  %eb_0_3_a0 = v_add_u32 %eb_0_3_lo, %c_7fff
+  %eb_0_3_ar = v_add_u32 %eb_0_3_a0, %eb_0_3_ab
+  %eb_0_3_bl = v_lshrrev_b32_src0_inline %eb_0_3_hi, 16
+  %eb_0_3_bb = v_and_b32_src0_inline %eb_0_3_bl, 1
+  %eb_0_3_b0 = v_add_u32 %eb_0_3_hi, %c_7fff
+  %eb_0_3_br = v_add_u32 %eb_0_3_b0, %eb_0_3_bb
+  %eb_0_3_pk = v_perm_b32 %eb_0_3_br, %eb_0_3_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_3_pk {offset = 768}
+  %eb_0_4_v = slice %cf_0[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_4_nb = v_mov_b32_dpp16 %eb_0_4_v {dpp_ctrl = 353}
+  %eb_0_4_lo = v_cndmask_b32 %eb_0_4_v, %eb_0_4_nb, %is_odd
+  %eb_0_4_hi = v_cndmask_b32 %eb_0_4_nb, %eb_0_4_v, %is_odd
+  %eb_0_4_al = v_lshrrev_b32_src0_inline %eb_0_4_lo, 16
+  %eb_0_4_ab = v_and_b32_src0_inline %eb_0_4_al, 1
+  %eb_0_4_a0 = v_add_u32 %eb_0_4_lo, %c_7fff
+  %eb_0_4_ar = v_add_u32 %eb_0_4_a0, %eb_0_4_ab
+  %eb_0_4_bl = v_lshrrev_b32_src0_inline %eb_0_4_hi, 16
+  %eb_0_4_bb = v_and_b32_src0_inline %eb_0_4_bl, 1
+  %eb_0_4_b0 = v_add_u32 %eb_0_4_hi, %c_7fff
+  %eb_0_4_br = v_add_u32 %eb_0_4_b0, %eb_0_4_bb
+  %eb_0_4_pk = v_perm_b32 %eb_0_4_br, %eb_0_4_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_4_pk {offset = 1024}
+  %eb_0_5_v = slice %cf_0[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_5_nb = v_mov_b32_dpp16 %eb_0_5_v {dpp_ctrl = 353}
+  %eb_0_5_lo = v_cndmask_b32 %eb_0_5_v, %eb_0_5_nb, %is_odd
+  %eb_0_5_hi = v_cndmask_b32 %eb_0_5_nb, %eb_0_5_v, %is_odd
+  %eb_0_5_al = v_lshrrev_b32_src0_inline %eb_0_5_lo, 16
+  %eb_0_5_ab = v_and_b32_src0_inline %eb_0_5_al, 1
+  %eb_0_5_a0 = v_add_u32 %eb_0_5_lo, %c_7fff
+  %eb_0_5_ar = v_add_u32 %eb_0_5_a0, %eb_0_5_ab
+  %eb_0_5_bl = v_lshrrev_b32_src0_inline %eb_0_5_hi, 16
+  %eb_0_5_bb = v_and_b32_src0_inline %eb_0_5_bl, 1
+  %eb_0_5_b0 = v_add_u32 %eb_0_5_hi, %c_7fff
+  %eb_0_5_br = v_add_u32 %eb_0_5_b0, %eb_0_5_bb
+  %eb_0_5_pk = v_perm_b32 %eb_0_5_br, %eb_0_5_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_5_pk {offset = 1280}
+  %eb_0_6_v = slice %cf_0[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_6_nb = v_mov_b32_dpp16 %eb_0_6_v {dpp_ctrl = 353}
+  %eb_0_6_lo = v_cndmask_b32 %eb_0_6_v, %eb_0_6_nb, %is_odd
+  %eb_0_6_hi = v_cndmask_b32 %eb_0_6_nb, %eb_0_6_v, %is_odd
+  %eb_0_6_al = v_lshrrev_b32_src0_inline %eb_0_6_lo, 16
+  %eb_0_6_ab = v_and_b32_src0_inline %eb_0_6_al, 1
+  %eb_0_6_a0 = v_add_u32 %eb_0_6_lo, %c_7fff
+  %eb_0_6_ar = v_add_u32 %eb_0_6_a0, %eb_0_6_ab
+  %eb_0_6_bl = v_lshrrev_b32_src0_inline %eb_0_6_hi, 16
+  %eb_0_6_bb = v_and_b32_src0_inline %eb_0_6_bl, 1
+  %eb_0_6_b0 = v_add_u32 %eb_0_6_hi, %c_7fff
+  %eb_0_6_br = v_add_u32 %eb_0_6_b0, %eb_0_6_bb
+  %eb_0_6_pk = v_perm_b32 %eb_0_6_br, %eb_0_6_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_6_pk {offset = 1536}
+  %eb_0_7_v = slice %cf_0[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_0_7_nb = v_mov_b32_dpp16 %eb_0_7_v {dpp_ctrl = 353}
+  %eb_0_7_lo = v_cndmask_b32 %eb_0_7_v, %eb_0_7_nb, %is_odd
+  %eb_0_7_hi = v_cndmask_b32 %eb_0_7_nb, %eb_0_7_v, %is_odd
+  %eb_0_7_al = v_lshrrev_b32_src0_inline %eb_0_7_lo, 16
+  %eb_0_7_ab = v_and_b32_src0_inline %eb_0_7_al, 1
+  %eb_0_7_a0 = v_add_u32 %eb_0_7_lo, %c_7fff
+  %eb_0_7_ar = v_add_u32 %eb_0_7_a0, %eb_0_7_ab
+  %eb_0_7_bl = v_lshrrev_b32_src0_inline %eb_0_7_hi, 16
+  %eb_0_7_bb = v_and_b32_src0_inline %eb_0_7_bl, 1
+  %eb_0_7_b0 = v_add_u32 %eb_0_7_hi, %c_7fff
+  %eb_0_7_br = v_add_u32 %eb_0_7_b0, %eb_0_7_bb
+  %eb_0_7_pk = v_perm_b32 %eb_0_7_br, %eb_0_7_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_0_7_pk {offset = 1792}
+  %eb_1_0_v = slice %cf_1[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_0_nb = v_mov_b32_dpp16 %eb_1_0_v {dpp_ctrl = 353}
+  %eb_1_0_lo = v_cndmask_b32 %eb_1_0_v, %eb_1_0_nb, %is_odd
+  %eb_1_0_hi = v_cndmask_b32 %eb_1_0_nb, %eb_1_0_v, %is_odd
+  %eb_1_0_al = v_lshrrev_b32_src0_inline %eb_1_0_lo, 16
+  %eb_1_0_ab = v_and_b32_src0_inline %eb_1_0_al, 1
+  %eb_1_0_a0 = v_add_u32 %eb_1_0_lo, %c_7fff
+  %eb_1_0_ar = v_add_u32 %eb_1_0_a0, %eb_1_0_ab
+  %eb_1_0_bl = v_lshrrev_b32_src0_inline %eb_1_0_hi, 16
+  %eb_1_0_bb = v_and_b32_src0_inline %eb_1_0_bl, 1
+  %eb_1_0_b0 = v_add_u32 %eb_1_0_hi, %c_7fff
+  %eb_1_0_br = v_add_u32 %eb_1_0_b0, %eb_1_0_bb
+  %eb_1_0_pk = v_perm_b32 %eb_1_0_br, %eb_1_0_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_0_pk {offset = 32}
+  %eb_1_1_v = slice %cf_1[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_1_nb = v_mov_b32_dpp16 %eb_1_1_v {dpp_ctrl = 353}
+  %eb_1_1_lo = v_cndmask_b32 %eb_1_1_v, %eb_1_1_nb, %is_odd
+  %eb_1_1_hi = v_cndmask_b32 %eb_1_1_nb, %eb_1_1_v, %is_odd
+  %eb_1_1_al = v_lshrrev_b32_src0_inline %eb_1_1_lo, 16
+  %eb_1_1_ab = v_and_b32_src0_inline %eb_1_1_al, 1
+  %eb_1_1_a0 = v_add_u32 %eb_1_1_lo, %c_7fff
+  %eb_1_1_ar = v_add_u32 %eb_1_1_a0, %eb_1_1_ab
+  %eb_1_1_bl = v_lshrrev_b32_src0_inline %eb_1_1_hi, 16
+  %eb_1_1_bb = v_and_b32_src0_inline %eb_1_1_bl, 1
+  %eb_1_1_b0 = v_add_u32 %eb_1_1_hi, %c_7fff
+  %eb_1_1_br = v_add_u32 %eb_1_1_b0, %eb_1_1_bb
+  %eb_1_1_pk = v_perm_b32 %eb_1_1_br, %eb_1_1_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_1_pk {offset = 288}
+  %eb_1_2_v = slice %cf_1[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_2_nb = v_mov_b32_dpp16 %eb_1_2_v {dpp_ctrl = 353}
+  %eb_1_2_lo = v_cndmask_b32 %eb_1_2_v, %eb_1_2_nb, %is_odd
+  %eb_1_2_hi = v_cndmask_b32 %eb_1_2_nb, %eb_1_2_v, %is_odd
+  %eb_1_2_al = v_lshrrev_b32_src0_inline %eb_1_2_lo, 16
+  %eb_1_2_ab = v_and_b32_src0_inline %eb_1_2_al, 1
+  %eb_1_2_a0 = v_add_u32 %eb_1_2_lo, %c_7fff
+  %eb_1_2_ar = v_add_u32 %eb_1_2_a0, %eb_1_2_ab
+  %eb_1_2_bl = v_lshrrev_b32_src0_inline %eb_1_2_hi, 16
+  %eb_1_2_bb = v_and_b32_src0_inline %eb_1_2_bl, 1
+  %eb_1_2_b0 = v_add_u32 %eb_1_2_hi, %c_7fff
+  %eb_1_2_br = v_add_u32 %eb_1_2_b0, %eb_1_2_bb
+  %eb_1_2_pk = v_perm_b32 %eb_1_2_br, %eb_1_2_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_2_pk {offset = 544}
+  %eb_1_3_v = slice %cf_1[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_3_nb = v_mov_b32_dpp16 %eb_1_3_v {dpp_ctrl = 353}
+  %eb_1_3_lo = v_cndmask_b32 %eb_1_3_v, %eb_1_3_nb, %is_odd
+  %eb_1_3_hi = v_cndmask_b32 %eb_1_3_nb, %eb_1_3_v, %is_odd
+  %eb_1_3_al = v_lshrrev_b32_src0_inline %eb_1_3_lo, 16
+  %eb_1_3_ab = v_and_b32_src0_inline %eb_1_3_al, 1
+  %eb_1_3_a0 = v_add_u32 %eb_1_3_lo, %c_7fff
+  %eb_1_3_ar = v_add_u32 %eb_1_3_a0, %eb_1_3_ab
+  %eb_1_3_bl = v_lshrrev_b32_src0_inline %eb_1_3_hi, 16
+  %eb_1_3_bb = v_and_b32_src0_inline %eb_1_3_bl, 1
+  %eb_1_3_b0 = v_add_u32 %eb_1_3_hi, %c_7fff
+  %eb_1_3_br = v_add_u32 %eb_1_3_b0, %eb_1_3_bb
+  %eb_1_3_pk = v_perm_b32 %eb_1_3_br, %eb_1_3_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_3_pk {offset = 800}
+  %eb_1_4_v = slice %cf_1[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_4_nb = v_mov_b32_dpp16 %eb_1_4_v {dpp_ctrl = 353}
+  %eb_1_4_lo = v_cndmask_b32 %eb_1_4_v, %eb_1_4_nb, %is_odd
+  %eb_1_4_hi = v_cndmask_b32 %eb_1_4_nb, %eb_1_4_v, %is_odd
+  %eb_1_4_al = v_lshrrev_b32_src0_inline %eb_1_4_lo, 16
+  %eb_1_4_ab = v_and_b32_src0_inline %eb_1_4_al, 1
+  %eb_1_4_a0 = v_add_u32 %eb_1_4_lo, %c_7fff
+  %eb_1_4_ar = v_add_u32 %eb_1_4_a0, %eb_1_4_ab
+  %eb_1_4_bl = v_lshrrev_b32_src0_inline %eb_1_4_hi, 16
+  %eb_1_4_bb = v_and_b32_src0_inline %eb_1_4_bl, 1
+  %eb_1_4_b0 = v_add_u32 %eb_1_4_hi, %c_7fff
+  %eb_1_4_br = v_add_u32 %eb_1_4_b0, %eb_1_4_bb
+  %eb_1_4_pk = v_perm_b32 %eb_1_4_br, %eb_1_4_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_4_pk {offset = 1056}
+  %eb_1_5_v = slice %cf_1[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_5_nb = v_mov_b32_dpp16 %eb_1_5_v {dpp_ctrl = 353}
+  %eb_1_5_lo = v_cndmask_b32 %eb_1_5_v, %eb_1_5_nb, %is_odd
+  %eb_1_5_hi = v_cndmask_b32 %eb_1_5_nb, %eb_1_5_v, %is_odd
+  %eb_1_5_al = v_lshrrev_b32_src0_inline %eb_1_5_lo, 16
+  %eb_1_5_ab = v_and_b32_src0_inline %eb_1_5_al, 1
+  %eb_1_5_a0 = v_add_u32 %eb_1_5_lo, %c_7fff
+  %eb_1_5_ar = v_add_u32 %eb_1_5_a0, %eb_1_5_ab
+  %eb_1_5_bl = v_lshrrev_b32_src0_inline %eb_1_5_hi, 16
+  %eb_1_5_bb = v_and_b32_src0_inline %eb_1_5_bl, 1
+  %eb_1_5_b0 = v_add_u32 %eb_1_5_hi, %c_7fff
+  %eb_1_5_br = v_add_u32 %eb_1_5_b0, %eb_1_5_bb
+  %eb_1_5_pk = v_perm_b32 %eb_1_5_br, %eb_1_5_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_5_pk {offset = 1312}
+  %eb_1_6_v = slice %cf_1[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_6_nb = v_mov_b32_dpp16 %eb_1_6_v {dpp_ctrl = 353}
+  %eb_1_6_lo = v_cndmask_b32 %eb_1_6_v, %eb_1_6_nb, %is_odd
+  %eb_1_6_hi = v_cndmask_b32 %eb_1_6_nb, %eb_1_6_v, %is_odd
+  %eb_1_6_al = v_lshrrev_b32_src0_inline %eb_1_6_lo, 16
+  %eb_1_6_ab = v_and_b32_src0_inline %eb_1_6_al, 1
+  %eb_1_6_a0 = v_add_u32 %eb_1_6_lo, %c_7fff
+  %eb_1_6_ar = v_add_u32 %eb_1_6_a0, %eb_1_6_ab
+  %eb_1_6_bl = v_lshrrev_b32_src0_inline %eb_1_6_hi, 16
+  %eb_1_6_bb = v_and_b32_src0_inline %eb_1_6_bl, 1
+  %eb_1_6_b0 = v_add_u32 %eb_1_6_hi, %c_7fff
+  %eb_1_6_br = v_add_u32 %eb_1_6_b0, %eb_1_6_bb
+  %eb_1_6_pk = v_perm_b32 %eb_1_6_br, %eb_1_6_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_6_pk {offset = 1568}
+  %eb_1_7_v = slice %cf_1[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_1_7_nb = v_mov_b32_dpp16 %eb_1_7_v {dpp_ctrl = 353}
+  %eb_1_7_lo = v_cndmask_b32 %eb_1_7_v, %eb_1_7_nb, %is_odd
+  %eb_1_7_hi = v_cndmask_b32 %eb_1_7_nb, %eb_1_7_v, %is_odd
+  %eb_1_7_al = v_lshrrev_b32_src0_inline %eb_1_7_lo, 16
+  %eb_1_7_ab = v_and_b32_src0_inline %eb_1_7_al, 1
+  %eb_1_7_a0 = v_add_u32 %eb_1_7_lo, %c_7fff
+  %eb_1_7_ar = v_add_u32 %eb_1_7_a0, %eb_1_7_ab
+  %eb_1_7_bl = v_lshrrev_b32_src0_inline %eb_1_7_hi, 16
+  %eb_1_7_bb = v_and_b32_src0_inline %eb_1_7_bl, 1
+  %eb_1_7_b0 = v_add_u32 %eb_1_7_hi, %c_7fff
+  %eb_1_7_br = v_add_u32 %eb_1_7_b0, %eb_1_7_bb
+  %eb_1_7_pk = v_perm_b32 %eb_1_7_br, %eb_1_7_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_1_7_pk {offset = 1824}
+  %eb_2_0_v = slice %cf_2[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_0_nb = v_mov_b32_dpp16 %eb_2_0_v {dpp_ctrl = 353}
+  %eb_2_0_lo = v_cndmask_b32 %eb_2_0_v, %eb_2_0_nb, %is_odd
+  %eb_2_0_hi = v_cndmask_b32 %eb_2_0_nb, %eb_2_0_v, %is_odd
+  %eb_2_0_al = v_lshrrev_b32_src0_inline %eb_2_0_lo, 16
+  %eb_2_0_ab = v_and_b32_src0_inline %eb_2_0_al, 1
+  %eb_2_0_a0 = v_add_u32 %eb_2_0_lo, %c_7fff
+  %eb_2_0_ar = v_add_u32 %eb_2_0_a0, %eb_2_0_ab
+  %eb_2_0_bl = v_lshrrev_b32_src0_inline %eb_2_0_hi, 16
+  %eb_2_0_bb = v_and_b32_src0_inline %eb_2_0_bl, 1
+  %eb_2_0_b0 = v_add_u32 %eb_2_0_hi, %c_7fff
+  %eb_2_0_br = v_add_u32 %eb_2_0_b0, %eb_2_0_bb
+  %eb_2_0_pk = v_perm_b32 %eb_2_0_br, %eb_2_0_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_0_pk {offset = 2048}
+  %eb_2_1_v = slice %cf_2[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_1_nb = v_mov_b32_dpp16 %eb_2_1_v {dpp_ctrl = 353}
+  %eb_2_1_lo = v_cndmask_b32 %eb_2_1_v, %eb_2_1_nb, %is_odd
+  %eb_2_1_hi = v_cndmask_b32 %eb_2_1_nb, %eb_2_1_v, %is_odd
+  %eb_2_1_al = v_lshrrev_b32_src0_inline %eb_2_1_lo, 16
+  %eb_2_1_ab = v_and_b32_src0_inline %eb_2_1_al, 1
+  %eb_2_1_a0 = v_add_u32 %eb_2_1_lo, %c_7fff
+  %eb_2_1_ar = v_add_u32 %eb_2_1_a0, %eb_2_1_ab
+  %eb_2_1_bl = v_lshrrev_b32_src0_inline %eb_2_1_hi, 16
+  %eb_2_1_bb = v_and_b32_src0_inline %eb_2_1_bl, 1
+  %eb_2_1_b0 = v_add_u32 %eb_2_1_hi, %c_7fff
+  %eb_2_1_br = v_add_u32 %eb_2_1_b0, %eb_2_1_bb
+  %eb_2_1_pk = v_perm_b32 %eb_2_1_br, %eb_2_1_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_1_pk {offset = 2304}
+  %eb_2_2_v = slice %cf_2[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_2_nb = v_mov_b32_dpp16 %eb_2_2_v {dpp_ctrl = 353}
+  %eb_2_2_lo = v_cndmask_b32 %eb_2_2_v, %eb_2_2_nb, %is_odd
+  %eb_2_2_hi = v_cndmask_b32 %eb_2_2_nb, %eb_2_2_v, %is_odd
+  %eb_2_2_al = v_lshrrev_b32_src0_inline %eb_2_2_lo, 16
+  %eb_2_2_ab = v_and_b32_src0_inline %eb_2_2_al, 1
+  %eb_2_2_a0 = v_add_u32 %eb_2_2_lo, %c_7fff
+  %eb_2_2_ar = v_add_u32 %eb_2_2_a0, %eb_2_2_ab
+  %eb_2_2_bl = v_lshrrev_b32_src0_inline %eb_2_2_hi, 16
+  %eb_2_2_bb = v_and_b32_src0_inline %eb_2_2_bl, 1
+  %eb_2_2_b0 = v_add_u32 %eb_2_2_hi, %c_7fff
+  %eb_2_2_br = v_add_u32 %eb_2_2_b0, %eb_2_2_bb
+  %eb_2_2_pk = v_perm_b32 %eb_2_2_br, %eb_2_2_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_2_pk {offset = 2560}
+  %eb_2_3_v = slice %cf_2[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_3_nb = v_mov_b32_dpp16 %eb_2_3_v {dpp_ctrl = 353}
+  %eb_2_3_lo = v_cndmask_b32 %eb_2_3_v, %eb_2_3_nb, %is_odd
+  %eb_2_3_hi = v_cndmask_b32 %eb_2_3_nb, %eb_2_3_v, %is_odd
+  %eb_2_3_al = v_lshrrev_b32_src0_inline %eb_2_3_lo, 16
+  %eb_2_3_ab = v_and_b32_src0_inline %eb_2_3_al, 1
+  %eb_2_3_a0 = v_add_u32 %eb_2_3_lo, %c_7fff
+  %eb_2_3_ar = v_add_u32 %eb_2_3_a0, %eb_2_3_ab
+  %eb_2_3_bl = v_lshrrev_b32_src0_inline %eb_2_3_hi, 16
+  %eb_2_3_bb = v_and_b32_src0_inline %eb_2_3_bl, 1
+  %eb_2_3_b0 = v_add_u32 %eb_2_3_hi, %c_7fff
+  %eb_2_3_br = v_add_u32 %eb_2_3_b0, %eb_2_3_bb
+  %eb_2_3_pk = v_perm_b32 %eb_2_3_br, %eb_2_3_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_3_pk {offset = 2816}
+  %eb_2_4_v = slice %cf_2[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_4_nb = v_mov_b32_dpp16 %eb_2_4_v {dpp_ctrl = 353}
+  %eb_2_4_lo = v_cndmask_b32 %eb_2_4_v, %eb_2_4_nb, %is_odd
+  %eb_2_4_hi = v_cndmask_b32 %eb_2_4_nb, %eb_2_4_v, %is_odd
+  %eb_2_4_al = v_lshrrev_b32_src0_inline %eb_2_4_lo, 16
+  %eb_2_4_ab = v_and_b32_src0_inline %eb_2_4_al, 1
+  %eb_2_4_a0 = v_add_u32 %eb_2_4_lo, %c_7fff
+  %eb_2_4_ar = v_add_u32 %eb_2_4_a0, %eb_2_4_ab
+  %eb_2_4_bl = v_lshrrev_b32_src0_inline %eb_2_4_hi, 16
+  %eb_2_4_bb = v_and_b32_src0_inline %eb_2_4_bl, 1
+  %eb_2_4_b0 = v_add_u32 %eb_2_4_hi, %c_7fff
+  %eb_2_4_br = v_add_u32 %eb_2_4_b0, %eb_2_4_bb
+  %eb_2_4_pk = v_perm_b32 %eb_2_4_br, %eb_2_4_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_4_pk {offset = 3072}
+  %eb_2_5_v = slice %cf_2[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_5_nb = v_mov_b32_dpp16 %eb_2_5_v {dpp_ctrl = 353}
+  %eb_2_5_lo = v_cndmask_b32 %eb_2_5_v, %eb_2_5_nb, %is_odd
+  %eb_2_5_hi = v_cndmask_b32 %eb_2_5_nb, %eb_2_5_v, %is_odd
+  %eb_2_5_al = v_lshrrev_b32_src0_inline %eb_2_5_lo, 16
+  %eb_2_5_ab = v_and_b32_src0_inline %eb_2_5_al, 1
+  %eb_2_5_a0 = v_add_u32 %eb_2_5_lo, %c_7fff
+  %eb_2_5_ar = v_add_u32 %eb_2_5_a0, %eb_2_5_ab
+  %eb_2_5_bl = v_lshrrev_b32_src0_inline %eb_2_5_hi, 16
+  %eb_2_5_bb = v_and_b32_src0_inline %eb_2_5_bl, 1
+  %eb_2_5_b0 = v_add_u32 %eb_2_5_hi, %c_7fff
+  %eb_2_5_br = v_add_u32 %eb_2_5_b0, %eb_2_5_bb
+  %eb_2_5_pk = v_perm_b32 %eb_2_5_br, %eb_2_5_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_5_pk {offset = 3328}
+  %eb_2_6_v = slice %cf_2[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_6_nb = v_mov_b32_dpp16 %eb_2_6_v {dpp_ctrl = 353}
+  %eb_2_6_lo = v_cndmask_b32 %eb_2_6_v, %eb_2_6_nb, %is_odd
+  %eb_2_6_hi = v_cndmask_b32 %eb_2_6_nb, %eb_2_6_v, %is_odd
+  %eb_2_6_al = v_lshrrev_b32_src0_inline %eb_2_6_lo, 16
+  %eb_2_6_ab = v_and_b32_src0_inline %eb_2_6_al, 1
+  %eb_2_6_a0 = v_add_u32 %eb_2_6_lo, %c_7fff
+  %eb_2_6_ar = v_add_u32 %eb_2_6_a0, %eb_2_6_ab
+  %eb_2_6_bl = v_lshrrev_b32_src0_inline %eb_2_6_hi, 16
+  %eb_2_6_bb = v_and_b32_src0_inline %eb_2_6_bl, 1
+  %eb_2_6_b0 = v_add_u32 %eb_2_6_hi, %c_7fff
+  %eb_2_6_br = v_add_u32 %eb_2_6_b0, %eb_2_6_bb
+  %eb_2_6_pk = v_perm_b32 %eb_2_6_br, %eb_2_6_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_6_pk {offset = 3584}
+  %eb_2_7_v = slice %cf_2[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_2_7_nb = v_mov_b32_dpp16 %eb_2_7_v {dpp_ctrl = 353}
+  %eb_2_7_lo = v_cndmask_b32 %eb_2_7_v, %eb_2_7_nb, %is_odd
+  %eb_2_7_hi = v_cndmask_b32 %eb_2_7_nb, %eb_2_7_v, %is_odd
+  %eb_2_7_al = v_lshrrev_b32_src0_inline %eb_2_7_lo, 16
+  %eb_2_7_ab = v_and_b32_src0_inline %eb_2_7_al, 1
+  %eb_2_7_a0 = v_add_u32 %eb_2_7_lo, %c_7fff
+  %eb_2_7_ar = v_add_u32 %eb_2_7_a0, %eb_2_7_ab
+  %eb_2_7_bl = v_lshrrev_b32_src0_inline %eb_2_7_hi, 16
+  %eb_2_7_bb = v_and_b32_src0_inline %eb_2_7_bl, 1
+  %eb_2_7_b0 = v_add_u32 %eb_2_7_hi, %c_7fff
+  %eb_2_7_br = v_add_u32 %eb_2_7_b0, %eb_2_7_bb
+  %eb_2_7_pk = v_perm_b32 %eb_2_7_br, %eb_2_7_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_2_7_pk {offset = 3840}
+  %eb_3_0_v = slice %cf_3[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_0_nb = v_mov_b32_dpp16 %eb_3_0_v {dpp_ctrl = 353}
+  %eb_3_0_lo = v_cndmask_b32 %eb_3_0_v, %eb_3_0_nb, %is_odd
+  %eb_3_0_hi = v_cndmask_b32 %eb_3_0_nb, %eb_3_0_v, %is_odd
+  %eb_3_0_al = v_lshrrev_b32_src0_inline %eb_3_0_lo, 16
+  %eb_3_0_ab = v_and_b32_src0_inline %eb_3_0_al, 1
+  %eb_3_0_a0 = v_add_u32 %eb_3_0_lo, %c_7fff
+  %eb_3_0_ar = v_add_u32 %eb_3_0_a0, %eb_3_0_ab
+  %eb_3_0_bl = v_lshrrev_b32_src0_inline %eb_3_0_hi, 16
+  %eb_3_0_bb = v_and_b32_src0_inline %eb_3_0_bl, 1
+  %eb_3_0_b0 = v_add_u32 %eb_3_0_hi, %c_7fff
+  %eb_3_0_br = v_add_u32 %eb_3_0_b0, %eb_3_0_bb
+  %eb_3_0_pk = v_perm_b32 %eb_3_0_br, %eb_3_0_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_0_pk {offset = 2080}
+  %eb_3_1_v = slice %cf_3[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_1_nb = v_mov_b32_dpp16 %eb_3_1_v {dpp_ctrl = 353}
+  %eb_3_1_lo = v_cndmask_b32 %eb_3_1_v, %eb_3_1_nb, %is_odd
+  %eb_3_1_hi = v_cndmask_b32 %eb_3_1_nb, %eb_3_1_v, %is_odd
+  %eb_3_1_al = v_lshrrev_b32_src0_inline %eb_3_1_lo, 16
+  %eb_3_1_ab = v_and_b32_src0_inline %eb_3_1_al, 1
+  %eb_3_1_a0 = v_add_u32 %eb_3_1_lo, %c_7fff
+  %eb_3_1_ar = v_add_u32 %eb_3_1_a0, %eb_3_1_ab
+  %eb_3_1_bl = v_lshrrev_b32_src0_inline %eb_3_1_hi, 16
+  %eb_3_1_bb = v_and_b32_src0_inline %eb_3_1_bl, 1
+  %eb_3_1_b0 = v_add_u32 %eb_3_1_hi, %c_7fff
+  %eb_3_1_br = v_add_u32 %eb_3_1_b0, %eb_3_1_bb
+  %eb_3_1_pk = v_perm_b32 %eb_3_1_br, %eb_3_1_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_1_pk {offset = 2336}
+  %eb_3_2_v = slice %cf_3[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_2_nb = v_mov_b32_dpp16 %eb_3_2_v {dpp_ctrl = 353}
+  %eb_3_2_lo = v_cndmask_b32 %eb_3_2_v, %eb_3_2_nb, %is_odd
+  %eb_3_2_hi = v_cndmask_b32 %eb_3_2_nb, %eb_3_2_v, %is_odd
+  %eb_3_2_al = v_lshrrev_b32_src0_inline %eb_3_2_lo, 16
+  %eb_3_2_ab = v_and_b32_src0_inline %eb_3_2_al, 1
+  %eb_3_2_a0 = v_add_u32 %eb_3_2_lo, %c_7fff
+  %eb_3_2_ar = v_add_u32 %eb_3_2_a0, %eb_3_2_ab
+  %eb_3_2_bl = v_lshrrev_b32_src0_inline %eb_3_2_hi, 16
+  %eb_3_2_bb = v_and_b32_src0_inline %eb_3_2_bl, 1
+  %eb_3_2_b0 = v_add_u32 %eb_3_2_hi, %c_7fff
+  %eb_3_2_br = v_add_u32 %eb_3_2_b0, %eb_3_2_bb
+  %eb_3_2_pk = v_perm_b32 %eb_3_2_br, %eb_3_2_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_2_pk {offset = 2592}
+  %eb_3_3_v = slice %cf_3[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_3_nb = v_mov_b32_dpp16 %eb_3_3_v {dpp_ctrl = 353}
+  %eb_3_3_lo = v_cndmask_b32 %eb_3_3_v, %eb_3_3_nb, %is_odd
+  %eb_3_3_hi = v_cndmask_b32 %eb_3_3_nb, %eb_3_3_v, %is_odd
+  %eb_3_3_al = v_lshrrev_b32_src0_inline %eb_3_3_lo, 16
+  %eb_3_3_ab = v_and_b32_src0_inline %eb_3_3_al, 1
+  %eb_3_3_a0 = v_add_u32 %eb_3_3_lo, %c_7fff
+  %eb_3_3_ar = v_add_u32 %eb_3_3_a0, %eb_3_3_ab
+  %eb_3_3_bl = v_lshrrev_b32_src0_inline %eb_3_3_hi, 16
+  %eb_3_3_bb = v_and_b32_src0_inline %eb_3_3_bl, 1
+  %eb_3_3_b0 = v_add_u32 %eb_3_3_hi, %c_7fff
+  %eb_3_3_br = v_add_u32 %eb_3_3_b0, %eb_3_3_bb
+  %eb_3_3_pk = v_perm_b32 %eb_3_3_br, %eb_3_3_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_3_pk {offset = 2848}
+  %eb_3_4_v = slice %cf_3[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_4_nb = v_mov_b32_dpp16 %eb_3_4_v {dpp_ctrl = 353}
+  %eb_3_4_lo = v_cndmask_b32 %eb_3_4_v, %eb_3_4_nb, %is_odd
+  %eb_3_4_hi = v_cndmask_b32 %eb_3_4_nb, %eb_3_4_v, %is_odd
+  %eb_3_4_al = v_lshrrev_b32_src0_inline %eb_3_4_lo, 16
+  %eb_3_4_ab = v_and_b32_src0_inline %eb_3_4_al, 1
+  %eb_3_4_a0 = v_add_u32 %eb_3_4_lo, %c_7fff
+  %eb_3_4_ar = v_add_u32 %eb_3_4_a0, %eb_3_4_ab
+  %eb_3_4_bl = v_lshrrev_b32_src0_inline %eb_3_4_hi, 16
+  %eb_3_4_bb = v_and_b32_src0_inline %eb_3_4_bl, 1
+  %eb_3_4_b0 = v_add_u32 %eb_3_4_hi, %c_7fff
+  %eb_3_4_br = v_add_u32 %eb_3_4_b0, %eb_3_4_bb
+  %eb_3_4_pk = v_perm_b32 %eb_3_4_br, %eb_3_4_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_4_pk {offset = 3104}
+  %eb_3_5_v = slice %cf_3[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_5_nb = v_mov_b32_dpp16 %eb_3_5_v {dpp_ctrl = 353}
+  %eb_3_5_lo = v_cndmask_b32 %eb_3_5_v, %eb_3_5_nb, %is_odd
+  %eb_3_5_hi = v_cndmask_b32 %eb_3_5_nb, %eb_3_5_v, %is_odd
+  %eb_3_5_al = v_lshrrev_b32_src0_inline %eb_3_5_lo, 16
+  %eb_3_5_ab = v_and_b32_src0_inline %eb_3_5_al, 1
+  %eb_3_5_a0 = v_add_u32 %eb_3_5_lo, %c_7fff
+  %eb_3_5_ar = v_add_u32 %eb_3_5_a0, %eb_3_5_ab
+  %eb_3_5_bl = v_lshrrev_b32_src0_inline %eb_3_5_hi, 16
+  %eb_3_5_bb = v_and_b32_src0_inline %eb_3_5_bl, 1
+  %eb_3_5_b0 = v_add_u32 %eb_3_5_hi, %c_7fff
+  %eb_3_5_br = v_add_u32 %eb_3_5_b0, %eb_3_5_bb
+  %eb_3_5_pk = v_perm_b32 %eb_3_5_br, %eb_3_5_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_5_pk {offset = 3360}
+  %eb_3_6_v = slice %cf_3[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_6_nb = v_mov_b32_dpp16 %eb_3_6_v {dpp_ctrl = 353}
+  %eb_3_6_lo = v_cndmask_b32 %eb_3_6_v, %eb_3_6_nb, %is_odd
+  %eb_3_6_hi = v_cndmask_b32 %eb_3_6_nb, %eb_3_6_v, %is_odd
+  %eb_3_6_al = v_lshrrev_b32_src0_inline %eb_3_6_lo, 16
+  %eb_3_6_ab = v_and_b32_src0_inline %eb_3_6_al, 1
+  %eb_3_6_a0 = v_add_u32 %eb_3_6_lo, %c_7fff
+  %eb_3_6_ar = v_add_u32 %eb_3_6_a0, %eb_3_6_ab
+  %eb_3_6_bl = v_lshrrev_b32_src0_inline %eb_3_6_hi, 16
+  %eb_3_6_bb = v_and_b32_src0_inline %eb_3_6_bl, 1
+  %eb_3_6_b0 = v_add_u32 %eb_3_6_hi, %c_7fff
+  %eb_3_6_br = v_add_u32 %eb_3_6_b0, %eb_3_6_bb
+  %eb_3_6_pk = v_perm_b32 %eb_3_6_br, %eb_3_6_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_6_pk {offset = 3616}
+  %eb_3_7_v = slice %cf_3[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  %eb_3_7_nb = v_mov_b32_dpp16 %eb_3_7_v {dpp_ctrl = 353}
+  %eb_3_7_lo = v_cndmask_b32 %eb_3_7_v, %eb_3_7_nb, %is_odd
+  %eb_3_7_hi = v_cndmask_b32 %eb_3_7_nb, %eb_3_7_v, %is_odd
+  %eb_3_7_al = v_lshrrev_b32_src0_inline %eb_3_7_lo, 16
+  %eb_3_7_ab = v_and_b32_src0_inline %eb_3_7_al, 1
+  %eb_3_7_a0 = v_add_u32 %eb_3_7_lo, %c_7fff
+  %eb_3_7_ar = v_add_u32 %eb_3_7_a0, %eb_3_7_ab
+  %eb_3_7_bl = v_lshrrev_b32_src0_inline %eb_3_7_hi, 16
+  %eb_3_7_bb = v_and_b32_src0_inline %eb_3_7_bl, 1
+  %eb_3_7_b0 = v_add_u32 %eb_3_7_hi, %c_7fff
+  %eb_3_7_br = v_add_u32 %eb_3_7_b0, %eb_3_7_bb
+  %eb_3_7_pk = v_perm_b32 %eb_3_7_br, %eb_3_7_ar, %sel_7632
+  ds_write_b32 %cw_ad, %eb_3_7_pk {offset = 3872}
+  s_barrier
+  %full_t = s_cmp_ge_u32 %t_rem_s, %s_128
+  %full_m = s_cmp_ge_u32 %m_rem_s, %s_64
+  %ft_i = s_cselect_b32 %s_1, %s_0, %full_t
+  %fm_i = s_cselect_b32 %s_1, %s_0, %full_m
+  %fb_i = s_and_b32 %ft_i, %fm_i
+  %is_full = s_cmp_eq_i32 %fb_i, %s_1
+  low.cond_br %is_full, ^efull, ^etail : reg<amdgpu.scc>
+^efull:
+  %c8_x16 = v_lshlrev_b32_src0_inline %c8, 4
+  %lr0 = v_add_u32 %lds_base, %rs_x128
+  %lr_ad = v_add_u32 %lr0, %c8_x16
+  %c_rb_v = v_mov_b32_copy %c_row_b
+  %wm_x2_s = s_lshl_b32 %wg_m, %s_1
+  %wm_x2_v = v_mov_b32_copy %wm_x2_s
+  %rs_cb = v_mul_lo_u32 %r_sub, %c_rb_v
+  %go0 = v_add_u32 %rs_cb, %wm_x2_v
+  %go_base = v_add_u32 %go0, %c8_x16
+  %s_32crb = s_mul_i32 %s_32, %c_row_b
+  %v_32crb = v_mov_b32_copy %s_32crb
+  %oq_0 = ds_read_b128 %lr_ad
+  global_store_b128_saddr %go_base, %oq_0, %c_wg_base {slc = 1, dlc = 1}
+  %go_n_0 = v_add_u32 %go_base, %v_32crb
+  %oq_1 = ds_read_b128 %lr_ad {offset = 4096}
+  global_store_b128_saddr %go_n_0, %oq_1, %c_wg_base {slc = 1, dlc = 1}
+  %go_n_1 = v_add_u32 %go_n_0, %v_32crb
+  %oq_2 = ds_read_b128 %lr_ad {offset = 8192}
+  global_store_b128_saddr %go_n_1, %oq_2, %c_wg_base {slc = 1, dlc = 1}
+  %go_n_2 = v_add_u32 %go_n_1, %v_32crb
+  %oq_3 = ds_read_b128 %lr_ad {offset = 12288}
+  global_store_b128_saddr %go_n_2, %oq_3, %c_wg_base {slc = 1, dlc = 1}
+  low.br ^ret
+^etail:
+  %is_w0_t = s_cmp_eq_i32 %w_s, %s_0
+  low.cond_br %is_w0_t, ^et_go, ^ret : reg<amdgpu.scc>
+^et_go:
+  %t_cnt_e = s_min_u32 %t_rem_s, %s_128
+  %m_cnt_e = s_min_u32 %m_rem_s, %s_64
+  %mp_cnt = s_lshr_b32 %m_cnt_e, %s_1
+  %mp_m1 = s_sub_u32 %mp_cnt, %s_1
+  %mp_m1_v = v_mov_b32_copy %mp_m1
+  %p_cl = v_min_u32 %lane, %mp_m1_v
+  %p_x4 = v_lshlrev_b32_src0_inline %p_cl, 2
+  %wmx2_t = s_lshl_b32 %wg_m, %s_1
+  low.br ^etl(%s_0: reg<amdgpu.sgpr>)
+^etl(%ri: reg<amdgpu.sgpr>):
+  %rm = s_cmp_lt_u32 %ri, %t_cnt_e
+  low.cond_br %rm, ^etb, ^ret : reg<amdgpu.scc>
+^etb:
+  %rl_s = s_mul_i32 %ri, %s_128
+  %rl_v = v_mov_b32_copy %rl_s
+  %lb_t = v_add_u32 %lds_base, %rl_v
+  %la_t = v_add_u32 %lb_t, %p_x4
+  %tv = ds_read_b32 %la_t
+  %gr0_s = s_mul_i32 %ri, %c_row_b
+  %gr_s = s_add_u32 %gr0_s, %wmx2_t
+  %gr_v = v_mov_b32_copy %gr_s
+  %ga_t = v_add_u32 %gr_v, %p_x4
+  global_store_b32_saddr %ga_t, %tv, %c_wg_base
+  %ri_n = s_add_u32 %ri, %s_1
+  low.br ^etl(%ri_n: reg<amdgpu.sgpr>)
+^ret:
+  return
+}
+
+kernel.def export("dsa_batched_bf16_wmma_qabs_bf16") @dsa_batched_bf16_wmma_qabs_bf16(%gx: index, %gy: index, %gz: index) {
+  %one = index.constant 1 : index
+  %b256 = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %gy, %gz) workgroup_size(%b256, %one, %one) : index
+} launch(%A: buffer, %B: buffer, %C: buffer, %T: i32, %H: i32, %M: i32, %K: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %bz = kernel.workgroup.id<z> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %bz32 = index.cast %bz : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_dsa_batched_bf16_wmma_qabs_bf16(%tv, %bx32, %by32, %bz32, %A, %B, %C, %T, %H, %M, %K)
+      : (vector<1xi32>, i32, i32, i32, buffer, buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}
+
+// dsa_qpe_rope_to_qabs_bf16: Grid=(1, T, 1), WG=256 (8 waves x 8 heads/wave = 64 heads)
+// Reads q_full[t, h, 192..255] bf16, applies GPT-J 64 RoPE, writes bf16 -> dsa_q_abs_f16[t, h, 512..575]
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsa_qpe_rope_to_qabs_bf16(
+    %tid: reg<amdgpu.vgpr>,
+    %t_bid: reg<amdgpu.sgpr>,
+    %q_base: reg<amdgpu.sgpr x2>,
+    %pos_base: reg<amdgpu.sgpr x2>,
+    %cs_base: reg<amdgpu.sgpr x2>,
+    %qabs_base: reg<amdgpu.sgpr x2>) asm {
+  %lane = v_and_b32_src0_inline %tid, 31
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %s_0 = s_mov_b32 0
+  %s_4 = s_mov_b32 4
+  %s_256 = s_mov_b32 256
+  %s_4096 = s_mov_b32 4096
+  %s_9216 = s_mov_b32 9216
+  %s_32768 = s_mov_b32 32768
+  %s_73728 = s_mov_b32 73728
+  %c_hi16 = v_mov_b32 4294901760
+  %c_7fff = v_mov_b32 32767
+  %c_sgn = v_mov_b32 2147483648
+  %sel_7632 = v_mov_b32 117834498
+  %p_off_s = s_mul_i32 %t_bid, %s_4
+  %p_off_v = v_mov_b32_copy %p_off_s
+  %pos_v = global_load_b32_saddr %p_off_v, %pos_base
+  %pos_s = v_readfirstlane_b32 %pos_v
+  %cs_row_s = s_mul_i32 %pos_s, %s_256
+  %cs_row_v = v_mov_b32_copy %cs_row_s
+  %lane_x8 = v_lshlrev_b32_src0_inline %lane, 3
+  %cs_ad0 = v_add_u32 %cs_row_v, %lane_x8
+  %cos_v = global_load_b32_saddr %cs_ad0, %cs_base
+  %sin_v = global_load_b32_saddr %cs_ad0, %cs_base {offset = 4}
+  %nsin = v_xor_b32 %sin_v, %c_sgn
+  %qt_lo = s_mul_i32 %t_bid, %s_32768
+  %qt_hi = s_mul_hi_u32 %t_bid, %s_32768
+  %qw_s = s_mul_i32 %w_s, %s_4096
+  %qb_lo = slice %q_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %qb_hi = slice %q_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %q0_lo, %qc0 = s_add_co_u32 %qb_lo, %qt_lo
+  %q0_hi, %qc1 = s_addc_u32 %qb_hi, %qt_hi, %qc0
+  %q1_lo, %qc2 = s_add_co_u32 %q0_lo, %qw_s
+  %q1_hi, %qc3 = s_addc_u32 %q0_hi, %s_0, %qc2
+  %q_tw = concat(%q1_lo, %q1_hi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %at_lo = s_mul_i32 %t_bid, %s_73728
+  %at_hi = s_mul_hi_u32 %t_bid, %s_73728
+  %aw_s = s_mul_i32 %w_s, %s_9216
+  %ab_lo = slice %qabs_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %ab_hi = slice %qabs_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %a0_lo, %ac0 = s_add_co_u32 %ab_lo, %at_lo
+  %a0_hi, %ac1 = s_addc_u32 %ab_hi, %at_hi, %ac0
+  %a1_lo, %ac2 = s_add_co_u32 %a0_lo, %aw_s
+  %a1_hi, %ac3 = s_addc_u32 %a0_hi, %s_0, %ac2
+  %a_tw = concat(%a1_lo, %a1_hi) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+  %lane_x4 = v_lshlrev_b32_src0_inline %lane, 2
+  %c_384 = v_mov_b32 384
+  %c_1024 = v_mov_b32 1024
+  %c_1152 = v_mov_b32 1152
+  %q_v0 = v_add_u32 %lane_x4, %c_384
+  %a_v0 = v_add_u32 %lane_x4, %c_1024
+  %h0_pk = global_load_b32_saddr %q_v0, %q_tw
+  %h0_x0 = v_lshlrev_b32_src0_inline %h0_pk, 16
+  %h0_x1 = v_and_b32 %h0_pk, %c_hi16
+  %h0_t0 = v_mul_f32 %h0_x0, %cos_v
+  %h0_y0 = v_fma_f32 %h0_x1, %nsin, %h0_t0
+  %h0_t1 = v_mul_f32 %h0_x1, %cos_v
+  %h0_y1 = v_fma_f32 %h0_x0, %sin_v, %h0_t1
+  %h0_r0 = v_add_u32 %h0_y0, %c_7fff
+  %h0_r1 = v_add_u32 %h0_y1, %c_7fff
+  %h0_bf16 = v_perm_b32 %h0_r1, %h0_r0, %sel_7632
+  global_store_b32_saddr %a_v0, %h0_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v1 = v_add_u32 %a_v0, %c_1152
+  %h1_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 512}
+  %h1_x0 = v_lshlrev_b32_src0_inline %h1_pk, 16
+  %h1_x1 = v_and_b32 %h1_pk, %c_hi16
+  %h1_t0 = v_mul_f32 %h1_x0, %cos_v
+  %h1_y0 = v_fma_f32 %h1_x1, %nsin, %h1_t0
+  %h1_t1 = v_mul_f32 %h1_x1, %cos_v
+  %h1_y1 = v_fma_f32 %h1_x0, %sin_v, %h1_t1
+  %h1_r0 = v_add_u32 %h1_y0, %c_7fff
+  %h1_r1 = v_add_u32 %h1_y1, %c_7fff
+  %h1_bf16 = v_perm_b32 %h1_r1, %h1_r0, %sel_7632
+  global_store_b32_saddr %a_v1, %h1_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v2 = v_add_u32 %a_v1, %c_1152
+  %h2_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 1024}
+  %h2_x0 = v_lshlrev_b32_src0_inline %h2_pk, 16
+  %h2_x1 = v_and_b32 %h2_pk, %c_hi16
+  %h2_t0 = v_mul_f32 %h2_x0, %cos_v
+  %h2_y0 = v_fma_f32 %h2_x1, %nsin, %h2_t0
+  %h2_t1 = v_mul_f32 %h2_x1, %cos_v
+  %h2_y1 = v_fma_f32 %h2_x0, %sin_v, %h2_t1
+  %h2_r0 = v_add_u32 %h2_y0, %c_7fff
+  %h2_r1 = v_add_u32 %h2_y1, %c_7fff
+  %h2_bf16 = v_perm_b32 %h2_r1, %h2_r0, %sel_7632
+  global_store_b32_saddr %a_v2, %h2_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v3 = v_add_u32 %a_v2, %c_1152
+  %h3_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 1536}
+  %h3_x0 = v_lshlrev_b32_src0_inline %h3_pk, 16
+  %h3_x1 = v_and_b32 %h3_pk, %c_hi16
+  %h3_t0 = v_mul_f32 %h3_x0, %cos_v
+  %h3_y0 = v_fma_f32 %h3_x1, %nsin, %h3_t0
+  %h3_t1 = v_mul_f32 %h3_x1, %cos_v
+  %h3_y1 = v_fma_f32 %h3_x0, %sin_v, %h3_t1
+  %h3_r0 = v_add_u32 %h3_y0, %c_7fff
+  %h3_r1 = v_add_u32 %h3_y1, %c_7fff
+  %h3_bf16 = v_perm_b32 %h3_r1, %h3_r0, %sel_7632
+  global_store_b32_saddr %a_v3, %h3_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v4 = v_add_u32 %a_v3, %c_1152
+  %h4_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 2048}
+  %h4_x0 = v_lshlrev_b32_src0_inline %h4_pk, 16
+  %h4_x1 = v_and_b32 %h4_pk, %c_hi16
+  %h4_t0 = v_mul_f32 %h4_x0, %cos_v
+  %h4_y0 = v_fma_f32 %h4_x1, %nsin, %h4_t0
+  %h4_t1 = v_mul_f32 %h4_x1, %cos_v
+  %h4_y1 = v_fma_f32 %h4_x0, %sin_v, %h4_t1
+  %h4_r0 = v_add_u32 %h4_y0, %c_7fff
+  %h4_r1 = v_add_u32 %h4_y1, %c_7fff
+  %h4_bf16 = v_perm_b32 %h4_r1, %h4_r0, %sel_7632
+  global_store_b32_saddr %a_v4, %h4_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v5 = v_add_u32 %a_v4, %c_1152
+  %h5_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 2560}
+  %h5_x0 = v_lshlrev_b32_src0_inline %h5_pk, 16
+  %h5_x1 = v_and_b32 %h5_pk, %c_hi16
+  %h5_t0 = v_mul_f32 %h5_x0, %cos_v
+  %h5_y0 = v_fma_f32 %h5_x1, %nsin, %h5_t0
+  %h5_t1 = v_mul_f32 %h5_x1, %cos_v
+  %h5_y1 = v_fma_f32 %h5_x0, %sin_v, %h5_t1
+  %h5_r0 = v_add_u32 %h5_y0, %c_7fff
+  %h5_r1 = v_add_u32 %h5_y1, %c_7fff
+  %h5_bf16 = v_perm_b32 %h5_r1, %h5_r0, %sel_7632
+  global_store_b32_saddr %a_v5, %h5_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v6 = v_add_u32 %a_v5, %c_1152
+  %h6_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 3072}
+  %h6_x0 = v_lshlrev_b32_src0_inline %h6_pk, 16
+  %h6_x1 = v_and_b32 %h6_pk, %c_hi16
+  %h6_t0 = v_mul_f32 %h6_x0, %cos_v
+  %h6_y0 = v_fma_f32 %h6_x1, %nsin, %h6_t0
+  %h6_t1 = v_mul_f32 %h6_x1, %cos_v
+  %h6_y1 = v_fma_f32 %h6_x0, %sin_v, %h6_t1
+  %h6_r0 = v_add_u32 %h6_y0, %c_7fff
+  %h6_r1 = v_add_u32 %h6_y1, %c_7fff
+  %h6_bf16 = v_perm_b32 %h6_r1, %h6_r0, %sel_7632
+  global_store_b32_saddr %a_v6, %h6_bf16, %a_tw {slc = 1, dlc = 1}
+  %a_v7 = v_add_u32 %a_v6, %c_1152
+  %h7_pk = global_load_b32_saddr %q_v0, %q_tw {offset = 3584}
+  %h7_x0 = v_lshlrev_b32_src0_inline %h7_pk, 16
+  %h7_x1 = v_and_b32 %h7_pk, %c_hi16
+  %h7_t0 = v_mul_f32 %h7_x0, %cos_v
+  %h7_y0 = v_fma_f32 %h7_x1, %nsin, %h7_t0
+  %h7_t1 = v_mul_f32 %h7_x1, %cos_v
+  %h7_y1 = v_fma_f32 %h7_x0, %sin_v, %h7_t1
+  %h7_r0 = v_add_u32 %h7_y0, %c_7fff
+  %h7_r1 = v_add_u32 %h7_y1, %c_7fff
+  %h7_bf16 = v_perm_b32 %h7_r1, %h7_r0, %sel_7632
+  global_store_b32_saddr %a_v7, %h7_bf16, %a_tw {slc = 1, dlc = 1}
+  return
+}
+
+kernel.def export("dsa_qpe_rope_to_qabs_bf16") @dsa_qpe_rope_to_qabs_bf16(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%q_full: buffer, %pos: buffer, %cs: buffer, %qabs: buffer) {
+  %tid = kernel.workitem.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_dsa_qpe_rope_to_qabs_bf16(%tv, %by32, %q_full, %pos, %cs, %qabs)
+      : (vector<1xi32>, i32, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+

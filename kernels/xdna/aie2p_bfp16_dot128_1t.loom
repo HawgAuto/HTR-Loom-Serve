@@ -1,0 +1,33 @@
+// 1-tile AIE2P BF16 -> BFP16EBS8 -> FP32 matrix multiply: [8, 128] x [8, 128]^T -> [8, 8] F32
+// Uses native hardware vlda.convert.bf16x32.to.f32x32 + vconv.bfp16ebs8.fp32 + mma.bfp16ebs8.m8n8k8!
+kernel.def @bfp16_dot128_1t() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%lhs_arg: buffer, %rhs_arg: buffer, %out_arg: buffer) {
+  %lhs, %rhs, %out = buffer.assume.alignment %lhs_arg, %rhs_arg, %out_arg {minimum_alignment = 64} : buffer, buffer, buffer
+  %origin = index.constant 0 : offset
+  %lhs_view = buffer.view %lhs[%origin] : buffer -> view<16x64xbf16>
+  %rhs_view = buffer.view %rhs[%origin] : buffer -> view<16x64xbf16>
+  %out_view = buffer.view %out[%origin] : buffer -> view<8x8xf32>
+  %m = index.constant 8 : index
+  %n = index.constant 8 : index
+  %k = index.constant 8 : index
+  %schema = encoding.define #encoding.operand<element_format=bfp16ebs8, payload_elements=64, payload_packing=target_fragment, payload_registers=18, rounding=flush_subnormal> : encoding<schema>
+  %begin = index.constant 0 : index
+  %end = index.constant 16 : index
+  %step = index.constant 1 : index
+  %acc_init = vector.splatf 0.0 : vector<64xf32>
+  %acc0 = vector.fragment<init> %acc_init shape [%m, %n] : vector<64xf32>
+  %acc = scf.for %it = [%begin to %end step %step](%a = %acc0 : vector<64xf32>) -> (vector<64xf32>) {
+    %lv = vector.load %lhs_view[%it, 0] : view<16x64xbf16> -> vector<64xbf16>
+    %rv = vector.load %rhs_view[%it, 0] : view<16x64xbf16> -> vector<64xbf16>
+    %le = vector.encode %lv using %schema : vector<64xbf16>, encoding<schema> -> vector<72xi8>
+    %re = vector.encode %rv using %schema : vector<64xbf16>, encoding<schema> -> vector<72xi8>
+    %lf = vector.fragment<lhs> %le shape [%m, %k] using {schema = %schema : encoding<schema>} : vector<72xi8>
+    %rf = vector.fragment<rhs> %re shape [%k, %n] using {schema = %schema : encoding<schema>} : vector<72xi8>
+    %next = vector.mma %lf, %rf, %a : vector<72xi8>, vector<72xi8>, vector<64xf32>
+    scf.yield %next : vector<64xf32>
+  }
+  vector.fragment.store<result> %acc, %out_view[0, 0] shape [%m, %n] : vector<64xf32>, view<8x8xf32>
+  kernel.return
+}

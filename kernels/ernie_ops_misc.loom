@@ -1,0 +1,634 @@
+// Native gfx1151 ERNIE-5.5 Milestone 3C runtime kernels (mHC broadcast, DSA batched GEMV, MoE reduce, 2-stage argmax, bf16->f16).
+
+amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_mhc_broadcast_4x_bf16(
+    %tid: reg<amdgpu.vgpr>, %t_bid: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>, %res_base: reg<amdgpu.sgpr x2>,
+    %ss_base: reg<amdgpu.sgpr x2>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 32} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %wave_v = v_lshrrev_b32_src0_inline %tid, 5
+  %wave_s = v_readfirstlane_b32 %wave_v
+  %s_8192 = s_mov_b32 8192
+  %s_32768 = s_mov_b32 32768
+  %x_row_s = s_mul_i32 %t_bid, %s_8192
+  %r_row_s = s_mul_i32 %t_bid, %s_32768
+  %x_row_v = v_mov_b32_copy %x_row_s
+  %r_row_v = v_mov_b32_copy %r_row_s
+  %tid_x16 = v_lshlrev_b32_src0_inline %tid, 4
+  %v_4096 = v_mov_b32 4096
+  %v_8192 = v_mov_b32 8192
+  %xa0 = v_add_u32 %x_row_v, %tid_x16
+  %xa1 = v_add_u32 %xa0, %v_4096
+  %x0 = global_load_b128_saddr %xa0, %x_base
+  %x1 = global_load_b128_saddr %xa1, %x_base
+  %r0_0 = v_add_u32 %r_row_v, %tid_x16
+  %r1_0 = v_add_u32 %r0_0, %v_8192
+  %r2_0 = v_add_u32 %r1_0, %v_8192
+  %r3_0 = v_add_u32 %r2_0, %v_8192
+  %r0_1 = v_add_u32 %r0_0, %v_4096
+  %r1_1 = v_add_u32 %r1_0, %v_4096
+  %r2_1 = v_add_u32 %r2_0, %v_4096
+  %r3_1 = v_add_u32 %r3_0, %v_4096
+  global_store_b128_saddr %r0_0, %x0, %res_base
+  global_store_b128_saddr %r1_0, %x0, %res_base
+  global_store_b128_saddr %r2_0, %x0, %res_base
+  global_store_b128_saddr %r3_0, %x0, %res_base
+  global_store_b128_saddr %r0_1, %x1, %res_base
+  global_store_b128_saddr %r1_1, %x1, %res_base
+  global_store_b128_saddr %r2_1, %x1, %res_base
+  global_store_b128_saddr %r3_1, %x1, %res_base
+  %a0 = v_mov_b32 0
+  %e0_0 = slice %x0[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a1 = v_dot2_f32_bf16 %e0_0, %e0_0, %a0
+  %e0_1 = slice %x0[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a2 = v_dot2_f32_bf16 %e0_1, %e0_1, %a1
+  %e0_2 = slice %x0[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a3 = v_dot2_f32_bf16 %e0_2, %e0_2, %a2
+  %e0_3 = slice %x0[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a4 = v_dot2_f32_bf16 %e0_3, %e0_3, %a3
+  %e1_0 = slice %x1[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a5 = v_dot2_f32_bf16 %e1_0, %e1_0, %a4
+  %e1_1 = slice %x1[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a6 = v_dot2_f32_bf16 %e1_1, %e1_1, %a5
+  %e1_2 = slice %x1[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a7 = v_dot2_f32_bf16 %e1_2, %e1_2, %a6
+  %e1_3 = slice %x1[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a8 = v_dot2_f32_bf16 %e1_3, %e1_3, %a7
+  %d1 = v_add_f32_dpp16 %a8, %a8 {dpp_ctrl = 353}
+  %d2 = v_add_f32_dpp16 %d1, %d1 {dpp_ctrl = 354}
+  %d4 = v_add_f32_dpp16 %d2, %d2 {dpp_ctrl = 356}
+  %d8 = v_add_f32_dpp16 %d4, %d4 {dpp_ctrl = 360}
+  %p16 = v_permlanex16_b32_src12_inline %d8, 0, 0
+  %wsum = v_add_f32 %d8, %p16
+  %w_x4 = v_lshlrev_b32_src0_inline %wave_v, 2
+  %w_lds = v_add_u32 %lds_base, %w_x4
+  ds_write_b32 %w_lds, %wsum
+  s_barrier
+  %s_0 = s_mov_b32 0
+  %is_w0 = s_cmp_eq_i32 %wave_s, %s_0
+  low.cond_br %is_w0, ^store, ^exit : reg<amdgpu.scc>
+^store:
+  %lo = ds_read_b128 %lds_base {offset = 0}
+  %hi = ds_read_b128 %lds_base {offset = 16}
+  %b0 = slice %lo[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b1 = slice %lo[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b2 = slice %lo[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b3 = slice %lo[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b4 = slice %hi[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b5 = slice %hi[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b6 = slice %hi[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %b7 = slice %hi[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %t01 = v_add_f32 %b0, %b1
+  %t23 = v_add_f32 %b2, %b3
+  %t45 = v_add_f32 %b4, %b5
+  %t67 = v_add_f32 %b6, %b7
+  %t03 = v_add_f32 %t01, %t23
+  %t47 = v_add_f32 %t45, %t67
+  %tot = v_add_f32 %t03, %t47
+  %c_4f = v_mov_b32 1082130432
+  %ss4 = v_mul_f32 %tot, %c_4f
+  %s_4 = s_mov_b32 4
+  %ss_off_s = s_mul_i32 %t_bid, %s_4
+  %ss_off_v = v_mov_b32_copy %ss_off_s
+  global_store_b32_saddr %ss_off_v, %ss4, %ss_base
+  low.br ^exit
+^exit:
+  return
+}
+kernel.def export("mhc_broadcast_4x_bf16") @mhc_broadcast_4x_bf16(%T: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%x: buffer, %res: buffer, %ss: buffer) {
+  %tid = kernel.workitem.id<x> : index
+  %t_bid = kernel.workgroup.id<x> : index
+  %tid_i32 = index.cast %tid : index to i32
+  %t_i32 = index.cast %t_bid : index to i32
+  %tid_v = vector.splat %tid_i32 : vector<1xi32>
+  low.invoke @w_mhc_broadcast_4x_bf16(%tid_v, %t_i32, %x, %res, %ss)
+      : (vector<1xi32>, i32, buffer, buffer, buffer)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsa_batched_bf16_gemv(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>, %h_bid: reg<amdgpu.sgpr>, %t_bid: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>, %w_base: reg<amdgpu.sgpr x2>, %out_base: reg<amdgpu.sgpr x2>,
+    %H_dim: reg<amdgpu.sgpr>, %M_dim: reg<amdgpu.sgpr>, %K_bytes: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 32} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %lane = v_and_b32_src0_inline %tid, 31
+  %wave_v = v_lshrrev_b32_src0_inline %tid, 5
+  %wave_s = v_readfirstlane_b32 %wave_v
+  %s_8 = s_mov_b32 8
+  %bx8 = s_mul_i32 %bx, %s_8
+  %row_s = s_add_u32 %bx8, %wave_s
+  %th_s = s_mul_i32 %t_bid, %H_dim
+  %thh_s = s_add_u32 %th_s, %h_bid
+  %x_row_s = s_mul_i32 %thh_s, %K_bytes
+  %hm_s = s_mul_i32 %h_bid, %M_dim
+  %hmr_s = s_add_u32 %hm_s, %row_s
+  %w_row_s = s_mul_i32 %hmr_s, %K_bytes
+  %x_row_v = v_mov_b32_copy %x_row_s
+  %w_row_v = v_mov_b32_copy %w_row_s
+  %lane_x4 = v_lshlrev_b32_src0_inline %lane, 2
+  %xp0 = v_add_u32 %x_row_v, %lane_x4
+  %wp0 = v_add_u32 %w_row_v, %lane_x4
+  %s_0 = s_mov_b32 0
+  %s_128 = s_mov_b32 128
+  %v_128 = v_mov_b32 128
+  %acc0 = v_mov_b32 0
+  low.br ^loop(%s_0: reg<amdgpu.sgpr>, %xp0: reg<amdgpu.vgpr>, %wp0: reg<amdgpu.vgpr>, %acc0: reg<amdgpu.vgpr>)
+^loop(%kb: reg<amdgpu.sgpr>, %xp: reg<amdgpu.vgpr>, %wp: reg<amdgpu.vgpr>, %acc: reg<amdgpu.vgpr>):
+  %more = s_cmp_lt_u32 %kb, %K_bytes
+  low.cond_br %more, ^body, ^done : reg<amdgpu.scc>
+^body:
+  %vx = global_load_b32_saddr %xp, %x_base
+  %vw = global_load_b32_saddr %wp, %w_base {slc = 1, dlc = 1}
+  %an = v_dot2_f32_bf16 %vx, %vw, %acc
+  %kb_n = s_add_u32 %kb, %s_128
+  %xp_n = v_add_u32 %xp, %v_128
+  %wp_n = v_add_u32 %wp, %v_128
+  low.br ^loop(%kb_n: reg<amdgpu.sgpr>, %xp_n: reg<amdgpu.vgpr>, %wp_n: reg<amdgpu.vgpr>, %an: reg<amdgpu.vgpr>)
+^done:
+  %r1 = v_add_f32_dpp16 %acc, %acc {dpp_ctrl = 353}
+  %r2 = v_add_f32_dpp16 %r1, %r1 {dpp_ctrl = 354}
+  %r4 = v_add_f32_dpp16 %r2, %r2 {dpp_ctrl = 356}
+  %r8 = v_add_f32_dpp16 %r4, %r4 {dpp_ctrl = 360}
+  %p16 = v_permlanex16_b32_src12_inline %r8, 0, 0
+  %sum = v_add_f32 %r8, %p16
+  %w_x4 = v_lshlrev_b32_src0_inline %wave_v, 2
+  %w_lds = v_add_u32 %lds_base, %w_x4
+  ds_write_b32 %w_lds, %sum
+  s_barrier
+  %is_w0 = s_cmp_eq_i32 %wave_s, %s_0
+  low.cond_br %is_w0, ^store, ^exit : reg<amdgpu.scc>
+^store:
+  %c_7fff = v_mov_b32 32767
+  %v03 = ds_read_b128 %lds_base {offset = 0}
+  %v47 = ds_read_b128 %lds_base {offset = 16}
+  %f0 = slice %v03[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f1 = slice %v03[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f2 = slice %v03[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f3 = slice %v03[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f4 = slice %v47[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f5 = slice %v47[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f6 = slice %v47[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %f7 = slice %v47[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %d0_lr = v_add_u32 %f0, %c_7fff
+  %d0_hr = v_add_u32 %f1, %c_7fff
+  %p0 = v_perm_b32_src2_lit %d0_hr, %d0_lr, 117834498
+  %d1_lr = v_add_u32 %f2, %c_7fff
+  %d1_hr = v_add_u32 %f3, %c_7fff
+  %p1 = v_perm_b32_src2_lit %d1_hr, %d1_lr, 117834498
+  %d2_lr = v_add_u32 %f4, %c_7fff
+  %d2_hr = v_add_u32 %f5, %c_7fff
+  %p2 = v_perm_b32_src2_lit %d2_hr, %d2_lr, 117834498
+  %d3_lr = v_add_u32 %f6, %c_7fff
+  %d3_hr = v_add_u32 %f7, %c_7fff
+  %p3 = v_perm_b32_src2_lit %d3_hr, %d3_lr, 117834498
+  %pk4 = concat(%p0, %p1, %p2, %p3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  %s_2 = s_mov_b32 2
+  %out_hm_s = s_mul_i32 %thh_s, %M_dim
+  %out_idx_s = s_add_u32 %out_hm_s, %bx8
+  %out_off_s = s_mul_i32 %out_idx_s, %s_2
+  %out_off_v = v_mov_b32_copy %out_off_s
+  global_store_b128_saddr %out_off_v, %pk4, %out_base
+  low.br ^exit
+^exit:
+  return
+}
+kernel.def export("dsa_batched_bf16_gemv") @dsa_batched_bf16_gemv(%gx: index, %H: index, %T: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %H, %T) workgroup_size(%wg, %one, %one) : index
+} launch(%x: buffer, %w: buffer, %out: buffer, %H_dim: i32, %M_dim: i32, %K_bytes: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %h_bid = kernel.workgroup.id<y> : index
+  %t_bid = kernel.workgroup.id<z> : index
+  %tid_i32 = index.cast %tid : index to i32
+  %bx_i32 = index.cast %bx : index to i32
+  %h_i32 = index.cast %h_bid : index to i32
+  %t_i32 = index.cast %t_bid : index to i32
+  %tid_v = vector.splat %tid_i32 : vector<1xi32>
+  low.invoke @w_dsa_batched_bf16_gemv(%tid_v, %bx_i32, %h_i32, %t_i32, %x, %w, %out, %H_dim, %M_dim, %K_bytes)
+      : (vector<1xi32>, i32, i32, i32, buffer, buffer, buffer, i32, i32, i32)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_moe_weighted_reduce_topk10_bf16(
+    %tid: reg<amdgpu.vgpr>, %t_bid: reg<amdgpu.sgpr>,
+    %exp_base: reg<amdgpu.sgpr x2>, %w_base: reg<amdgpu.sgpr x2>,
+    %out_base: reg<amdgpu.sgpr x2>) asm {
+  %c_hi16 = v_mov_b32 4294901760
+  %c_7fff = v_mov_b32 32767
+  %s_4096 = s_mov_b32 4096
+  %s_40960 = s_mov_b32 40960
+  %s_40 = s_mov_b32 40
+  %e_tok_s = s_mul_i32 %t_bid, %s_40960
+  %w_tok_s = s_mul_i32 %t_bid, %s_40
+  %o_tok_s = s_mul_i32 %t_bid, %s_4096
+  %e_tok_v = v_mov_b32_copy %e_tok_s
+  %w_tok_v = v_mov_b32_copy %w_tok_s
+  %o_tok_v = v_mov_b32_copy %o_tok_s
+  %tid_x16 = v_lshlrev_b32_src0_inline %tid, 4
+  %ep0 = v_add_u32 %e_tok_v, %tid_x16
+  %oa = v_add_u32 %o_tok_v, %tid_x16
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_10 = s_mov_b32 10
+  %v_4 = v_mov_b32 4
+  %v_4096 = v_mov_b32 4096
+  %z0 = v_mov_b32 0
+  %z1 = v_mov_b32 0
+  %z2 = v_mov_b32 0
+  %z3 = v_mov_b32 0
+  %z4 = v_mov_b32 0
+  %z5 = v_mov_b32 0
+  %z6 = v_mov_b32 0
+  %z7 = v_mov_b32 0
+  low.br ^rloop(%s_0: reg<amdgpu.sgpr>, %ep0: reg<amdgpu.vgpr>, %w_tok_v: reg<amdgpu.vgpr>, %z0: reg<amdgpu.vgpr>, %z1: reg<amdgpu.vgpr>, %z2: reg<amdgpu.vgpr>, %z3: reg<amdgpu.vgpr>, %z4: reg<amdgpu.vgpr>, %z5: reg<amdgpu.vgpr>, %z6: reg<amdgpu.vgpr>, %z7: reg<amdgpu.vgpr>)
+^rloop(%r: reg<amdgpu.sgpr>, %ep: reg<amdgpu.vgpr>, %wp: reg<amdgpu.vgpr>, %a0: reg<amdgpu.vgpr>, %a1: reg<amdgpu.vgpr>, %a2: reg<amdgpu.vgpr>, %a3: reg<amdgpu.vgpr>, %a4: reg<amdgpu.vgpr>, %a5: reg<amdgpu.vgpr>, %a6: reg<amdgpu.vgpr>, %a7: reg<amdgpu.vgpr>):
+  %more = s_cmp_lt_u32 %r, %s_10
+  low.cond_br %more, ^rbody, ^rdone : reg<amdgpu.scc>
+^rbody:
+  %wt = global_load_b32_saddr %wp, %w_base
+  %ve = global_load_b128_saddr %ep, %exp_base
+  %e0 = slice %ve[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u0_lo = v_lshlrev_b32_src0_inline %e0, 16
+  %u0_hi = v_and_b32 %e0, %c_hi16
+  %n0 = v_fma_f32 %u0_lo, %wt, %a0
+  %n1 = v_fma_f32 %u0_hi, %wt, %a1
+  %e1 = slice %ve[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u1_lo = v_lshlrev_b32_src0_inline %e1, 16
+  %u1_hi = v_and_b32 %e1, %c_hi16
+  %n2 = v_fma_f32 %u1_lo, %wt, %a2
+  %n3 = v_fma_f32 %u1_hi, %wt, %a3
+  %e2 = slice %ve[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u2_lo = v_lshlrev_b32_src0_inline %e2, 16
+  %u2_hi = v_and_b32 %e2, %c_hi16
+  %n4 = v_fma_f32 %u2_lo, %wt, %a4
+  %n5 = v_fma_f32 %u2_hi, %wt, %a5
+  %e3 = slice %ve[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u3_lo = v_lshlrev_b32_src0_inline %e3, 16
+  %u3_hi = v_and_b32 %e3, %c_hi16
+  %n6 = v_fma_f32 %u3_lo, %wt, %a6
+  %n7 = v_fma_f32 %u3_hi, %wt, %a7
+  %r_n = s_add_u32 %r, %s_1
+  %ep_n = v_add_u32 %ep, %v_4096
+  %wp_n = v_add_u32 %wp, %v_4
+  low.br ^rloop(%r_n: reg<amdgpu.sgpr>, %ep_n: reg<amdgpu.vgpr>, %wp_n: reg<amdgpu.vgpr>, %n0: reg<amdgpu.vgpr>, %n1: reg<amdgpu.vgpr>, %n2: reg<amdgpu.vgpr>, %n3: reg<amdgpu.vgpr>, %n4: reg<amdgpu.vgpr>, %n5: reg<amdgpu.vgpr>, %n6: reg<amdgpu.vgpr>, %n7: reg<amdgpu.vgpr>)
+^rdone:
+  %mr0_lr = v_add_u32 %a0, %c_7fff
+  %mr0_hr = v_add_u32 %a1, %c_7fff
+  %o0 = v_perm_b32_src2_lit %mr0_hr, %mr0_lr, 117834498
+  %mr1_lr = v_add_u32 %a2, %c_7fff
+  %mr1_hr = v_add_u32 %a3, %c_7fff
+  %o1 = v_perm_b32_src2_lit %mr1_hr, %mr1_lr, 117834498
+  %mr2_lr = v_add_u32 %a4, %c_7fff
+  %mr2_hr = v_add_u32 %a5, %c_7fff
+  %o2 = v_perm_b32_src2_lit %mr2_hr, %mr2_lr, 117834498
+  %mr3_lr = v_add_u32 %a6, %c_7fff
+  %mr3_hr = v_add_u32 %a7, %c_7fff
+  %o3 = v_perm_b32_src2_lit %mr3_hr, %mr3_lr, 117834498
+  %out = concat(%o0, %o1, %o2, %o3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  global_store_b128_saddr %oa, %out, %out_base
+  return
+}
+kernel.def export("moe_weighted_reduce_topk10_bf16") @moe_weighted_reduce_topk10_bf16(%T: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%exp_out: buffer, %w: buffer, %out: buffer) {
+  %tid = kernel.workitem.id<x> : index
+  %t_bid = kernel.workgroup.id<x> : index
+  %tid_i32 = index.cast %tid : index to i32
+  %t_i32 = index.cast %t_bid : index to i32
+  %tid_v = vector.splat %tid_i32 : vector<1xi32>
+  low.invoke @w_moe_weighted_reduce_topk10_bf16(%tid_v, %t_i32, %exp_out, %w, %out)
+      : (vector<1xi32>, i32, buffer, buffer, buffer)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_argmax_f32_stage1(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>, %t_bid: reg<amdgpu.sgpr>,
+    %logits_base: reg<amdgpu.sgpr x2>, %pv_base: reg<amdgpu.sgpr x2>,
+    %pi_base: reg<amdgpu.sgpr x2>, %v_dim: reg<amdgpu.sgpr>, %gx_dim: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 64} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %c_maxu = v_mov_b32 2147483647
+  %c_ninf = v_mov_b32 4286578687
+  %wave_v = v_lshrrev_b32_src0_inline %tid, 5
+  %wave_s = v_readfirstlane_b32 %wave_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %s_256 = s_mov_b32 256
+  %s_4 = s_mov_b32 4
+  %blk_idx_s = s_mul_i32 %bx, %s_256
+  %blk_idx_v = v_mov_b32_copy %blk_idx_s
+  %g_idx = v_add_u32 %blk_idx_v, %tid
+  %row_elems_s = s_mul_i32 %t_bid, %v_dim
+  %row_bytes_s = s_mul_i32 %row_elems_s, %s_4
+  %row_bytes_v = v_mov_b32_copy %row_bytes_s
+  %g_idx_x4 = v_lshlrev_b32_src0_inline %g_idx, 2
+  %addr = v_add_u32 %row_bytes_v, %g_idx_x4
+  %val = global_load_b32_saddr %addr, %logits_base
+  %w1_p1 = v_mov_b32_dpp16 %val {dpp_ctrl = 353}
+  %w1_m1 = v_max_f32 %val, %w1_p1
+  %w1_p2 = v_mov_b32_dpp16 %w1_m1 {dpp_ctrl = 354}
+  %w1_m2 = v_max_f32 %w1_m1, %w1_p2
+  %w1_p4 = v_mov_b32_dpp16 %w1_m2 {dpp_ctrl = 356}
+  %w1_m4 = v_max_f32 %w1_m2, %w1_p4
+  %w1_p8 = v_mov_b32_dpp16 %w1_m4 {dpp_ctrl = 360}
+  %w1_m8 = v_max_f32 %w1_m4, %w1_p8
+  %w1_p16 = v_permlanex16_b32_src12_inline %w1_m8, 0, 0
+  %w1_wmax = v_max_f32 %w1_m8, %w1_p16
+  %w1_eq = v_cmp_eq_f32 %val, %w1_wmax
+  %w1_ci = v_cndmask_b32 %c_maxu, %g_idx, %w1_eq
+  %w1_i1p = v_mov_b32_dpp16 %w1_ci {dpp_ctrl = 353}
+  %w1_i1 = v_min_u32 %w1_ci, %w1_i1p
+  %w1_i2p = v_mov_b32_dpp16 %w1_i1 {dpp_ctrl = 354}
+  %w1_i2 = v_min_u32 %w1_i1, %w1_i2p
+  %w1_i4p = v_mov_b32_dpp16 %w1_i2 {dpp_ctrl = 356}
+  %w1_i4 = v_min_u32 %w1_i2, %w1_i4p
+  %w1_i8p = v_mov_b32_dpp16 %w1_i4 {dpp_ctrl = 360}
+  %w1_i8 = v_min_u32 %w1_i4, %w1_i8p
+  %w1_i16p = v_permlanex16_b32_src12_inline %w1_i8, 0, 0
+  %w1_widx = v_min_u32 %w1_i8, %w1_i16p
+  %w_x4 = v_lshlrev_b32_src0_inline %wave_v, 2
+  %lv_p = v_add_u32 %lds_base, %w_x4
+  %v_32 = v_mov_b32 32
+  %li_p = v_add_u32 %lv_p, %v_32
+  ds_write_b32 %lv_p, %w1_wmax
+  ds_write_b32 %li_p, %w1_widx
+  s_barrier
+  %s_0 = s_mov_b32 0
+  %is_w0 = s_cmp_eq_i32 %wave_s, %s_0
+  low.cond_br %is_w0, ^fin, ^exit : reg<amdgpu.scc>
+^fin:
+  %v_7 = v_mov_b32 7
+  %l7 = v_min_u32 %lane, %v_7
+  %l7_x4 = v_lshlrev_b32_src0_inline %l7, 2
+  %rv_p = v_add_u32 %lds_base, %l7_x4
+  %ri_p = v_add_u32 %rv_p, %v_32
+  %rv = ds_read_b32 %rv_p
+  %ri = ds_read_b32 %ri_p
+  %w2_p1 = v_mov_b32_dpp16 %rv {dpp_ctrl = 353}
+  %w2_m1 = v_max_f32 %rv, %w2_p1
+  %w2_p2 = v_mov_b32_dpp16 %w2_m1 {dpp_ctrl = 354}
+  %w2_m2 = v_max_f32 %w2_m1, %w2_p2
+  %w2_p4 = v_mov_b32_dpp16 %w2_m2 {dpp_ctrl = 356}
+  %w2_m4 = v_max_f32 %w2_m2, %w2_p4
+  %w2_p8 = v_mov_b32_dpp16 %w2_m4 {dpp_ctrl = 360}
+  %w2_m8 = v_max_f32 %w2_m4, %w2_p8
+  %w2_p16 = v_permlanex16_b32_src12_inline %w2_m8, 0, 0
+  %w2_wmax = v_max_f32 %w2_m8, %w2_p16
+  %w2_eq = v_cmp_eq_f32 %rv, %w2_wmax
+  %w2_ci = v_cndmask_b32 %c_maxu, %ri, %w2_eq
+  %w2_i1p = v_mov_b32_dpp16 %w2_ci {dpp_ctrl = 353}
+  %w2_i1 = v_min_u32 %w2_ci, %w2_i1p
+  %w2_i2p = v_mov_b32_dpp16 %w2_i1 {dpp_ctrl = 354}
+  %w2_i2 = v_min_u32 %w2_i1, %w2_i2p
+  %w2_i4p = v_mov_b32_dpp16 %w2_i2 {dpp_ctrl = 356}
+  %w2_i4 = v_min_u32 %w2_i2, %w2_i4p
+  %w2_i8p = v_mov_b32_dpp16 %w2_i4 {dpp_ctrl = 360}
+  %w2_i8 = v_min_u32 %w2_i4, %w2_i8p
+  %w2_i16p = v_permlanex16_b32_src12_inline %w2_i8, 0, 0
+  %w2_widx = v_min_u32 %w2_i8, %w2_i16p
+  %out_row_s = s_mul_i32 %t_bid, %gx_dim
+  %out_idx_s = s_add_u32 %out_row_s, %bx
+  %out_off_s = s_mul_i32 %out_idx_s, %s_4
+  %out_off_v = v_mov_b32_copy %out_off_s
+  global_store_b32_saddr %out_off_v, %w2_wmax, %pv_base
+  global_store_b32_saddr %out_off_v, %w2_widx, %pi_base
+  low.br ^exit
+^exit:
+  return
+}
+kernel.def export("argmax_f32_stage1") @argmax_f32_stage1(%gx: index, %T: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %T, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%logits: buffer, %pv: buffer, %pi: buffer, %v_dim: i32, %gx_dim: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %t_bid = kernel.workgroup.id<y> : index
+  %tid_i32 = index.cast %tid : index to i32
+  %bx_i32 = index.cast %bx : index to i32
+  %t_i32 = index.cast %t_bid : index to i32
+  %tid_v = vector.splat %tid_i32 : vector<1xi32>
+  low.invoke @w_argmax_f32_stage1(%tid_v, %bx_i32, %t_i32, %logits, %pv, %pi, %v_dim, %gx_dim)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, i32, i32)
+  kernel.return
+}
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_argmax_f32_stage2(
+    %lane: reg<amdgpu.vgpr>, %t_bid: reg<amdgpu.sgpr>,
+    %pv_base: reg<amdgpu.sgpr x2>, %pi_base: reg<amdgpu.sgpr x2>,
+    %out_base: reg<amdgpu.sgpr x2>, %gx_dim: reg<amdgpu.sgpr>) asm {
+  %c_maxu = v_mov_b32 2147483647
+  %c_ninf = v_mov_b32 4048988499
+  %s_0 = s_mov_b32 0
+  %s_4 = s_mov_b32 4
+  %s_32 = s_mov_b32 32
+  %gx_m1 = s_sub_u32 %gx_dim, %s_0
+  %s_1 = s_mov_b32 1
+  %gx_last_s = s_sub_u32 %gx_dim, %s_1
+  %gx_last_v = v_mov_b32_copy %gx_last_s
+  %row_elems_s = s_mul_i32 %t_bid, %gx_dim
+  %row_bytes_s = s_mul_i32 %row_elems_s, %s_4
+  %row_bytes_v = v_mov_b32_copy %row_bytes_s
+  low.br ^sloop(%s_0: reg<amdgpu.sgpr>, %c_ninf: reg<amdgpu.vgpr>, %c_maxu: reg<amdgpu.vgpr>)
+^sloop(%off: reg<amdgpu.sgpr>, %bv: reg<amdgpu.vgpr>, %bi: reg<amdgpu.vgpr>):
+  %more = s_cmp_lt_u32 %off, %gx_dim
+  low.cond_br %more, ^sbody, ^sdone : reg<amdgpu.scc>
+^sbody:
+  %off_v = v_mov_b32_copy %off
+  %idx_raw = v_add_u32 %off_v, %lane
+  %idx_cl = v_min_u32 %idx_raw, %gx_last_v
+  %idx_b = v_lshlrev_b32_src0_inline %idx_cl, 2
+  %paddr = v_add_u32 %row_bytes_v, %idx_b
+  %v_cur = global_load_b32_saddr %paddr, %pv_base
+  %i_cur = global_load_b32_saddr %paddr, %pi_base
+  %gt = v_cmp_gt_f32 %v_cur, %bv
+  %bv_n = v_cndmask_b32 %bv, %v_cur, %gt
+  %bi_n = v_cndmask_b32 %bi, %i_cur, %gt
+  %off_n = s_add_u32 %off, %s_32
+  low.br ^sloop(%off_n: reg<amdgpu.sgpr>, %bv_n: reg<amdgpu.vgpr>, %bi_n: reg<amdgpu.vgpr>)
+^sdone:
+  %f2_p1 = v_mov_b32_dpp16 %bv {dpp_ctrl = 353}
+  %f2_m1 = v_max_f32 %bv, %f2_p1
+  %f2_p2 = v_mov_b32_dpp16 %f2_m1 {dpp_ctrl = 354}
+  %f2_m2 = v_max_f32 %f2_m1, %f2_p2
+  %f2_p4 = v_mov_b32_dpp16 %f2_m2 {dpp_ctrl = 356}
+  %f2_m4 = v_max_f32 %f2_m2, %f2_p4
+  %f2_p8 = v_mov_b32_dpp16 %f2_m4 {dpp_ctrl = 360}
+  %f2_m8 = v_max_f32 %f2_m4, %f2_p8
+  %f2_p16 = v_permlanex16_b32_src12_inline %f2_m8, 0, 0
+  %f2_wmax = v_max_f32 %f2_m8, %f2_p16
+  %f2_eq = v_cmp_eq_f32 %bv, %f2_wmax
+  %f2_ci = v_cndmask_b32 %c_maxu, %bi, %f2_eq
+  %f2_i1p = v_mov_b32_dpp16 %f2_ci {dpp_ctrl = 353}
+  %f2_i1 = v_min_u32 %f2_ci, %f2_i1p
+  %f2_i2p = v_mov_b32_dpp16 %f2_i1 {dpp_ctrl = 354}
+  %f2_i2 = v_min_u32 %f2_i1, %f2_i2p
+  %f2_i4p = v_mov_b32_dpp16 %f2_i2 {dpp_ctrl = 356}
+  %f2_i4 = v_min_u32 %f2_i2, %f2_i4p
+  %f2_i8p = v_mov_b32_dpp16 %f2_i4 {dpp_ctrl = 360}
+  %f2_i8 = v_min_u32 %f2_i4, %f2_i8p
+  %f2_i16p = v_permlanex16_b32_src12_inline %f2_i8, 0, 0
+  %f2_widx = v_min_u32 %f2_i8, %f2_i16p
+  %out_off_s = s_mul_i32 %t_bid, %s_4
+  %out_off_v = v_mov_b32_copy %out_off_s
+  global_store_b32_saddr %out_off_v, %f2_widx, %out_base
+  return
+}
+kernel.def export("argmax_f32_stage2") @argmax_f32_stage2(%T: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 32 : index
+  kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%pv: buffer, %pi: buffer, %out: buffer, %gx_dim: i32) {
+  %lane = kernel.workitem.id<x> : index
+  %t_bid = kernel.workgroup.id<x> : index
+  %lane_i32 = index.cast %lane : index to i32
+  %t_i32 = index.cast %t_bid : index to i32
+  %lane_v = vector.splat %lane_i32 : vector<1xi32>
+  low.invoke @w_argmax_f32_stage2(%lane_v, %t_i32, %pv, %pi, %out, %gx_dim)
+      : (vector<1xi32>, i32, buffer, buffer, buffer, i32)
+  kernel.return
+}
+
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_bf16_to_f16_cast(
+    %tid: reg<amdgpu.vgpr>, %bid: reg<amdgpu.sgpr>,
+    %in_base: reg<amdgpu.sgpr x2>, %out_base: reg<amdgpu.sgpr x2>) asm {
+  %c_hi16 = v_mov_b32 4294901760
+  %s_4096 = s_mov_b32 4096
+  %blk_s = s_mul_i32 %bid, %s_4096
+  %blk_v = v_mov_b32_copy %blk_s
+  %tid_x16 = v_lshlrev_b32_src0_inline %tid, 4
+  %addr = v_add_u32 %blk_v, %tid_x16
+  %v = global_load_b128_saddr %addr, %in_base
+  %w0 = slice %v[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u0_lo = v_lshlrev_b32_src0_inline %w0, 16
+  %u0_hi = v_and_b32 %w0, %c_hi16
+  %o0 = v_cvt_pk_rtz_f16_f32 %u0_lo, %u0_hi
+  %w1 = slice %v[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u1_lo = v_lshlrev_b32_src0_inline %w1, 16
+  %u1_hi = v_and_b32 %w1, %c_hi16
+  %o1 = v_cvt_pk_rtz_f16_f32 %u1_lo, %u1_hi
+  %w2 = slice %v[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u2_lo = v_lshlrev_b32_src0_inline %w2, 16
+  %u2_hi = v_and_b32 %w2, %c_hi16
+  %o2 = v_cvt_pk_rtz_f16_f32 %u2_lo, %u2_hi
+  %w3 = slice %v[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %u3_lo = v_lshlrev_b32_src0_inline %w3, 16
+  %u3_hi = v_and_b32 %w3, %c_hi16
+  %o3 = v_cvt_pk_rtz_f16_f32 %u3_lo, %u3_hi
+  %out = concat(%o0, %o1, %o2, %o3) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x4>
+  global_store_b128_saddr %addr, %out, %out_base
+  return
+}
+kernel.def export("bf16_to_f16_cast") @bf16_to_f16_cast(%gx: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%in_buf: buffer, %out_buf: buffer) {
+  %tid = kernel.workitem.id<x> : index
+  %bid = kernel.workgroup.id<x> : index
+  %tid_i32 = index.cast %tid : index to i32
+  %bid_i32 = index.cast %bid : index to i32
+  %tid_v = vector.splat %tid_i32 : vector<1xi32>
+  low.invoke @w_bf16_to_f16_cast(%tid_v, %bid_i32, %in_buf, %out_buf)
+      : (vector<1xi32>, i32, buffer, buffer)
+  kernel.return
+}
+
+// Fused BF16->F32 + ERNIE-5.5 MultiMax: logits_bf16[T, V] -> logits_f32[T, V] (V % 512 == 0; 201216 = 393 * 512? Wait: 201216 / 256 = 786 exact, 201216 / 512 = 393 exact!)
+// WG: (256, 1, 1), Grid: (V / 512, T, 1) -> each thread reads 1x b32 (2 bf16), applies MultiMax, writes 2x b32 (2 f32).
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_bf16_to_f32_multimax(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>, %t_bid: reg<amdgpu.sgpr>,
+    %in_base: reg<amdgpu.sgpr x2>, %ranges_base: reg<amdgpu.sgpr x2>,
+    %ts_base: reg<amdgpu.sgpr x2>, %out_base: reg<amdgpu.sgpr x2>,
+    %v_dim: reg<amdgpu.sgpr>) asm {
+  %c_hi16 = v_mov_b32 4294901760
+  %v_0 = v_mov_b32 0
+  %rg = global_load_b128_saddr %v_0, %ranges_base
+  %ts = global_load_b128_saddr %v_0, %ts_base
+  %r0 = slice %rg[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %r1 = slice %rg[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %r2 = slice %rg[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %r3 = slice %rg[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %t0 = slice %ts[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %t1 = slice %ts[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %t2 = slice %ts[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %t3 = slice %ts[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %s_2 = s_mov_b32 2
+  %s_4 = s_mov_b32 4
+  %s_512 = s_mov_b32 512
+  %tok_e_s = s_mul_i32 %t_bid, %v_dim
+  %blk_e_s = s_mul_i32 %bx, %s_512
+  %base_e_s = s_add_u32 %tok_e_s, %blk_e_s
+  %in_base_s = s_mul_i32 %base_e_s, %s_2
+  %out_base_s = s_mul_i32 %base_e_s, %s_4
+  %in_base_v = v_mov_b32_copy %in_base_s
+  %out_base_v = v_mov_b32_copy %out_base_s
+  %tid_x4 = v_lshlrev_b32_src0_inline %tid, 2
+  %tid_x8 = v_lshlrev_b32_src0_inline %tid, 3
+  %in_addr = v_add_u32 %in_base_v, %tid_x4
+  %out_addr0 = v_add_u32 %out_base_v, %tid_x8
+  %v_4 = v_mov_b32 4
+  %out_addr1 = v_add_u32 %out_addr0, %v_4
+  %pk = global_load_b32_saddr %in_addr, %in_base
+  %x0 = v_lshlrev_b32_src0_inline %pk, 16
+  %x1 = v_and_b32 %pk, %c_hi16
+  // elem 0
+  %d00 = v_sub_f32 %r0, %x0
+  %a0 = v_max_f32 %d00, %v_0
+  %d01 = v_sub_f32 %x0, %r1
+  %b0 = v_max_f32 %d01, %v_0
+  %d02 = v_sub_f32 %r2, %x0
+  %c0 = v_max_f32 %d02, %v_0
+  %d03 = v_sub_f32 %x0, %r3
+  %dd0 = v_max_f32 %d03, %v_0
+  %c0s = v_mul_f32 %c0, %c0
+  %d0s = v_mul_f32 %dd0, %dd0
+  %y01 = v_fma_f32 %t0, %a0, %x0
+  %y02 = v_fma_f32 %t1, %b0, %y01
+  %y03 = v_fma_f32 %t2, %c0s, %y02
+  %y04 = v_fma_f32 %t3, %d0s, %y03
+  // elem 1
+  %d10 = v_sub_f32 %r0, %x1
+  %a1 = v_max_f32 %d10, %v_0
+  %d11 = v_sub_f32 %x1, %r1
+  %b1 = v_max_f32 %d11, %v_0
+  %d12 = v_sub_f32 %r2, %x1
+  %c1 = v_max_f32 %d12, %v_0
+  %d13 = v_sub_f32 %x1, %r3
+  %dd1 = v_max_f32 %d13, %v_0
+  %c1s = v_mul_f32 %c1, %c1
+  %d1s = v_mul_f32 %dd1, %dd1
+  %y11 = v_fma_f32 %t0, %a1, %x1
+  %y12 = v_fma_f32 %t1, %b1, %y11
+  %y13 = v_fma_f32 %t2, %c1s, %y12
+  %y14 = v_fma_f32 %t3, %d1s, %y13
+  global_store_b32_saddr %out_addr0, %y04, %out_base
+  global_store_b32_saddr %out_addr1, %y14, %out_base
+  return
+}
+
+kernel.def export("bf16_to_f32_multimax") @bf16_to_f32_multimax(%gx: index, %T: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %T, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%in_bf16: buffer, %ranges: buffer, %ts: buffer, %out_f32: buffer, %v_dim: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %t_bid = kernel.workgroup.id<y> : index
+  %tid_i32 = index.cast %tid : index to i32
+  %bx_i32 = index.cast %bx : index to i32
+  %t_i32 = index.cast %t_bid : index to i32
+  %tid_v = vector.splat %tid_i32 : vector<1xi32>
+  low.invoke @w_bf16_to_f32_multimax(%tid_v, %bx_i32, %t_i32, %in_bf16, %ranges, %ts, %out_f32, %v_dim)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, i32)
+  kernel.return
+}
