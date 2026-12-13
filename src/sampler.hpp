@@ -57,8 +57,25 @@ int32_t sample_from_probs(const float* probs, int V, SamplerRng& rng);
 int32_t sample_residual_probs(const float* p_target, const float* p_draft, int V, SamplerRng& rng);
 
 // E2 sparse/reusable-scratch API — bit-for-bit identical draws to the dense API above.
+struct SparseLogitCand {
+  int32_t id;
+  float logit;
+};
+
+inline bool can_gpu_sparse_filter(const SamplingParams& params, int V) noexcept {
+  if (params.temperature <= 0.0f || V <= 0) return false;
+  const bool need_topk = (params.top_k > 0 && params.top_k < V);
+  const bool need_topp = (params.top_p > 0.0f && params.top_p < 0.9999f);
+  return need_topk || need_topp;
+}
+
 float compute_filtered_probs_sparse(const float* logits, int V, const SamplingParams& params,
                                     SparseProbs& probs_out, SamplerScratch& scratch);
+
+// S4.1: Exact same filtered SparseProbs from GPU-pre-filtered (id, logit) candidates.
+float compute_filtered_probs_from_cands(const SparseLogitCand* cands_in, int count, float max_logit,
+                                        int V, const SamplingParams& params,
+                                        SparseProbs& probs_out, SamplerScratch& scratch);
 int32_t sample_from_sparse_probs(const SparseProbs& probs, SamplerRng& rng);
 int32_t sample_residual_sparse_probs(const SparseProbs& p_target, const SparseProbs& p_draft,
                                      SamplerRng& rng);

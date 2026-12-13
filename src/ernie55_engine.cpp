@@ -137,6 +137,10 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.dspark_aux_cat = alloc(size_t(T) * 3 * 4096 * 2, false);
   s.dspark_main_x  = alloc(size_t(T) * 4096 * 2, false);
   s.dspark_tok_buf = alloc(256 * 4, true);
+  s.sf_max_t       = std::max(T_dec, 64);
+  s.sf_delta       = alloc(size_t(s.sf_max_t) * 4, true);
+  s.sf_meta        = alloc(size_t(s.sf_max_t) * 8, true);
+  s.sf_cands       = alloc(size_t(s.sf_max_t) * 4096ULL * 8ULL, true);
   return s;
 }
 
@@ -173,6 +177,7 @@ bool Ernie55Engine::init() {
   has_moe_dedup_  = try_load_module("ernie_ops_moe_dedup.hsaco", mod_moe_dedup_);
   has_moe_dedup8_ = try_load_module("ernie_ops_moe_dedup8.hsaco", mod_moe_dedup8_);
   has_moe_dedup16_ = try_load_module("ernie_ops_moe_dedup16.hsaco", mod_moe_dedup16_);
+  has_sparse_filter_ = try_load_module("ernie_ops_sparse_filter.hsaco", mod_sparse_filter_);
   has_c128_idx_   = try_load_module("ernie_ops_c128_indexer.hsaco", mod_c128_idx_);
   has_bf16_wmma_  = try_load_module("ernie_ops_bf16_wmma.hsaco", mod_bf16_wmma_);
   has_vha_wmma_    = try_load_module("ernie_ops_vha_wmma.hsaco", mod_vha_wmma_);
@@ -3483,6 +3488,150 @@ void Ernie55Engine::copy_target_logits_f32(int T, std::vector<float>& out_logits
   ctx_->copy_d2h(scratch_.logits_f32, 0, out_logits.data(), n * sizeof(float));
 }
 
+void Ernie55Engine::copy_target_logits_f32_row(int row, std::vector<float>& out_row, int vocab_v) const {
+  out_row.resize(static_cast<size_t>(vocab_v));
+  const size_t byte_off = static_cast<size_t>(row) * static_cast<size_t>(vocab_v) * sizeof(float);
+  ctx_->copy_d2h(scratch_.logits_f32, byte_off, out_row.data(), static_cast<size_t>(vocab_v) * sizeof(float));
+}
+
+bool Ernie55Engine::gpu_sparse_filter_enabled() const {
+  static const bool env_on = (!std::getenv("HTR_GPU_SPARSE_FILTER") || std::atoi(std::getenv("HTR_GPU_SPARSE_FILTER")) != 0);
+  if (!has_sparse_filter_) return false;
+  return (sf_override_ >= 0) ? (sf_override_ != 0) : env_on;
+}
+
+void Ernie55Engine::print_and_reset_sf_stats(const char* tag) const {
+  uint64_t tot = sf_hits_ + sf_ovfs_;
+  std::printf("  [SF-STATS %s] hits=%llu ovfs=%llu (hit_rate=%.1f%%, avg_cands=%.1f)\n",
+              tag, (unsigned long long)sf_hits_, (unsigned long long)sf_ovfs_,
+              tot ? 100.0 * double(sf_hits_) / double(tot) : 0.0,
+              sf_hits_ ? double(sf_cand_sum_) / double(sf_hits_) : 0.0);
+  sf_hits_ = sf_ovfs_ = sf_cand_sum_ = 0;
+}
+
+bool Ernie55Engine::run_gpu_sparse_filter(int T, int V, const float* deltas, double* out_gpu_ms) const {
+  if (!gpu_sparse_filter_enabled() || T <= 0 || T > scratch_.sf_max_t) return false;
+  auto t0 = out_gpu_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  std::memcpy(scratch_.sf_delta.host_ptr(), deltas, static_cast<size_t>(T) * sizeof(float));
+  struct { int32_t v_dim, cap; } sargs{V, SF_CAP};
+  hrx_buffer_ref_t srefs[4] = {
+      scratch_.logits_f32.ref(), scratch_.sf_delta.ref(),
+      scratch_.sf_meta.ref(), scratch_.sf_cands.ref()};
+  ctx_->dispatch(mod_sparse_filter_, "gpu_sparse_filter_logits_f32",
+                 static_cast<uint32_t>(T), 1, 1, srefs, 4, &sargs, sizeof(sargs));
+  ctx_->sync();
+  if (out_gpu_ms) {
+    *out_gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return true;
+}
+
+bool Ernie55Engine::run_dspark_draft_step_filtered_gpu(const std::vector<int32_t>& prev_toks,
+                                                       int step, int K, int B, int V,
+                                                       const float* deltas,
+                                                       std::vector<float>& fallback_logits_f32,
+                                                       double* out_gpu_ms,
+                                                       double* out_d2h_ms) {
+  if (!gpu_sparse_filter_enabled() || B <= 0 || B > scratch_.sf_max_t) {
+    run_dspark_draft_step_logits_gpu(prev_toks, step, K, B, fallback_logits_f32, out_gpu_ms, out_d2h_ms, V);
+    return false;
+  }
+  const int GX = V / 256;
+  const bool prof = (out_gpu_ms != nullptr);
+  auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  auto* dtok_p = static_cast<int32_t*>(scratch_.dspark_tok_buf.host_ptr());
+  for (int b = 0; b < B; ++b) dtok_p[b * 16 + step] = prev_toks[b];
+  std::memcpy(scratch_.sf_delta.host_ptr(), deltas, static_cast<size_t>(B) * sizeof(float));
+  hrx_buffer_ref_t mrefs[8] = {
+      scratch_.dspark_tok_buf.ref(), draft_.markov_w1_t.ref(),
+      draft_.markov_w2_q4.ref(), draft_.markov_w2_sc.ref(),
+      scratch_.logits_bf16.ref(), weights_.multimax_ranges.ref(), weights_.multimax_ts.ref(),
+      scratch_.logits_f32.ref()};
+  static const bool use_p29_dspark_rt = (!std::getenv("HTR_DSPARK_P29") || std::atoi(std::getenv("HTR_DSPARK_P29")) != 0);
+  if (has_p29_dspark_ && use_p29_dspark_rt && B >= 2 && B <= 8) {
+    struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, out_stride_b, b_dim; } mbargs{
+        step, 16, step * V * 2, K * V * 2, V * 4, B};
+    ctx_->dispatch(mod_p29_dspark_, "dspark_markov_q4_multimax_logits_f32_mb",
+                   static_cast<uint32_t>(GX), 1, 1, mrefs, 8, &mbargs, sizeof(mbargs));
+  } else {
+    struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, out_stride_b; } margs{
+        step, 16, step * V * 2, K * V * 2, V * 4};
+    ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_logits_f32_batch",
+                   static_cast<uint32_t>(GX), static_cast<uint32_t>(B), 1, mrefs, 8, &margs, sizeof(margs));
+  }
+  struct { int32_t v_dim, cap; } sargs{V, SF_CAP};
+  hrx_buffer_ref_t srefs[4] = {
+      scratch_.logits_f32.ref(), scratch_.sf_delta.ref(),
+      scratch_.sf_meta.ref(), scratch_.sf_cands.ref()};
+  ctx_->dispatch(mod_sparse_filter_, "gpu_sparse_filter_logits_f32",
+                 static_cast<uint32_t>(B), 1, 1, srefs, 4, &sargs, sizeof(sargs));
+  ctx_->sync();
+  if (out_gpu_ms) {
+    *out_gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return true;
+}
+
+float Ernie55Engine::resolve_filtered_probs_row(int row, int V, const SamplingParams& sp,
+                                                bool gpu_filtered, const float* fallback_all_logits,
+                                                SparseProbs& out_probs, SamplerScratch& scratch,
+                                                std::vector<float>& row_fallback_buf) const {
+  if (gpu_filtered && can_gpu_sparse_filter(sp, V)) {
+    const auto* meta_p = static_cast<const uint32_t*>(scratch_.sf_meta.host_ptr());
+    float max_logit = 0.0f;
+    std::memcpy(&max_logit, &meta_p[row * 2 + 0], 4);
+    const uint32_t raw_cnt = meta_p[row * 2 + 1];
+    if (raw_cnt > 0 && raw_cnt <= static_cast<uint32_t>(SF_CAP)) {
+      ++sf_hits_; sf_cand_sum_ += raw_cnt;
+      const auto* cands_p = static_cast<const SparseLogitCand*>(scratch_.sf_cands.host_ptr())
+                            + static_cast<size_t>(row) * static_cast<size_t>(SF_CAP);
+      return compute_filtered_probs_from_cands(cands_p, static_cast<int>(raw_cnt), max_logit,
+                                               V, sp, out_probs, scratch);
+    }
+    ++sf_ovfs_;
+    // Overflow (>SF_CAP) or non-sparse config: exact per-row D2H fallback
+    copy_target_logits_f32_row(row, row_fallback_buf, V);
+    return compute_filtered_probs_sparse(row_fallback_buf.data(), V, sp, out_probs, scratch);
+  }
+  if (gpu_filtered) {
+    copy_target_logits_f32_row(row, row_fallback_buf, V);
+    return compute_filtered_probs_sparse(row_fallback_buf.data(), V, sp, out_probs, scratch);
+  }
+  return compute_filtered_probs_sparse(fallback_all_logits + static_cast<size_t>(row) * static_cast<size_t>(V),
+                                       V, sp, out_probs, scratch);
+}
+
+int32_t Ernie55Engine::resolve_argmax_row(int row, int V, bool gpu_filtered,
+                                          const float* fallback_all_logits,
+                                          std::vector<float>& row_fallback_buf) const {
+  if (gpu_filtered) {
+    const auto* meta_p = static_cast<const uint32_t*>(scratch_.sf_meta.host_ptr());
+    const uint32_t raw_cnt = meta_p[row * 2 + 1];
+    if (raw_cnt > 0 && raw_cnt <= static_cast<uint32_t>(SF_CAP)) {
+      const auto* cands_p = static_cast<const SparseLogitCand*>(scratch_.sf_cands.host_ptr())
+                            + static_cast<size_t>(row) * static_cast<size_t>(SF_CAP);
+      int32_t best_id = cands_p[0].id;
+      float best_v = cands_p[0].logit;
+      for (uint32_t k = 1; k < raw_cnt; ++k) {
+        if (cands_p[k].logit > best_v || (cands_p[k].logit == best_v && cands_p[k].id < best_id)) {
+          best_v = cands_p[k].logit;
+          best_id = cands_p[k].id;
+        }
+      }
+      return best_id;
+    }
+    copy_target_logits_f32_row(row, row_fallback_buf, V);
+    const float* r = row_fallback_buf.data();
+    int32_t best_id = 0; float best_v = r[0];
+    for (int v = 1; v < V; ++v) if (r[v] > best_v) { best_v = r[v]; best_id = v; }
+    return best_id;
+  }
+  const float* r = fallback_all_logits + static_cast<size_t>(row) * static_cast<size_t>(V);
+  int32_t best_id = 0; float best_v = r[0];
+  for (int v = 1; v < V; ++v) if (r[v] > best_v) { best_v = r[v]; best_id = v; }
+  return best_id;
+}
+
 void Ernie55Engine::copy_draft_base_logits_bf16(int T, std::vector<uint16_t>& out_logits) const {
   const size_t n = static_cast<size_t>(T) * Ernie55Config::VOCAB_SIZE;
   out_logits.resize(n);
@@ -3578,10 +3727,13 @@ void Ernie55Engine::run_dspark_draft_prob_sparse(int seq_id, int32_t anchor_tok,
   if (static_cast<int>(out_probs.size()) < K) out_probs.resize(static_cast<size_t>(K));
 
   std::vector<int32_t> prev_vec(1, anchor_tok);
+  float d1 = can_gpu_sparse_filter(sp, V) ? (18.1f * sp.temperature) : -1.0f;
+  std::vector<float> row_fb;
   int used = 0;
   for (int i = 0; i < K; ++i) {
-    run_dspark_draft_step_logits_gpu(prev_vec, i, K, 1, draft_step_logits_, nullptr, nullptr, V);
-    (void)compute_filtered_probs_sparse(draft_step_logits_.data(), V, sp, out_probs[static_cast<size_t>(i)], sampler_scratch_);
+    bool gfilt = run_dspark_draft_step_filtered_gpu(prev_vec, i, K, 1, V, &d1, draft_step_logits_);
+    (void)resolve_filtered_probs_row(0, V, sp, gfilt, draft_step_logits_.data(),
+                                     out_probs[static_cast<size_t>(i)], sampler_scratch_, row_fb);
     int32_t tok = sample_from_sparse_probs(out_probs[static_cast<size_t>(i)], rng);
     float tok_conf = out_probs[static_cast<size_t>(i)].prob_of(tok);
     out_draft.push_back(tok);

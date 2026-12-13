@@ -188,14 +188,15 @@ float compute_filtered_probs_sparse(const float* logits, int V, const SamplingPa
   if (cands.empty()) {
     cands.push_back({max_z, 0});
   }
+  auto cand_cmp = [](const SamplerScratch::Cand& a, const SamplerScratch::Cand& b) {
+    return (a.z != b.z) ? (a.z > b.z) : (a.id < b.id);
+  };
   if (need_topk && static_cast<int>(cands.size()) > params.top_k) {
-    std::nth_element(cands.begin(), cands.begin() + params.top_k, cands.end(),
-                     [](const SamplerScratch::Cand& a, const SamplerScratch::Cand& b) { return a.z > b.z; });
+    std::nth_element(cands.begin(), cands.begin() + params.top_k, cands.end(), cand_cmp);
     cands.resize(static_cast<size_t>(params.top_k));
   }
   if (need_topp) {
-    std::sort(cands.begin(), cands.end(),
-              [](const SamplerScratch::Cand& a, const SamplerScratch::Cand& b) { return a.z > b.z; });
+    std::sort(cands.begin(), cands.end(), cand_cmp);
   }
 
   auto& exps = scratch.exps;
@@ -229,6 +230,80 @@ float compute_filtered_probs_sparse(const float* logits, int V, const SamplingPa
   }
   std::sort(probs_out.entries.begin(), probs_out.entries.end(),
             [](const SparseProbEntry& a, const SparseProbEntry& b) { return a.id < b.id; });
+  return max_p;
+}
+
+float compute_filtered_probs_from_cands(const SparseLogitCand* cands_in, int count, float max_logit,
+                                        int V, const SamplingParams& params,
+                                        SparseProbs& probs_out, SamplerScratch& scratch) {
+  probs_out.vocab_size = V;
+  probs_out.entries.clear();
+  probs_out.is_dense = false;
+  if (V <= 0 || count <= 0) {
+    probs_out.entries.push_back({0, 1.0f});
+    return 1.0f;
+  }
+  const float inv_t = 1.0f / params.temperature;
+  const float max_z = max_logit * inv_t;
+  const float cutoff = max_z - 18.0f;
+  const bool need_topk = (params.top_k > 0 && params.top_k < V);
+  const bool need_topp = (params.top_p > 0.0f && params.top_p < 0.9999f);
+
+  auto& cands = scratch.cands;
+  cands.clear();
+  if (static_cast<int>(cands.capacity()) < count) cands.reserve(static_cast<size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    float z = cands_in[i].logit * inv_t;
+    if (z >= cutoff) cands.push_back({z, cands_in[i].id});
+  }
+  if (cands.empty()) {
+    cands.push_back({max_z, cands_in[0].id});
+  }
+  auto cand_cmp = [](const SamplerScratch::Cand& a, const SamplerScratch::Cand& b) {
+    return (a.z != b.z) ? (a.z > b.z) : (a.id < b.id);
+  };
+  if (need_topk && static_cast<int>(cands.size()) > params.top_k) {
+    std::nth_element(cands.begin(), cands.begin() + params.top_k, cands.end(), cand_cmp);
+    cands.resize(static_cast<size_t>(params.top_k));
+  }
+  if (need_topp) {
+    std::sort(cands.begin(), cands.end(), cand_cmp);
+  } else {
+    std::sort(cands.begin(), cands.end(),
+              [](const SamplerScratch::Cand& a, const SamplerScratch::Cand& b) { return a.id < b.id; });
+  }
+  auto& exps = scratch.exps;
+  exps.resize(cands.size());
+  double sum = 0.0;
+  for (size_t k = 0; k < cands.size(); ++k) {
+    float e = std::exp(cands[k].z - max_z);
+    exps[k] = e;
+    sum += static_cast<double>(e);
+  }
+  size_t keep = cands.size();
+  if (need_topp && sum > 0.0) {
+    double thresh = static_cast<double>(params.top_p) * sum;
+    double cum = 0.0;
+    keep = 0;
+    for (size_t k = 0; k < cands.size(); ++k) {
+      cum += static_cast<double>(exps[k]);
+      ++keep;
+      if (cum >= thresh) break;
+    }
+    sum = cum;
+  }
+  float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 1.0f;
+  float max_p = 0.0f;
+  probs_out.entries.resize(keep);
+  for (size_t k = 0; k < keep; ++k) {
+    float p = exps[k] * inv_s;
+    probs_out.entries[k] = {cands[k].id, p};
+    if (p > max_p) max_p = p;
+  }
+  if (need_topp) {
+    std::sort(probs_out.entries.begin(), probs_out.entries.end(),
+              [](const SparseProbEntry& a, const SparseProbEntry& b) { return a.id < b.id; });
+  }
   return max_p;
 }
 

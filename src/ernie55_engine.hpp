@@ -152,6 +152,11 @@ struct Ernie55Scratchpad {
   HrxBuffer dspark_aux_cat;   // [T, 3 * 4096] bf16 (captured at target layers 40, 41, 42)
   HrxBuffer dspark_main_x;    // [T, 4096] bf16
   HrxBuffer dspark_tok_buf;   // [16] i32 ([0]=anchor, [1..K]=drafted tokens)
+  // S4.1 Zero-D2H GPU Sparse Logits Filter host-visible scratch
+  HrxBuffer sf_delta;         // [T_dec] f32
+  HrxBuffer sf_meta;          // [T_dec * 2] u32 ({max_logit_u32, raw_count})
+  HrxBuffer sf_cands;         // [T_dec * 2048] u64 ({i32 id, f32 logit})
+  int sf_max_t = 0;
   uint64_t total_bytes = 0;
 
   static Ernie55Scratchpad allocate(const HrxContext& ctx, int max_tokens, int max_seq_len = 8192);
@@ -296,6 +301,26 @@ class Ernie55Engine {
                                         int vocab_v = Ernie55Config::VOCAB_SIZE);
   // Copy post-MultiMax target FP32 logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
   void copy_target_logits_f32(int T, std::vector<float>& out_logits, int vocab_v = Ernie55Config::VOCAB_SIZE) const;
+  void copy_target_logits_f32_row(int row, std::vector<float>& out_row, int vocab_v = Ernie55Config::VOCAB_SIZE) const;
+  // S4.1 Zero-D2H GPU Sparse Logits Filter (100% bit-exact / 0-TV, opt-out HTR_GPU_SPARSE_FILTER=0)
+  static constexpr int SF_CAP = 4096;
+  bool gpu_sparse_filter_enabled() const;
+  void set_gpu_sparse_filter(bool on) { sf_override_ = on ? 1 : 0; }
+  void print_and_reset_sf_stats(const char* tag) const;
+  bool run_gpu_sparse_filter(int T, int V, const float* deltas, double* out_gpu_ms = nullptr) const;
+  bool run_dspark_draft_step_filtered_gpu(const std::vector<int32_t>& prev_toks,
+                                          int step, int K, int B, int V,
+                                          const float* deltas,
+                                          std::vector<float>& fallback_logits_f32,
+                                          double* out_gpu_ms = nullptr,
+                                          double* out_d2h_ms = nullptr);
+  float resolve_filtered_probs_row(int row, int V, const SamplingParams& sp,
+                                   bool gpu_filtered, const float* fallback_all_logits,
+                                   SparseProbs& out_probs, SamplerScratch& scratch,
+                                   std::vector<float>& row_fallback_buf) const;
+  int32_t resolve_argmax_row(int row, int V, bool gpu_filtered,
+                             const float* fallback_all_logits,
+                             std::vector<float>& row_fallback_buf) const;
   // Copy raw draft BF16 base logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
   void copy_draft_base_logits_bf16(int T, std::vector<uint16_t>& out_logits) const;
   const Ernie55DraftWeights& draft_weights() const { return draft_; }
@@ -362,6 +387,7 @@ class Ernie55Engine {
   HrxModule mod_moe_dedup_;
   HrxModule mod_moe_dedup8_;
   HrxModule mod_moe_dedup16_;
+  HrxModule mod_sparse_filter_;
   HrxModule mod_c128_idx_;
   HrxModule mod_bf16_wmma_;
   HrxModule mod_vha_wmma_;
@@ -397,6 +423,9 @@ class Ernie55Engine {
   bool has_moe_dedup_ = false;
   bool has_moe_dedup8_ = false;
   bool has_moe_dedup16_ = false;
+  bool has_sparse_filter_ = false;
+  int sf_override_ = -1;
+  mutable uint64_t sf_hits_ = 0, sf_ovfs_ = 0, sf_cand_sum_ = 0;
   bool has_c128_idx_ = false;
   bool has_bf16_wmma_ = false;
   bool has_vha_wmma_ = false;

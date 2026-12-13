@@ -113,7 +113,7 @@ void Ernie55Scheduler::worker_loop() {
   double e3_verify_d2h_ms = 0, e3_verify_cpu_ms = 0;
   // E2 persistent worker-owned scratch buffers (zero steady-state mmap/munmap churn)
   SamplerScratch w_scratch;
-  std::vector<float> w_step_logits, w_t_logits, w_p_logits, w_confs;
+  std::vector<float> w_step_logits, w_t_logits, w_p_logits, w_confs, w_sf_deltas, w_sf_row_fb;
   SparseProbs w_p_probs, w_t_probs;
   std::vector<SparseProbs> w_b1_draft_probs;
   std::vector<std::vector<SparseProbs>> w_batch_draft_probs;
@@ -289,8 +289,10 @@ void Ernie55Scheduler::worker_loop() {
       if (K == 0) {
         int32_t tok = eng_.forward_step(0, {job->next_tok}, job->cur_pos++);
         if (job->is_prob()) {
-          eng_.copy_target_logits_f32(1, w_p_logits);
-          (void)compute_filtered_probs_sparse(w_p_logits.data(), V, job->sp, w_p_probs, w_scratch);
+          float d0 = can_gpu_sparse_filter(job->sp, V) ? (18.1f * job->sp.temperature) : -1.0f;
+          bool gf = (d0 >= 0.0f) && eng_.run_gpu_sparse_filter(1, V, &d0);
+          if (!gf) eng_.copy_target_logits_f32(1, w_p_logits);
+          (void)eng_.resolve_filtered_probs_row(0, V, job->sp, gf, w_p_logits.data(), w_p_probs, w_scratch, w_sf_row_fb);
           tok = sample_from_sparse_probs(w_p_probs, job->rng);
         }
         job->next_tok = tok;
@@ -545,8 +547,9 @@ void Ernie55Scheduler::worker_loop() {
                 const bool do_sl_tr = (eng_.dspark_shortlist_enabled() && use_psl_tr && job->hi_cooldown == 0 && job->next_tok < 65536);
                 const int V_d = do_sl_tr ? 65536 : V;
                 std::vector<int32_t> p1_v(1, b0_tok);
-                eng_.run_dspark_draft_step_logits_gpu(p1_v, 1, K, 1, w_tr_logits1, nullptr, nullptr, V_d);
-                (void)compute_filtered_probs_sparse(w_tr_logits1.data(), V_d, job->sp, w_tr_qb1, w_scratch);
+                float d_tr = can_gpu_sparse_filter(job->sp, V_d) ? (18.1f * job->sp.temperature) : -1.0f;
+                bool gf_tr = eng_.run_dspark_draft_step_filtered_gpu(p1_v, 1, K, 1, V_d, &d_tr, w_tr_logits1);
+                (void)eng_.resolve_filtered_probs_row(0, V_d, job->sp, gf_tr, w_tr_logits1.data(), w_tr_qb1, w_scratch, w_sf_row_fb);
                 b1_tok = sample_from_sparse_probs(w_tr_qb1, job->rng);
                 if (w_tr_qb1.prob_of(b1_tok) >= 0.25f) k_b = 2;
               }
@@ -586,14 +589,21 @@ void Ernie55Scheduler::worker_loop() {
         }
         ++tr_steps;
 
-        eng_.copy_target_logits_f32(T_ver, w_t_logits);
+        const float b1_d = can_gpu_sparse_filter(job->sp, V) ? (18.1f * job->sp.temperature) : -1.0f;
+        w_sf_deltas.assign(static_cast<size_t>(T_ver), b1_d);
+        const bool b1_gf = (b1_d >= 0.0f) && eng_.run_gpu_sparse_filter(T_ver, V, w_sf_deltas.data());
+        if (!b1_gf) eng_.copy_target_logits_f32(T_ver, w_t_logits);
+        auto b1_get_probs = [&](int row_idx) {
+          (void)eng_.resolve_filtered_probs_row(row_idx, V, job->sp, b1_gf, w_t_logits.data(),
+                                                w_t_probs, w_scratch, w_sf_row_fb);
+        };
 
         int n_acc = 0;
         int32_t bonus = 0;
         std::vector<int32_t> acc_toks;
         std::vector<int> win_nodes = {0};
         if (forked_s) {
-          (void)compute_filtered_probs_sparse(w_t_logits.data(), V, job->sp, w_t_probs, w_scratch);
+          b1_get_probs(0);
           const int32_t a0 = w_b1_draft_toks[0];
           const float px0 = w_t_probs.prob_of(a0);
           const float qx0 = w_b1_draft_probs[0].prob_of(a0);
@@ -604,7 +614,7 @@ void Ernie55Scheduler::worker_loop() {
             n_acc = 1;
             bool rej_a = false;
             for (int i = 1; i < k_a; ++i) {
-              (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, w_t_probs, w_scratch);
+              b1_get_probs(i);
               const int32_t x = w_b1_draft_toks[static_cast<size_t>(i)];
               const float px = w_t_probs.prob_of(x);
               const float qx = w_b1_draft_probs[static_cast<size_t>(i)].prob_of(x);
@@ -620,7 +630,7 @@ void Ernie55Scheduler::worker_loop() {
               }
             }
             if (!rej_a) {
-              (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(k_a) * V, V, job->sp, w_t_probs, w_scratch);
+              b1_get_probs(k_a);
               bonus = sample_from_sparse_probs(w_t_probs, job->rng);
             }
           } else {
@@ -634,7 +644,7 @@ void Ernie55Scheduler::worker_loop() {
                 win_nodes.push_back(b_base);
                 n_acc = 1;
                 if (k_b == 2) {
-                  (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(b_base) * V, V, job->sp, w_t_probs, w_scratch);
+                  b1_get_probs(b_base);
                   const float px1 = w_t_probs.prob_of(b1_tok);
                   const float qx1 = w_tr_qb1.prob_of(b1_tok);
                   const float acc_b1 = (qx1 > 0.0f) ? std::min(1.0f, px1 / qx1) : 0.0f;
@@ -642,13 +652,13 @@ void Ernie55Scheduler::worker_loop() {
                     acc_toks.push_back(b1_tok);
                     win_nodes.push_back(b_base + 1);
                     n_acc = 2;
-                    (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(b_base + 1) * V, V, job->sp, w_t_probs, w_scratch);
+                    b1_get_probs(b_base + 1);
                     bonus = sample_from_sparse_probs(w_t_probs, job->rng);
                   } else {
                     bonus = sample_residual_sparse_probs(w_t_probs, w_tr_qb1, job->rng);
                   }
                 } else {
-                  (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(b_base) * V, V, job->sp, w_t_probs, w_scratch);
+                  b1_get_probs(b_base);
                   bonus = sample_from_sparse_probs(w_t_probs, job->rng);
                 }
                 ++tr_b_hits;
@@ -663,7 +673,7 @@ void Ernie55Scheduler::worker_loop() {
         } else {
           bool rejected = false;
           for (int i = 0; i < k_eff; ++i) {
-            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, w_t_probs, w_scratch);
+            b1_get_probs(i);
             const int32_t x = w_b1_draft_toks[static_cast<size_t>(i)];
             const float px = w_t_probs.prob_of(x);
             if (used_sam) {
@@ -689,7 +699,7 @@ void Ernie55Scheduler::worker_loop() {
             }
           }
           if (!rejected) {
-            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, w_t_probs, w_scratch);
+            b1_get_probs(k_eff);
             bonus = sample_from_sparse_probs(w_t_probs, job->rng);
           }
         }
@@ -820,28 +830,30 @@ void Ernie55Scheduler::worker_loop() {
         }
         for (int i = 0; i < K; ++i) {
           bool any_alive = false;
-          for (int b = 0; b < B; ++b) if (!w_seq_done[static_cast<size_t>(b)]) { any_alive = true; break; }
+          w_sf_deltas.assign(static_cast<size_t>(B), -1.0f);
+          for (int b = 0; b < B; ++b) {
+            if (!w_seq_done[static_cast<size_t>(b)]) {
+              any_alive = true;
+              if (!active[b]->is_prob()) w_sf_deltas[static_cast<size_t>(b)] = 0.0f;
+              else if (can_gpu_sparse_filter(active[b]->sp, V_draft)) w_sf_deltas[static_cast<size_t>(b)] = 18.1f * active[b]->sp.temperature;
+            }
+          }
           if (!any_alive) break;
-          eng_.run_dspark_draft_step_logits_gpu(
-              w_prev_vec, i, K, B, w_step_logits,
+          const bool d_gf = eng_.run_dspark_draft_step_filtered_gpu(
+              w_prev_vec, i, K, B, V_draft, w_sf_deltas.data(), w_step_logits,
               e3_prof ? &e3_draft_gpu_ms : nullptr,
-              e3_prof ? &e3_draft_d2h_ms : nullptr,
-              V_draft);
+              e3_prof ? &e3_draft_d2h_ms : nullptr);
           auto tc0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           for (int b = 0; b < B; ++b) {
             if (w_seq_done[static_cast<size_t>(b)]) continue;
-            const float* row = w_step_logits.data() + static_cast<size_t>(b) * V_draft;
             if (!active[b]->is_prob()) {
-              int32_t best_id = 0;
-              float best_v = row[0];
-              for (int v = 1; v < V_draft; ++v) {
-                if (row[v] > best_v) { best_v = row[v]; best_id = v; }
-              }
+              int32_t best_id = eng_.resolve_argmax_row(b, V_draft, d_gf, w_step_logits.data(), w_sf_row_fb);
               drafts[static_cast<size_t>(b)].push_back(best_id);
               w_prev_vec[static_cast<size_t>(b)] = best_id;
             } else {
               auto& q_probs = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)];
-              (void)compute_filtered_probs_sparse(row, V_draft, active[b]->sp, q_probs, w_scratch);
+              (void)eng_.resolve_filtered_probs_row(b, V_draft, active[b]->sp, d_gf, w_step_logits.data(),
+                                                    q_probs, w_scratch, w_sf_row_fb);
               int32_t tok = sample_from_sparse_probs(q_probs, active[b]->rng);
               float tok_conf = q_probs.prob_of(tok);
               drafts[static_cast<size_t>(b)].push_back(tok);
@@ -912,9 +924,20 @@ void Ernie55Scheduler::worker_loop() {
       auto bv1 = std::chrono::steady_clock::now();
       batch_verify_ms += std::chrono::duration<double, std::milli>(bv1 - bv0).count();
 
+      bool v_gf = false;
       if (any_prob) {
         auto tv0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        eng_.copy_target_logits_f32(T_total, w_t_logits);
+        w_sf_deltas.assign(static_cast<size_t>(T_total), -1.0f);
+        bool any_sf = false;
+        for (int b = 0; b < B; ++b) {
+          if (active[b]->is_prob() && can_gpu_sparse_filter(active[b]->sp, V)) {
+            const float db = 18.1f * active[b]->sp.temperature;
+            for (int i = 0; i <= k_effs[b]; ++i) w_sf_deltas[static_cast<size_t>(vbatch[b].tok_off + i)] = db;
+            any_sf = true;
+          }
+        }
+        v_gf = any_sf && eng_.run_gpu_sparse_filter(T_total, V, w_sf_deltas.data());
+        if (!v_gf) eng_.copy_target_logits_f32(T_total, w_t_logits);
         if (e3_prof) {
           e3_verify_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
         }
@@ -935,8 +958,8 @@ void Ernie55Scheduler::worker_loop() {
         } else {
           bool rejected = false;
           for (int i = 0; i < kb; ++i) {
-            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(off + i) * V,
-                                                V, active[b]->sp, w_t_probs, w_scratch);
+            (void)eng_.resolve_filtered_probs_row(off + i, V, active[b]->sp, v_gf, w_t_logits.data(),
+                                                  w_t_probs, w_scratch, w_sf_row_fb);
             const int32_t x = drafts[b][i];
             const float px = w_t_probs.prob_of(x);
             const float qx = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)].prob_of(x);
@@ -950,8 +973,8 @@ void Ernie55Scheduler::worker_loop() {
             }
           }
           if (!rejected) {
-            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(off + kb) * V,
-                                                V, active[b]->sp, w_t_probs, w_scratch);
+            (void)eng_.resolve_filtered_probs_row(off + kb, V, active[b]->sp, v_gf, w_t_logits.data(),
+                                                  w_t_probs, w_scratch, w_sf_row_fb);
             bonus = sample_from_sparse_probs(w_t_probs, active[b]->rng);
           }
         }
