@@ -390,6 +390,7 @@ class Ernie55Engine {
   HrxModule mod_sparse_filter_;
   HrxModule mod_c128_idx_;
   HrxModule mod_bf16_wmma_;
+  HrxModule mod_bf16_wmma_v2_;
   HrxModule mod_vha_wmma_;
   HrxModule mod_mhc_prefill_;
   HrxModule mod_p12_;
@@ -428,6 +429,7 @@ class Ernie55Engine {
   mutable uint64_t sf_hits_ = 0, sf_ovfs_ = 0, sf_cand_sum_ = 0;
   bool has_c128_idx_ = false;
   bool has_bf16_wmma_ = false;
+  bool has_bf16_wmma_v2_ = false;
   bool has_vha_wmma_ = false;
   bool has_mhc_prefill_ = false;
   bool has_p12_ = false;
@@ -472,11 +474,13 @@ class Ernie55Engine {
   std::vector<VerifyGraphEntry> verify_graph_cache_;
   struct DraftGraphSlot {
     HrxGraph graph;
+    int seq_id = -1;
     int K = 0;
     int V = 0;
     bool argmax = true;
   };
-  DraftGraphSlot draft_graphs_[2];  // 2-slot cache: [0]=shortlist(65536), [1]=full(201216)
+  std::vector<DraftGraphSlot> draft_graph_cache_;  // S8.3 LRU keyed on (seq_id, K, V, argmax)
+  static constexpr size_t MAX_DRAFT_GRAPHS = 16;
   Ernie55PrefixCache prefix_cache_{0};
   SamplerScratch sampler_scratch_;
   std::vector<float> draft_step_logits_;

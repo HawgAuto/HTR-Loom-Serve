@@ -1033,12 +1033,17 @@ void Ernie55Scheduler::worker_loop() {
                 e3_prof ? &e3_draft_gpu_ms : nullptr,
                 e3_prof ? &e3_draft_d2h_ms : nullptr);
             auto tc0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            static const bool bat_uniform_conf_trunc =
+                (!std::getenv("HTR_BAT_UNIFORM_CONF_TRUNC") || std::atoi(std::getenv("HTR_BAT_UNIFORM_CONF_TRUNC")) != 0);
+            bool all_low_conf = true;
+            bool any_has_thresh = false;
             for (int b = 0; b < B; ++b) {
               if (w_seq_done[static_cast<size_t>(b)]) continue;
               if (!active[b]->is_prob()) {
                 int32_t best_id = eng_.resolve_argmax_row(b, V_draft, d_gf, w_step_logits.data(), w_sf_row_fb);
                 drafts[static_cast<size_t>(b)].push_back(best_id);
                 w_prev_vec[static_cast<size_t>(b)] = best_id;
+                all_low_conf = false;
               } else {
                 auto& q_probs = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)];
                 (void)eng_.resolve_filtered_probs_row(b, V_draft, active[b]->sp, d_gf, w_step_logits.data(),
@@ -1047,11 +1052,20 @@ void Ernie55Scheduler::worker_loop() {
                 float tok_conf = q_probs.prob_of(tok);
                 drafts[static_cast<size_t>(b)].push_back(tok);
                 w_prev_vec[static_cast<size_t>(b)] = tok;
-                if (active[b]->sp.conf_trunc_thresh > 0.0f && (i + 1) < K_bat &&
-                    tok_conf < active[b]->sp.conf_trunc_thresh) {
-                  w_seq_done[static_cast<size_t>(b)] = 1;
+                if (active[b]->sp.conf_trunc_thresh > 0.0f && (i + 1) < K_bat) {
+                  any_has_thresh = true;
+                  if (tok_conf < active[b]->sp.conf_trunc_thresh) {
+                    if (!bat_uniform_conf_trunc) w_seq_done[static_cast<size_t>(b)] = 1;
+                  } else {
+                    all_low_conf = false;
+                  }
+                } else {
+                  all_low_conf = false;
                 }
               }
+            }
+            if (bat_uniform_conf_trunc && any_has_thresh && all_low_conf) {
+              std::fill(w_seq_done.begin(), w_seq_done.end(), 1);
             }
             if (e3_prof) {
               e3_draft_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();

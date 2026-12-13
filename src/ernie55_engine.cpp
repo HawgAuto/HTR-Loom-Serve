@@ -180,6 +180,7 @@ bool Ernie55Engine::init() {
   has_sparse_filter_ = try_load_module("ernie_ops_sparse_filter.hsaco", mod_sparse_filter_);
   has_c128_idx_   = try_load_module("ernie_ops_c128_indexer.hsaco", mod_c128_idx_);
   has_bf16_wmma_  = try_load_module("ernie_ops_bf16_wmma.hsaco", mod_bf16_wmma_);
+  has_bf16_wmma_v2_ = try_load_module("ernie_ops_bf16_wmma_v2.hsaco", mod_bf16_wmma_v2_);
   has_vha_wmma_    = try_load_module("ernie_ops_vha_wmma.hsaco", mod_vha_wmma_);
   has_mhc_prefill_ = try_load_module("ernie_ops_mhc_prefill.hsaco", mod_mhc_prefill_);
   has_p12_         = try_load_module("ernie_ops_p12.hsaco", mod_p12_);
@@ -608,7 +609,12 @@ void Ernie55Engine::run_router(int layer_idx, const HrxBuffer& x_bf16, int T) {
 
 void Ernie55Engine::run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16, int T) {
   hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
+  static const bool use_bf16_v2_rt = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
+  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_rt) {
+    struct { int32_t T_d, M, K; } wargs{T, 1024, 4096};
+    ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_f32", (1024 + 255) / 256, static_cast<uint32_t>((T + 63) / 64), 1,
+                   grefs, 3, &wargs, sizeof(wargs));
+  } else if (T >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{T, 1024, 4096};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_f32", (1024 + 63) / 64, static_cast<uint32_t>((T + 127) / 128), 1,
                    grefs, 3, &wargs, sizeof(wargs));
@@ -1969,7 +1975,12 @@ void Ernie55Engine::run_dsa_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int
   run_htr_k5_linear(dsa.q_a, x_bf16, scratch_.q_c, T, false);
   run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T, 1024);
   hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
+  static const bool use_bf16_v2_kv = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
+  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_kv) {
+    struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
+    ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_bf16", (576 + 255) / 256,
+                   static_cast<uint32_t>((T + 63) / 64), 1, kvr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64,
                    static_cast<uint32_t>((T + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
@@ -2032,7 +2043,12 @@ void Ernie55Engine::run_dsa_post_proj(int layer_idx, const HrxBuffer& attn_abs_b
   };
   // 1) Absorb W_UV: attn_abs [T, 64, 512] -> attn_out [T, 64, 256]
   hrx_buffer_ref_t dm_r[3] = {attn_abs_bf16.ref(), dsa.w_uv_bf16.ref(), scratch_.attn_out.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
+  static const bool use_bf16_v2_wuv = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
+  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_wuv) {
+    struct { int32_t T_d, H, M, K; } wargs{T, 64, 256, 512};
+    ctx_->dispatch(mod_bf16_wmma_v2_, "dsa_batched_bf16_wmma_bm256", (256 + 255) / 256,
+                   static_cast<uint32_t>((T + 63) / 64), 64, dm_r, 3, &wargs, sizeof(wargs));
+  } else if (T >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, H, M, K; } wargs{T, 64, 256, 512};
     ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (256 + 63) / 64,
                    static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
@@ -2619,9 +2635,15 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   if (T >= 32 && has_p19_dsa_ && use_p19_dsa) {
     // Bundle P19: Fused Q_nope @ W_UK -> dsa_q_abs_f16[0..511] + Q_pe RoPE -> dsa_q_abs_f16[512..575] (0-ULP, -5 GiB DRAM!)
     hrx_buffer_ref_t dm_r[3] = {scratch_.q_full.ref(), dsa.w_uk_bf16.ref(), scratch_.dsa_q_abs_f16.ref()};
+    static const bool use_bf16_v2_wuk = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
     struct { int32_t T_d, H, M, K; } wargs{T, 64, 512, 192};
-    ctx_->dispatch(mod_p19_dsa_, "dsa_batched_bf16_wmma_qabs_bf16", (512 + 63) / 64,
-                   static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+    if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_wuk) {
+      ctx_->dispatch(mod_bf16_wmma_v2_, "dsa_batched_bf16_wmma_qabs_bm256_bf16", (512 + 255) / 256,
+                     static_cast<uint32_t>((T + 63) / 64), 64, dm_r, 3, &wargs, sizeof(wargs));
+    } else {
+      ctx_->dispatch(mod_p19_dsa_, "dsa_batched_bf16_wmma_qabs_bf16", (512 + 63) / 64,
+                     static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
+    }
     hrx_buffer_ref_t pr[4] = {scratch_.q_full.ref(), scratch_.positions.ref(),
                               kv_.rope_dsa().ref(), scratch_.dsa_q_abs_f16.ref()};
     ctx_->dispatch(mod_p19_dsa_, "dsa_qpe_rope_to_qabs_bf16", 1, static_cast<uint32_t>(T), 1, pr, 4);
@@ -2655,7 +2677,12 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   d_mark(d_wuk);
   if (use_dag) ctx_->graph_fork_branch();
   hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
+  static const bool use_bf16_v2_kv = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
+  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_kv) {
+    struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
+    ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_bf16", (576 + 255) / 256,
+                   static_cast<uint32_t>((T + 63) / 64), 1, kvr, 3, &wargs, sizeof(wargs));
+  } else if (T >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64,
                    static_cast<uint32_t>((T + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
@@ -3465,23 +3492,42 @@ void Ernie55Engine::run_dspark_draft(int seq_id, int32_t anchor_tok, int cur_pos
     }
   };
 
-  if (cfg_.use_decode_graph && seq_id == 0) {
-    auto& dg = draft_graphs_[(V == 65536) ? 0 : 1];
-    if (dg.K != K || dg.V != V || dg.argmax != run_markov_argmax) {
+  if (cfg_.use_decode_graph && seq_id >= 0) {
+    HrxGraph* g_hit = nullptr;
+    for (size_t ci = 0; ci < draft_graph_cache_.size(); ++ci) {
+      const auto& e = draft_graph_cache_[ci];
+      if (e.seq_id == seq_id && e.K == K && e.V == V && e.argmax == run_markov_argmax) {
+        if (ci + 1 < draft_graph_cache_.size()) {
+          DraftGraphSlot ent = std::move(draft_graph_cache_[ci]);
+          draft_graph_cache_.erase(draft_graph_cache_.begin() + static_cast<ptrdiff_t>(ci));
+          draft_graph_cache_.push_back(std::move(ent));
+        }
+        g_hit = &draft_graph_cache_.back().graph;
+        break;
+      }
+    }
+    if (!g_hit) {
       auto tg0 = std::chrono::steady_clock::now();
-      dg.graph = HrxGraph{};
-      dg.graph.begin(ctx_->gpu());
-      ctx_->set_capture_graph(&dg.graph);
+      DraftGraphSlot slot;
+      slot.graph.begin(ctx_->gpu());
+      ctx_->set_capture_graph(&slot.graph);
       emit_draft();
       ctx_->set_capture_graph(nullptr);
-      dg.graph.instantiate(ctx_->compute_queue());
-      dg.K = K;
-      dg.V = V;
-      dg.argmax = run_markov_argmax;
+      slot.graph.instantiate(ctx_->compute_queue());
+      slot.seq_id = seq_id;
+      slot.K = K;
+      slot.V = V;
+      slot.argmax = run_markov_argmax;
+      if (draft_graph_cache_.size() >= MAX_DRAFT_GRAPHS) {
+        draft_graph_cache_.erase(draft_graph_cache_.begin());
+      }
+      draft_graph_cache_.push_back(std::move(slot));
+      g_hit = &draft_graph_cache_.back().graph;
       double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
-      std::printf("[HrxGraph] Instantiated 3-layer DSpark K=%d V=%d draft+Markov graph in %.1f ms\n", K, V, gms);
+      std::printf("[HrxGraph] Instantiated 3-layer DSpark s=%d K=%d V=%d am=%d (cache=%zu) in %.1f ms\n",
+                  seq_id, K, V, int(run_markov_argmax), draft_graph_cache_.size(), gms);
     }
-    dg.graph.launch(ctx_->stream());
+    g_hit->launch(ctx_->stream());
     ctx_->sync();
   } else {
     emit_draft();
