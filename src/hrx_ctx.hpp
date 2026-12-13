@@ -156,6 +156,8 @@ class HrxContext {
                 size_t bytes) const;
   void copy_d2h(const HrxBuffer& src, size_t src_offset, void* dst,
                 size_t bytes) const;
+  void copy_d2d(const HrxBuffer& src, size_t src_offset, const HrxBuffer& dst,
+                size_t dst_offset, size_t bytes) const;
 
   // Allocate zero-copy GPU+NPU shared UMA buffer (falls back to GPU UMA when NPU disabled).
   HrxBuffer alloc_shared_buffer(size_t bytes) const;

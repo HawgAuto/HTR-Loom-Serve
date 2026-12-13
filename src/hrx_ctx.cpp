@@ -480,6 +480,14 @@ void HrxContext::copy_d2h(const HrxBuffer& src, size_t src_offset, void* dst,
                                        dst, bytes));
 }
 
+void HrxContext::copy_d2d(const HrxBuffer& src, size_t src_offset,
+                          const HrxBuffer& dst, size_t dst_offset,
+                          size_t bytes) const {
+  if (bytes == 0) return;
+  HRX_CHECK(hrx_stream_copy_buffer_linear(stream_, src.handle(), src_offset,
+                                          dst.handle(), dst_offset, bytes));
+}
+
 HrxBuffer HrxContext::alloc_shared_buffer(size_t bytes) const {
   if (bytes == 0) bytes = 64;
   if (!shared_pool_) return alloc_buffer(bytes, true, false);

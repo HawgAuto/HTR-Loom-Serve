@@ -64,6 +64,9 @@ int32_t sample_residual_sparse_probs(const SparseProbs& p_target, const SparsePr
                                      SamplerRng& rng);
 // Exact deterministic-proposal rejection sampling: sample from p_target with exclude_tok zeroed & renormalized.
 int32_t sample_excluding_sparse_probs(SparseProbs& p_target, int32_t exclude_tok, SamplerRng& rng);
+// Exact 0-TV multi-candidate tree helpers:
+bool build_excluded_sparse_probs(const SparseProbs& q, int32_t exclude_tok, SparseProbs& out);
+bool build_residual_sparse_probs(const SparseProbs& p_target, const SparseProbs& p_draft, SparseProbs& out);
 
 // Compute full-vocab FP32 draft logits = multimax(base_bf16 + markov_w2_q4(markov_w1_t[prev_tok]))
 // matching dspark_markov_q4_multimax_argmax_s1 bit-for-bit on CPU (used only for T > 0 probabilistic mode).

@@ -2365,6 +2365,64 @@ void Ernie55Engine::commit_c128_tokens(int seq_id, int start_pos, int tok_off, i
   }
 }
 
+void Ernie55Engine::compact_tree_branch_kv(int seq_id, int start_pos,
+                                           const std::vector<int>& winning_nodes) {
+  const int n = static_cast<int>(winning_nodes.size());
+  if (n <= 1) return;
+  bool any_move = false;
+  for (int k = 1; k < n; ++k) {
+    if (winning_nodes[static_cast<size_t>(k)] != k) { any_move = true; break; }
+  }
+  if (!any_move) return;
+
+  const int swa_mask = kv_.swa_cap - 1;
+  const size_t swa_seq_bytes = size_t(kv_.swa_cap) * 584ULL;
+  const size_t kv_seq_bytes  = size_t(kv_.max_seq_len) * 352ULL;
+  const size_t ix_seq_bytes  = size_t(kv_.max_seq_len) * 132ULL;
+  const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
+  const size_t tok_c128_bytes = 512ULL * 2ULL;
+  const size_t aux_row_bytes = 3ULL * 4096ULL * 2ULL;
+  const int nlayers = static_cast<int>(weights_.layers.size());
+
+  // winning_nodes is strictly increasing (0 < src1 < src2 ...), so k <= src_idx -> forward copy is overwrite-safe!
+  for (int k = 1; k < n; ++k) {
+    const int src_idx = winning_nodes[static_cast<size_t>(k)];
+    if (src_idx == k) continue;
+    const size_t dst_swa_slot = static_cast<size_t>((start_pos + k) & swa_mask);
+    const size_t src_swa_slot = static_cast<size_t>((start_pos + src_idx) & swa_mask);
+    const size_t dst_dsa_slot = static_cast<size_t>(start_pos + k);
+    const size_t src_dsa_slot = static_cast<size_t>(start_pos + src_idx);
+
+    for (int l = 0; l < nlayers; ++l) {
+      if (weights_.layers[static_cast<size_t>(l)].is_dsa) {
+        const auto& dlkv = kv_.dsa_layers[static_cast<size_t>(l)];
+        ctx_->copy_d2d(dlkv.kv_nvfp4, size_t(seq_id) * kv_seq_bytes + src_dsa_slot * 352ULL,
+                       dlkv.kv_nvfp4, size_t(seq_id) * kv_seq_bytes + dst_dsa_slot * 352ULL, 352ULL);
+        ctx_->copy_d2d(dlkv.idx_k_fp8, size_t(seq_id) * ix_seq_bytes + src_dsa_slot * 132ULL,
+                       dlkv.idx_k_fp8, size_t(seq_id) * ix_seq_bytes + dst_dsa_slot * 132ULL, 132ULL);
+      } else {
+        const auto& hlkv = kv_.hca_layers[static_cast<size_t>(l)];
+        ctx_->copy_d2d(hlkv.swa_kv, size_t(seq_id) * swa_seq_bytes + src_swa_slot * 584ULL,
+                       hlkv.swa_kv, size_t(seq_id) * swa_seq_bytes + dst_swa_slot * 584ULL, 584ULL);
+      }
+    }
+    if (has_c128_idx_) {
+      for (int hca_idx = 0; hca_idx < static_cast<int>(hca_layer_ids_.size()); ++hca_idx) {
+        if (hca_layer_ids_[static_cast<size_t>(hca_idx)] >= nlayers) break;
+        const size_t base = size_t(hca_idx) * layer_save_bytes;
+        ctx_->copy_d2d(scratch_.c128_kv_save,   base + size_t(src_idx) * tok_c128_bytes,
+                       scratch_.c128_kv_save,   base + size_t(k) * tok_c128_bytes, tok_c128_bytes);
+        ctx_->copy_d2d(scratch_.c128_gate_save, base + size_t(src_idx) * tok_c128_bytes,
+                       scratch_.c128_gate_save, base + size_t(k) * tok_c128_bytes, tok_c128_bytes);
+      }
+    }
+    if (draft_.loaded && has_dspark_ops_) {
+      ctx_->copy_d2d(scratch_.dspark_aux_cat, size_t(src_idx) * aux_row_bytes,
+                     scratch_.dspark_aux_cat, size_t(k) * aux_row_bytes, aux_row_bytes);
+    }
+  }
+}
+
 void Ernie55Engine::commit_c128_batch(const std::vector<BatchSeqSpec>& batch, const std::vector<int>& valid_lens) {
   if (!has_c128_idx_ || batch.empty()) return;
   if (batch.size() == 1) {
@@ -2856,7 +2914,8 @@ int32_t Ernie55Engine::forward_step(int seq_id, const std::vector<int32_t>& toke
 }
 
 int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& token_ids, int start_pos,
-                                       bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks) {
+                                       bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks,
+                                       const TreeVerifySpec* tree) {
   const int T_orig = static_cast<int>(token_ids.size());
   if (T_orig <= 0) return tok_.eos_id();
   if (!has_core_kernels()) {
@@ -2925,6 +2984,35 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
     int nc = T / 128;
     for (int c = 0; c < nc; ++c) cp_psl[c] = c0 + c;
   }
+  if (tree && static_cast<int>(tree->depths.size()) == T &&
+      static_cast<int>(tree->masks.size()) == T && T <= 7 && !use_indexer) {
+    for (int i = 0; i < T; ++i) {
+      const int d = tree->depths[static_cast<size_t>(i)];
+      const int p_eff = start_pos + d;
+      const uint16_t mask = tree->masks[static_cast<size_t>(i)];
+      pos_p[i] = p_eff;
+      sw_sl[i] = (start_pos + i) & swa_mask;
+      const int win_beg = std::max(0, p_eff + 1 - Ernie55Config::HCA_SWA_WINDOW);
+      const int past_len = start_pos - win_beg;
+      int max_bit = 0;
+      for (int j = 0; j < T; ++j) if ((mask >> j) & 1U) max_bit = j;
+      const int tr_span = max_bit + 1;
+      const int tot_len = past_len + tr_span;
+      sw_beg[i] = win_beg & swa_mask;
+      sw_len[i] = (tot_len & 0xFF) | ((tr_span & 0xFF) << 8) | (static_cast<int32_t>(mask) << 16);
+      cp_len[i] = has_c128_idx_ ? (p_eff >> 7) : 0;
+      ds_sl[i] = start_pos + i;
+      ix_kl[i] = start_pos + T;
+      int32_t* row = ds_idx + size_t(i) * idx_stride;
+      int j_out = 0;
+      for (int k = 0; k < start_pos && j_out < idx_stride; ++k) row[j_out++] = k;
+      for (int j = 0; j < T && j_out < idx_stride; ++j) {
+        if ((mask >> j) & 1U) row[j_out++] = start_pos + j;
+      }
+      ds_len[i] = j_out;
+      for (int j = j_out; j < idx_stride; ++j) row[j] = -1;
+    }
+  } else {
   for (int i = 0; i < T; ++i) {
     int p = start_pos + i;
     pos_p[i] = p;
@@ -2942,6 +3030,7 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
       for (int j = 0; j < dlen; ++j) row[j] = j;
       for (int j = dlen; j < idx_stride; ++j) row[j] = -1;
     }
+  }
   }
 
   auto emit_all_layers = [&]() {
@@ -3413,7 +3502,7 @@ void Ernie55Engine::run_dspark_draft_prob_sparse(int seq_id, int32_t anchor_tok,
                                                  std::vector<SparseProbs>& out_probs,
                                                  int& out_k_eff,
                                                  bool allow_shortlist) {
-  static const bool use_prob_sl = (std::getenv("HTR_DSPARK_PROB_SHORTLIST") && std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
+  static const bool use_prob_sl = (!std::getenv("HTR_DSPARK_PROB_SHORTLIST") || std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
   const bool do_sl = (cfg_.dspark_shortlist && use_prob_sl && allow_shortlist && anchor_tok < 65536);
   std::vector<int32_t> greedy_dummy;
   run_dspark_draft(seq_id, anchor_tok, cur_pos, K, greedy_dummy, /*allow_shortlist=*/do_sl, /*run_markov_argmax=*/false);

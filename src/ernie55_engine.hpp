@@ -259,8 +259,17 @@ class Ernie55Engine {
   void set_mhc_p14_min_t(int t) { mhc_p14_min_t_ = t; }
   void set_max_batch_graphs(size_t cap) { max_batch_graphs_ = std::max<size_t>(1, cap); }
   void print_and_reset_graph_stats(const char* tag = "E4");
+  struct TreeVerifySpec {
+    std::vector<int32_t> depths;   // size T, depths[0] == 0
+    std::vector<uint16_t> masks;   // size T, bit j == 1 iff node i attends to node j
+  };
+
   int32_t forward_step_ex(int seq_id, const std::vector<int32_t>& token_ids, int start_pos,
-                          bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks = nullptr);
+                          bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks = nullptr,
+                          const TreeVerifySpec* tree = nullptr);
+
+  // Compact winning tree branch KV + C128 save + DSpark aux slots into contiguous [start_pos..start_pos+len-1].
+  void compact_tree_branch_kv(int seq_id, int start_pos, const std::vector<int>& winning_nodes);
   void precompute_draft_context_kv(int seq_id, int start_pos, int num_ctx, int aux_src_offset = 0);
   void precompute_draft_anchor_kv(int seq_id, int n_anc);
   void refresh_draft_anchor_comp_kv(int seq_id, int cur_pos, int K, int n_anc, int batch_slot = 0);

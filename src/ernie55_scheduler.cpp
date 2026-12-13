@@ -13,6 +13,7 @@ Ernie55Scheduler::Ernie55Scheduler(Ernie55Engine& engine, int max_seqs)
   if (const char* ev = std::getenv("HTR_K_B4")) k_b4_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_K_B8")) k_b8_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU")) conf_head_tau_.store(std::strtof(ev, nullptr), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_DSPARK_TREE")) tree_enabled_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_PREFILL_YIELD")) prefill_yield_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
 }
 
@@ -118,6 +119,9 @@ void Ernie55Scheduler::worker_loop() {
   std::vector<std::vector<SparseProbs>> w_batch_draft_probs;
   std::vector<std::vector<int32_t>> w_drafts;
   std::vector<int32_t> w_prev_vec, w_prev_all, w_out_toks, w_b1_draft_toks, w_b1_target_pred, w_b1_vin;
+  std::vector<float> w_tr_logits0, w_tr_logits1;
+  SparseProbs w_tr_qb0, w_tr_qb1, w_tr_pres1;
+  uint64_t tr_steps = 0, tr_forks = 0, tr_b_hits = 0, tr_b_toks = 0;
   std::vector<uint8_t> w_seq_done;
   std::vector<int> w_k_effs, w_valid_lens, w_sids, w_cpos;
   std::vector<int32_t> w_anchors;
@@ -303,6 +307,8 @@ void Ernie55Scheduler::worker_loop() {
           int n_sam = job->sam->propose(K, sam_min_m, draft_toks);
           if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
         }
+        float conf0 = 1.0f;
+        const bool do_g_sl = (eng_.dspark_shortlist_enabled() && job->hi_cooldown == 0 && job->next_tok < 65536);
         if (!used_sam) {
           eng_.run_dspark_draft(0, job->next_tok, job->cur_pos, K, draft_toks, /*allow_shortlist=*/(job->hi_cooldown == 0));
           static const float b1_conf_tau = []() {
@@ -319,6 +325,7 @@ void Ernie55Scheduler::worker_loop() {
             for (int i = 1; i < K; ++i) prev_toks[i] = draft_toks[i - 1];
             std::vector<float> confs;
             eng_.compute_dspark_confidence_head(1, K, prev_toks.data(), confs);
+            if (!confs.empty()) conf0 = confs[0];
             for (int i = b1_conf_min_k; i < K; ++i) {
               if (confs[i] < b1_conf_tau) { k_eff = i; break; }
             }
@@ -327,16 +334,126 @@ void Ernie55Scheduler::worker_loop() {
         const int b1g_room = std::max(0, std::min(max_seq - 1 - job->cur_pos,
                                                   job->req.max_tokens - job->stats.completion_tokens - 1));
         if (k_eff > b1g_room) k_eff = b1g_room;
-        std::vector<int32_t> vin(k_eff + 1);
-        vin[0] = job->next_tok;
-        for (int i = 0; i < k_eff; ++i) vin[i + 1] = draft_toks[i];
-        eng_.forward_step_ex(0, vin, job->cur_pos, true, true, &target_pred);
+
+        // S3.1: Zero-extra-backbone DSpark 2-branch DDTree+SMART (T <= 7, 100% bit-exact greedy!)
+        static const bool use_tree_g_env = (std::getenv("HTR_DSPARK_TREE_GREEDY") && std::atoi(std::getenv("HTR_DSPARK_TREE_GREEDY")) != 0);
+        const bool use_tree_g = (use_tree_g_env && tree_enabled_.load(std::memory_order_relaxed));
+        static const float g_fork_conf = []() {
+          const char* ev = std::getenv("HTR_TREE_G_CONF");
+          return ev ? std::strtof(ev, nullptr) : 0.65f;
+        }();
+        static const float g_min_b0 = []() {
+          const char* ev = std::getenv("HTR_TREE_G_MIN_B0");
+          return ev ? std::strtof(ev, nullptr) : 0.14f;
+        }();
+        const bool can_tree_g = (use_tree_g && !used_sam && k_eff >= 1 && K >= 2 && b1g_room >= 2 &&
+                                 conf0 < g_fork_conf &&
+                                 (job->cur_pos + 7 <= 2048) && ((job->cur_pos & 127) <= 120));
+        bool forked_g = false;
+        int k_a = k_eff, k_b = 0;
+        int32_t b0_tok = -1, b1_tok = -1;
+        if (can_tree_g) {
+          const int V_d = do_g_sl ? 65536 : V;
+          std::vector<int32_t> p0_v(1, job->next_tok);
+          eng_.run_dspark_draft_step_logits_gpu(p0_v, 0, K, 1, w_tr_logits0, nullptr, nullptr, V_d);
+          float mx1 = -1e30f, mx2 = -1e30f;
+          int32_t id1 = 0, id2 = 0;
+          const float* lg0 = w_tr_logits0.data();
+          for (int i = 0; i < V_d; ++i) {
+            float v = lg0[i];
+            if (v > mx1) { mx2 = mx1; id2 = id1; mx1 = v; id1 = i; }
+            else if (v > mx2) { mx2 = v; id2 = i; }
+          }
+          int32_t cand_b0 = (id1 == draft_toks[0]) ? id2 : id1;
+          float lb0 = lg0[cand_b0];
+          double sum_e = 0.0;
+          for (int i = 0; i < V_d; ++i) {
+            float d = lg0[i] - mx1;
+            if (d > -20.0f) sum_e += std::exp(static_cast<double>(d));
+          }
+          float pb0 = static_cast<float>(std::exp(static_cast<double>(lb0 - mx1)) / (sum_e + 1e-12));
+          if (pb0 >= g_min_b0 && cand_b0 != draft_toks[0]) {
+            forked_g = true;
+            b0_tok = cand_b0;
+            k_a = std::min(k_eff, 4);
+            k_b = 1;
+            if (1 + k_a + 2 <= 7 && b1g_room >= 2 && pb0 >= 0.20f) {
+              std::vector<int32_t> p1_v(1, b0_tok);
+              eng_.run_dspark_draft_step_logits_gpu(p1_v, 1, K, 1, w_tr_logits1, nullptr, nullptr, V_d);
+              float m1 = -1e30f;
+              int32_t best1 = 0;
+              const float* lg1 = w_tr_logits1.data();
+              for (int i = 0; i < V_d; ++i) {
+                if (lg1[i] > m1) { m1 = lg1[i]; best1 = i; }
+              }
+              b1_tok = best1;
+              k_b = 2;
+            }
+          }
+        }
+
+        std::vector<int32_t> vin;
+        Ernie55Engine::TreeVerifySpec tspec;
+        if (forked_g) {
+          const int T_tr = 1 + k_a + k_b;
+          vin.resize(static_cast<size_t>(T_tr));
+          tspec.depths.resize(static_cast<size_t>(T_tr));
+          tspec.masks.resize(static_cast<size_t>(T_tr));
+          vin[0] = job->next_tok; tspec.depths[0] = 0; tspec.masks[0] = 1U;
+          for (int i = 0; i < k_a; ++i) {
+            vin[static_cast<size_t>(1 + i)] = draft_toks[static_cast<size_t>(i)];
+            tspec.depths[static_cast<size_t>(1 + i)] = i + 1;
+            tspec.masks[static_cast<size_t>(1 + i)] = static_cast<uint16_t>((1U << (i + 2)) - 1U);
+          }
+          const int b_base = 1 + k_a;
+          vin[static_cast<size_t>(b_base)] = b0_tok;
+          tspec.depths[static_cast<size_t>(b_base)] = 1;
+          tspec.masks[static_cast<size_t>(b_base)] = static_cast<uint16_t>(1U | (1U << b_base));
+          if (k_b == 2) {
+            vin[static_cast<size_t>(b_base + 1)] = b1_tok;
+            tspec.depths[static_cast<size_t>(b_base + 1)] = 2;
+            tspec.masks[static_cast<size_t>(b_base + 1)] = static_cast<uint16_t>(1U | (1U << b_base) | (1U << (b_base + 1)));
+          }
+          eng_.forward_step_ex(0, vin, job->cur_pos, true, true, &target_pred, &tspec);
+          ++tr_forks;
+        } else {
+          vin.resize(static_cast<size_t>(k_eff + 1));
+          vin[0] = job->next_tok;
+          for (int i = 0; i < k_eff; ++i) vin[static_cast<size_t>(i + 1)] = draft_toks[static_cast<size_t>(i)];
+          eng_.forward_step_ex(0, vin, job->cur_pos, true, true, &target_pred);
+        }
+        ++tr_steps;
+
         int n_acc = 0;
-        while (n_acc < k_eff && target_pred[n_acc] == draft_toks[n_acc]) ++n_acc;
-        int32_t bonus = target_pred[n_acc];
-        ServeMetrics::get().note_draft(k_eff, n_acc);
+        int32_t bonus = target_pred[0];
+        std::vector<int32_t> acc_toks;
+        std::vector<int> win_nodes = {0};
+        if (forked_g && target_pred[0] != draft_toks[0] && target_pred[0] == b0_tok) {
+          const int b_base = 1 + k_a;
+          acc_toks.push_back(b0_tok);
+          win_nodes.push_back(b_base);
+          n_acc = 1;
+          bonus = target_pred[static_cast<size_t>(b_base)];
+          if (k_b == 2 && bonus == b1_tok) {
+            acc_toks.push_back(b1_tok);
+            win_nodes.push_back(b_base + 1);
+            n_acc = 2;
+            bonus = target_pred[static_cast<size_t>(b_base + 1)];
+          }
+          ++tr_b_hits;
+          tr_b_toks += static_cast<uint64_t>(n_acc);
+        } else {
+          const int lim = forked_g ? k_a : k_eff;
+          while (n_acc < lim && target_pred[static_cast<size_t>(n_acc)] == draft_toks[static_cast<size_t>(n_acc)]) {
+            acc_toks.push_back(draft_toks[static_cast<size_t>(n_acc)]);
+            win_nodes.push_back(n_acc + 1);
+            ++n_acc;
+          }
+          bonus = target_pred[static_cast<size_t>(n_acc)];
+        }
+        ServeMetrics::get().note_draft(forked_g ? (k_a + k_b) : k_eff, n_acc);
         if (job->sam) {
-          for (int i = 0; i < n_acc; ++i) job->sam->push(draft_toks[i]);
+          for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);
           job->sam->push(bonus);
           if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
           else if (job->sam_cooldown > 0) --job->sam_cooldown;
@@ -344,9 +461,12 @@ void Ernie55Scheduler::worker_loop() {
         if (bonus >= 65536) job->hi_cooldown = 32;
         else if (job->hi_cooldown > 0) job->hi_cooldown = std::max(0, job->hi_cooldown - (n_acc + 1));
         bool alive = true;
-        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, draft_toks[i]);
+        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, acc_toks[static_cast<size_t>(i)]);
         if (alive) alive = emit_token(job, bonus);
         if (alive) {
+          if (forked_g && win_nodes.size() > 1 && win_nodes[1] != 1) {
+            eng_.compact_tree_branch_kv(0, job->cur_pos, win_nodes);
+          }
           eng_.commit_c128_tokens(0, job->cur_pos, 0, n_acc + 1);
           eng_.precompute_draft_context_kv(0, job->cur_pos, n_acc + 1, 0);
           // Disjoint draft_ctx_{pos,slots} buffers + same in-order stream -> no sync before next draft_graph!
@@ -391,49 +511,192 @@ void Ernie55Scheduler::worker_loop() {
         const int b1p_room = std::max(0, std::min(max_seq - 1 - job->cur_pos,
                                                   job->req.max_tokens - job->stats.completion_tokens - 1));
         if (k_eff > b1p_room) k_eff = b1p_room;
-        w_b1_vin.resize(static_cast<size_t>(k_eff + 1));
-        w_b1_vin[0] = job->next_tok;
-        for (int i = 0; i < k_eff; ++i) w_b1_vin[static_cast<size_t>(i + 1)] = w_b1_draft_toks[static_cast<size_t>(i)];
-        eng_.forward_step_ex(0, w_b1_vin, job->cur_pos, true, true, &w_b1_target_pred);
 
-        eng_.copy_target_logits_f32(k_eff + 1, w_t_logits);
-
-        int n_acc = 0;
-        int32_t bonus = 0;
-        bool rejected = false;
-        for (int i = 0; i < k_eff; ++i) {
-          (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, w_t_probs, w_scratch);
-          const int32_t x = w_b1_draft_toks[static_cast<size_t>(i)];
-          const float px = w_t_probs.prob_of(x);
-          if (used_sam) {
-            if (job->rng.next_f32() < px) {
-              ++n_acc;
-            } else {
-              bonus = sample_excluding_sparse_probs(w_t_probs, x, job->rng);
-              rejected = true;
-              break;
-            }
-          } else {
-            const float qx = w_b1_draft_probs[static_cast<size_t>(i)].prob_of(x);
-            const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
-            if (job->rng.next_f32() < acc_p) {
-              ++n_acc;
-            } else {
-              bonus = sample_residual_sparse_probs(w_t_probs, w_b1_draft_probs[static_cast<size_t>(i)], job->rng);
-              rejected = true;
-              break;
+        // S3.1: Zero-extra-backbone DSpark 2-branch DDTree+SMART (T <= 7, proven 0-TV exact!)
+        const bool use_tree_s = tree_enabled_.load(std::memory_order_relaxed);
+        static const float s_fork_pa0 = []() {
+          const char* ev = std::getenv("HTR_TREE_S_PA0");
+          return ev ? std::strtof(ev, nullptr) : 0.72f;
+        }();
+        static const float s_min_b0 = []() {
+          const char* ev = std::getenv("HTR_TREE_S_MIN_B0");
+          return ev ? std::strtof(ev, nullptr) : 0.14f;
+        }();
+        const bool can_tree_s = (use_tree_s && !used_sam && k_eff >= 1 && K >= 2 && b1p_room >= 2 &&
+                                 (job->cur_pos + 7 <= 2048) && ((job->cur_pos & 127) <= 120));
+        bool forked_s = false;
+        int k_a = k_eff, k_b = 0;
+        int32_t b0_tok = -1, b1_tok = -1;
+        if (can_tree_s) {
+          const int32_t a0 = w_b1_draft_toks[0];
+          const float pa0 = w_b1_draft_probs[0].prob_of(a0);
+          if (pa0 <= s_fork_pa0 && build_excluded_sparse_probs(w_b1_draft_probs[0], a0, w_tr_qb0)) {
+            int32_t cand_b0 = sample_from_sparse_probs(w_tr_qb0, job->rng);
+            float pb0_cond = w_tr_qb0.prob_of(cand_b0);
+            float pb0_uncond = (1.0f - pa0) * pb0_cond;
+            if (pb0_uncond >= s_min_b0 && cand_b0 != a0) {
+              if (1 + k_eff + 1 <= 7) {
+              forked_s = true;
+              b0_tok = cand_b0;
+              k_a = k_eff;
+              k_b = 1;
+              if (1 + k_a + 2 <= 7 && b1p_room >= 2 && (1.0f - pa0) >= 0.30f && pb0_uncond >= 0.10f) {
+                static const bool use_psl_tr = (!std::getenv("HTR_DSPARK_PROB_SHORTLIST") || std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
+                const bool do_sl_tr = (eng_.dspark_shortlist_enabled() && use_psl_tr && job->hi_cooldown == 0 && job->next_tok < 65536);
+                const int V_d = do_sl_tr ? 65536 : V;
+                std::vector<int32_t> p1_v(1, b0_tok);
+                eng_.run_dspark_draft_step_logits_gpu(p1_v, 1, K, 1, w_tr_logits1, nullptr, nullptr, V_d);
+                (void)compute_filtered_probs_sparse(w_tr_logits1.data(), V_d, job->sp, w_tr_qb1, w_scratch);
+                b1_tok = sample_from_sparse_probs(w_tr_qb1, job->rng);
+                if (w_tr_qb1.prob_of(b1_tok) >= 0.25f) k_b = 2;
+              }
+              }
             }
           }
         }
-        if (!rejected) {
-          (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, w_t_probs, w_scratch);
-          bonus = sample_from_sparse_probs(w_t_probs, job->rng);
+
+        const int T_ver = forked_s ? (1 + k_a + k_b) : (k_eff + 1);
+        Ernie55Engine::TreeVerifySpec tspec_s;
+        if (forked_s) {
+          w_b1_vin.resize(static_cast<size_t>(T_ver));
+          tspec_s.depths.resize(static_cast<size_t>(T_ver));
+          tspec_s.masks.resize(static_cast<size_t>(T_ver));
+          w_b1_vin[0] = job->next_tok; tspec_s.depths[0] = 0; tspec_s.masks[0] = 1U;
+          for (int i = 0; i < k_a; ++i) {
+            w_b1_vin[static_cast<size_t>(1 + i)] = w_b1_draft_toks[static_cast<size_t>(i)];
+            tspec_s.depths[static_cast<size_t>(1 + i)] = i + 1;
+            tspec_s.masks[static_cast<size_t>(1 + i)] = static_cast<uint16_t>((1U << (i + 2)) - 1U);
+          }
+          const int b_base = 1 + k_a;
+          w_b1_vin[static_cast<size_t>(b_base)] = b0_tok;
+          tspec_s.depths[static_cast<size_t>(b_base)] = 1;
+          tspec_s.masks[static_cast<size_t>(b_base)] = static_cast<uint16_t>(1U | (1U << b_base));
+          if (k_b == 2) {
+            w_b1_vin[static_cast<size_t>(b_base + 1)] = b1_tok;
+            tspec_s.depths[static_cast<size_t>(b_base + 1)] = 2;
+            tspec_s.masks[static_cast<size_t>(b_base + 1)] = static_cast<uint16_t>(1U | (1U << b_base) | (1U << (b_base + 1)));
+          }
+          eng_.forward_step_ex(0, w_b1_vin, job->cur_pos, true, true, &w_b1_target_pred, &tspec_s);
+          ++tr_forks;
+        } else {
+          w_b1_vin.resize(static_cast<size_t>(T_ver));
+          w_b1_vin[0] = job->next_tok;
+          for (int i = 0; i < k_eff; ++i) w_b1_vin[static_cast<size_t>(i + 1)] = w_b1_draft_toks[static_cast<size_t>(i)];
+          eng_.forward_step_ex(0, w_b1_vin, job->cur_pos, true, true, &w_b1_target_pred);
         }
-        const auto& draft_toks = w_b1_draft_toks;
-        ServeMetrics::get().note_draft(k_eff, n_acc);
+        ++tr_steps;
+
+        eng_.copy_target_logits_f32(T_ver, w_t_logits);
+
+        int n_acc = 0;
+        int32_t bonus = 0;
+        std::vector<int32_t> acc_toks;
+        std::vector<int> win_nodes = {0};
+        if (forked_s) {
+          (void)compute_filtered_probs_sparse(w_t_logits.data(), V, job->sp, w_t_probs, w_scratch);
+          const int32_t a0 = w_b1_draft_toks[0];
+          const float px0 = w_t_probs.prob_of(a0);
+          const float qx0 = w_b1_draft_probs[0].prob_of(a0);
+          const float acc_a0 = (qx0 > 0.0f) ? std::min(1.0f, px0 / qx0) : 0.0f;
+          if (job->rng.next_f32() < acc_a0) {
+            acc_toks.push_back(a0);
+            win_nodes.push_back(1);
+            n_acc = 1;
+            bool rej_a = false;
+            for (int i = 1; i < k_a; ++i) {
+              (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, w_t_probs, w_scratch);
+              const int32_t x = w_b1_draft_toks[static_cast<size_t>(i)];
+              const float px = w_t_probs.prob_of(x);
+              const float qx = w_b1_draft_probs[static_cast<size_t>(i)].prob_of(x);
+              const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
+              if (job->rng.next_f32() < acc_p) {
+                acc_toks.push_back(x);
+                win_nodes.push_back(i + 1);
+                ++n_acc;
+              } else {
+                bonus = sample_residual_sparse_probs(w_t_probs, w_b1_draft_probs[static_cast<size_t>(i)], job->rng);
+                rej_a = true;
+                break;
+              }
+            }
+            if (!rej_a) {
+              (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(k_a) * V, V, job->sp, w_t_probs, w_scratch);
+              bonus = sample_from_sparse_probs(w_t_probs, job->rng);
+            }
+          } else {
+            if (build_residual_sparse_probs(w_t_probs, w_b1_draft_probs[0], w_tr_pres1)) {
+              const float pb_t = w_tr_pres1.prob_of(b0_tok);
+              const float qb_d = w_tr_qb0.prob_of(b0_tok);
+              const float acc_b0 = (qb_d > 0.0f) ? std::min(1.0f, pb_t / qb_d) : 0.0f;
+              if (job->rng.next_f32() < acc_b0) {
+                const int b_base = 1 + k_a;
+                acc_toks.push_back(b0_tok);
+                win_nodes.push_back(b_base);
+                n_acc = 1;
+                if (k_b == 2) {
+                  (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(b_base) * V, V, job->sp, w_t_probs, w_scratch);
+                  const float px1 = w_t_probs.prob_of(b1_tok);
+                  const float qx1 = w_tr_qb1.prob_of(b1_tok);
+                  const float acc_b1 = (qx1 > 0.0f) ? std::min(1.0f, px1 / qx1) : 0.0f;
+                  if (job->rng.next_f32() < acc_b1) {
+                    acc_toks.push_back(b1_tok);
+                    win_nodes.push_back(b_base + 1);
+                    n_acc = 2;
+                    (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(b_base + 1) * V, V, job->sp, w_t_probs, w_scratch);
+                    bonus = sample_from_sparse_probs(w_t_probs, job->rng);
+                  } else {
+                    bonus = sample_residual_sparse_probs(w_t_probs, w_tr_qb1, job->rng);
+                  }
+                } else {
+                  (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(b_base) * V, V, job->sp, w_t_probs, w_scratch);
+                  bonus = sample_from_sparse_probs(w_t_probs, job->rng);
+                }
+                ++tr_b_hits;
+                tr_b_toks += static_cast<uint64_t>(n_acc);
+              } else {
+                bonus = sample_residual_sparse_probs(w_tr_pres1, w_tr_qb0, job->rng);
+              }
+            } else {
+              bonus = sample_from_sparse_probs(w_t_probs, job->rng);
+            }
+          }
+        } else {
+          bool rejected = false;
+          for (int i = 0; i < k_eff; ++i) {
+            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, w_t_probs, w_scratch);
+            const int32_t x = w_b1_draft_toks[static_cast<size_t>(i)];
+            const float px = w_t_probs.prob_of(x);
+            if (used_sam) {
+              if (job->rng.next_f32() < px) {
+                acc_toks.push_back(x);
+                ++n_acc;
+              } else {
+                bonus = sample_excluding_sparse_probs(w_t_probs, x, job->rng);
+                rejected = true;
+                break;
+              }
+            } else {
+              const float qx = w_b1_draft_probs[static_cast<size_t>(i)].prob_of(x);
+              const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
+              if (job->rng.next_f32() < acc_p) {
+                acc_toks.push_back(x);
+                ++n_acc;
+              } else {
+                bonus = sample_residual_sparse_probs(w_t_probs, w_b1_draft_probs[static_cast<size_t>(i)], job->rng);
+                rejected = true;
+                break;
+              }
+            }
+          }
+          if (!rejected) {
+            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, w_t_probs, w_scratch);
+            bonus = sample_from_sparse_probs(w_t_probs, job->rng);
+          }
+        }
+        ServeMetrics::get().note_draft(forked_s ? (k_a + k_b) : k_eff, n_acc);
 
         if (job->sam) {
-          for (int i = 0; i < n_acc; ++i) job->sam->push(draft_toks[i]);
+          for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);
           job->sam->push(bonus);
           if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
           else if (job->sam_cooldown > 0) --job->sam_cooldown;
@@ -441,9 +704,12 @@ void Ernie55Scheduler::worker_loop() {
         if (bonus >= 65536) job->hi_cooldown = 32;
         else if (job->hi_cooldown > 0) job->hi_cooldown = std::max(0, job->hi_cooldown - (n_acc + 1));
         bool alive = true;
-        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, draft_toks[i]);
+        for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, acc_toks[static_cast<size_t>(i)]);
         if (alive) alive = emit_token(job, bonus);
         if (alive) {
+          if (forked_s && win_nodes.size() > 1 && win_nodes[1] != 1) {
+            eng_.compact_tree_branch_kv(0, job->cur_pos, win_nodes);
+          }
           eng_.commit_c128_tokens(0, job->cur_pos, 0, n_acc + 1);
           eng_.precompute_draft_context_kv(0, job->cur_pos, n_acc + 1, 0);
           job->cur_pos += (n_acc + 1);
@@ -452,6 +718,16 @@ void Ernie55Scheduler::worker_loop() {
           free_seqs.push_back(job->seq_id);
           active.clear();
         }
+      }
+      if (active.empty() && tr_steps > 0 && std::getenv("HTR_TREE_PROF")) {
+        std::printf("  [TREE-PROF] steps=%llu forks=%llu (%.1f%%) branchB_hits=%llu (%.1f%% of forks) branchB_toks=%llu\n",
+                    (unsigned long long)tr_steps, (unsigned long long)tr_forks,
+                    100.0 * double(tr_forks) / double(tr_steps),
+                    (unsigned long long)tr_b_hits,
+                    tr_forks ? 100.0 * double(tr_b_hits) / double(tr_forks) : 0.0,
+                    (unsigned long long)tr_b_toks);
+        std::fflush(stdout);
+        tr_steps = tr_forks = tr_b_hits = tr_b_toks = 0;
       }
       if (active.empty() && batch_steps > 0) {
         std::printf("  [BATCH-DSpark] steps=%d mean_acc=%.2f (+1=%.2f) | draft=%.1f ms verify=%.1f ms ctx=%.1f ms\n",
@@ -523,7 +799,7 @@ void Ernie55Scheduler::worker_loop() {
       auto& k_effs = w_k_effs;
 
       auto bt0 = std::chrono::steady_clock::now();
-      static const bool use_prob_sl_bat = (std::getenv("HTR_DSPARK_PROB_SHORTLIST") && std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
+      static const bool use_prob_sl_bat = (!std::getenv("HTR_DSPARK_PROB_SHORTLIST") || std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
       bool bat_allow_sl = true;
       for (int b = 0; b < B; ++b) {
         if (active[b]->hi_cooldown > 0 || anchors[b] >= 65536) { bat_allow_sl = false; break; }

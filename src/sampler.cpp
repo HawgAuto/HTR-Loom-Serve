@@ -511,6 +511,76 @@ int32_t sample_residual_probs(const float* p_target, const float* p_draft, int V
   return last_nz;
 }
 
+bool build_excluded_sparse_probs(const SparseProbs& q, int32_t exclude_tok, SparseProbs& out) {
+  out.is_dense = q.is_dense;
+  out.vocab_size = q.vocab_size;
+  if (q.is_dense) {
+    const int V = static_cast<int>(q.dense.size());
+    out.dense.resize(static_cast<size_t>(V));
+    out.entries.clear();
+    double sum = 0.0;
+    for (int i = 0; i < V; ++i) {
+      float v = (i == exclude_tok) ? 0.0f : q.dense[static_cast<size_t>(i)];
+      out.dense[static_cast<size_t>(i)] = v;
+      sum += static_cast<double>(v);
+    }
+    if (sum <= 1e-7) return false;
+    const float inv = static_cast<float>(1.0 / sum);
+    for (int i = 0; i < V; ++i) out.dense[static_cast<size_t>(i)] *= inv;
+    return true;
+  }
+  out.dense.clear();
+  out.entries.clear();
+  out.entries.reserve(q.entries.size());
+  double sum = 0.0;
+  for (const auto& e : q.entries) {
+    if (e.id == exclude_tok || e.prob <= 0.0f) continue;
+    out.entries.push_back(e);
+    sum += static_cast<double>(e.prob);
+  }
+  if (sum <= 1e-7 || out.entries.empty()) return false;
+  const float inv = static_cast<float>(1.0 / sum);
+  for (auto& e : out.entries) e.prob *= inv;
+  return true;
+}
+
+bool build_residual_sparse_probs(const SparseProbs& p_target, const SparseProbs& p_draft, SparseProbs& out) {
+  out.vocab_size = p_target.vocab_size;
+  if (p_target.is_dense) {
+    const int V = static_cast<int>(p_target.dense.size());
+    out.is_dense = true;
+    out.entries.clear();
+    out.dense.resize(static_cast<size_t>(V));
+    double sum = 0.0;
+    for (int i = 0; i < V; ++i) {
+      float r = p_target.dense[static_cast<size_t>(i)] - p_draft.prob_of(i);
+      if (r < 0.0f) r = 0.0f;
+      out.dense[static_cast<size_t>(i)] = r;
+      sum += static_cast<double>(r);
+    }
+    if (sum <= 1e-12) return false;
+    const float inv = static_cast<float>(1.0 / sum);
+    for (int i = 0; i < V; ++i) out.dense[static_cast<size_t>(i)] *= inv;
+    return true;
+  }
+  out.is_dense = false;
+  out.dense.clear();
+  out.entries.clear();
+  out.entries.reserve(p_target.entries.size());
+  double sum = 0.0;
+  for (const auto& e : p_target.entries) {
+    float r = e.prob - p_draft.prob_of(e.id);
+    if (r > 0.0f) {
+      out.entries.push_back({e.id, r});
+      sum += static_cast<double>(r);
+    }
+  }
+  if (sum <= 1e-12 || out.entries.empty()) return false;
+  const float inv = static_cast<float>(1.0 / sum);
+  for (auto& e : out.entries) e.prob *= inv;
+  return true;
+}
+
 void compute_dspark_markov_logits_cpu(int32_t prev_tok,
                                       const uint16_t* markov_w1_t,
                                       const uint32_t* markov_w2_q4,
