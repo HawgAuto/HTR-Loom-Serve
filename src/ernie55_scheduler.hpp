@@ -70,7 +70,7 @@ class Ernie55Scheduler {
   std::queue<std::shared_ptr<Job>> pending_;
   std::atomic<int> k_b2_{3};
   std::atomic<int> k_b4_{3};
-  std::atomic<int> k_b8_{2};
+  std::atomic<int> k_b8_{3};
   std::atomic<float> conf_head_tau_{0.35f};
   std::atomic<bool> prefill_yield_{false};
 };
