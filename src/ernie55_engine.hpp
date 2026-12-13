@@ -249,9 +249,19 @@ class Ernie55Engine {
                              std::vector<int32_t>& out_draft,
                              std::vector<std::vector<float>>& out_probs,
                              int& out_k_eff);
+  // E2 zero-allocation sparse-probability variant (bit-for-bit identical draws to run_dspark_draft_prob).
+  void run_dspark_draft_prob_sparse(int seq_id, int32_t anchor_tok, int cur_pos, int K,
+                                    const SamplingParams& sp, SamplerRng& rng,
+                                    std::vector<int32_t>& out_draft,
+                                    std::vector<SparseProbs>& out_probs,
+                                    int& out_k_eff);
+  // Batched GPU Markov+MultiMax FP32 logits for B sequences at draft step `step` (0..K-1) -> [B, V].
+  // Optional out_gpu_ms / out_d2h_ms separate GPU kernel+sync wait from synchronous D2H copy (E3 profiling).
   void run_dspark_draft_step_logits_gpu(const std::vector<int32_t>& prev_toks,
                                         int step, int K, int B,
-                                        std::vector<float>& out_logits_f32);
+                                        std::vector<float>& out_logits_f32,
+                                        double* out_gpu_ms = nullptr,
+                                        double* out_d2h_ms = nullptr);
   // Copy post-MultiMax target FP32 logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
   void copy_target_logits_f32(int T, std::vector<float>& out_logits) const;
   // Copy raw draft BF16 base logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
@@ -400,6 +410,8 @@ class Ernie55Engine {
   };
   DraftGraphSlot draft_graphs_[2];  // 2-slot cache: [0]=shortlist(65536), [1]=full(201216)
   Ernie55PrefixCache prefix_cache_{0};
+  SamplerScratch sampler_scratch_;
+  std::vector<float> draft_step_logits_;
   struct BatchGraphEntry {
     BatchGraphKey key;
     std::unique_ptr<HrxGraph> graph;

@@ -3176,9 +3176,13 @@ void Ernie55Engine::compute_dspark_confidence_head(int B, int K, const int32_t* 
 
 void Ernie55Engine::run_dspark_draft_step_logits_gpu(const std::vector<int32_t>& prev_toks,
                                                      int step, int K, int B,
-                                                     std::vector<float>& out_logits_f32) {
+                                                     std::vector<float>& out_logits_f32,
+                                                     double* out_gpu_ms,
+                                                     double* out_d2h_ms) {
   constexpr int V = Ernie55Config::VOCAB_SIZE;
   constexpr int GX = V / 256;
+  const bool prof = (out_gpu_ms != nullptr || out_d2h_ms != nullptr);
+  auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto* dtok_p = static_cast<int32_t*>(scratch_.dspark_tok_buf.host_ptr());
   for (int b = 0; b < B; ++b) {
     dtok_p[b * 16 + step] = prev_toks[b];
@@ -3194,7 +3198,42 @@ void Ernie55Engine::run_dspark_draft_step_logits_gpu(const std::vector<int32_t>&
                  static_cast<uint32_t>(GX), static_cast<uint32_t>(B), 1,
                  mrefs, 8, &margs, sizeof(margs));
   ctx_->sync();
+  auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   copy_target_logits_f32(B, out_logits_f32);
+  if (prof) {
+    auto t2 = std::chrono::steady_clock::now();
+    if (out_gpu_ms) *out_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (out_d2h_ms) *out_d2h_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+  }
+}
+
+void Ernie55Engine::run_dspark_draft_prob_sparse(int seq_id, int32_t anchor_tok, int cur_pos, int K,
+                                                 const SamplingParams& sp, SamplerRng& rng,
+                                                 std::vector<int32_t>& out_draft,
+                                                 std::vector<SparseProbs>& out_probs,
+                                                 int& out_k_eff) {
+  std::vector<int32_t> greedy_dummy;
+  run_dspark_draft(seq_id, anchor_tok, cur_pos, K, greedy_dummy, /*allow_shortlist=*/false, /*run_markov_argmax=*/false);
+
+  constexpr int V = Ernie55Config::VOCAB_SIZE;
+  out_draft.clear();
+  if (static_cast<int>(out_probs.size()) < K) out_probs.resize(static_cast<size_t>(K));
+
+  std::vector<int32_t> prev_vec(1, anchor_tok);
+  int used = 0;
+  for (int i = 0; i < K; ++i) {
+    run_dspark_draft_step_logits_gpu(prev_vec, i, K, 1, draft_step_logits_);
+    (void)compute_filtered_probs_sparse(draft_step_logits_.data(), V, sp, out_probs[static_cast<size_t>(i)], sampler_scratch_);
+    int32_t tok = sample_from_sparse_probs(out_probs[static_cast<size_t>(i)], rng);
+    float tok_conf = out_probs[static_cast<size_t>(i)].prob_of(tok);
+    out_draft.push_back(tok);
+    ++used;
+    prev_vec[0] = tok;
+    if (sp.conf_trunc_thresh > 0.0f && (i + 1) < K && tok_conf < sp.conf_trunc_thresh) {
+      break;
+    }
+  }
+  out_k_eff = used;
 }
 
 void Ernie55Engine::run_dspark_draft_prob(int seq_id, int32_t anchor_tok, int cur_pos, int K,
@@ -4019,16 +4058,16 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
   auto t0 = std::chrono::steady_clock::now();
   int32_t next_tok = prefill_prompt(0, req.prompt_ids, use_dspark);
   if (prob_mode || !req.first_token_ban.empty()) {
-    std::vector<float> lg, pr;
-    copy_target_logits_f32(1, lg);
+    SparseProbs pr;
+    copy_target_logits_f32(1, draft_step_logits_);
     for (int32_t b : req.first_token_ban) {
-      if (b >= 0 && b < V) lg[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
+      if (b >= 0 && b < V) draft_step_logits_[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
     }
     if (prob_mode) {
-      compute_filtered_probs(lg.data(), V, sp, pr);
-      next_tok = sample_from_probs(pr.data(), V, rng);
+      compute_filtered_probs_sparse(draft_step_logits_.data(), V, sp, pr, sampler_scratch_);
+      next_tok = sample_from_sparse_probs(pr, rng);
     } else {
-      next_tok = static_cast<int32_t>(std::max_element(lg.begin(), lg.begin() + V) - lg.begin());
+      next_tok = static_cast<int32_t>(std::max_element(draft_step_logits_.begin(), draft_step_logits_.begin() + V) - draft_step_logits_.begin());
     }
   }
   auto t1 = std::chrono::steady_clock::now();
@@ -4036,7 +4075,8 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
 
   if (!use_dspark) {
     int pos = st.prompt_tokens;
-    std::vector<float> lg, pr;
+    std::vector<float> lg;
+    SparseProbs pr;
     for (int step = 0; step < req.max_tokens; ++step) {
       if (next_tok == tok_.eos_id() || next_tok == tok_.im_end_id()) {
         st.finish_reason = "stop";
@@ -4058,8 +4098,8 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
       next_tok = forward_step(0, {next_tok}, pos++);
       if (prob_mode) {
         copy_target_logits_f32(1, lg);
-        compute_filtered_probs(lg.data(), V, sp, pr);
-        next_tok = sample_from_probs(pr.data(), V, rng);
+        compute_filtered_probs_sparse(lg.data(), V, sp, pr, sampler_scratch_);
+        next_tok = sample_from_sparse_probs(pr, rng);
       }
     }
     auto t2 = std::chrono::steady_clock::now();
@@ -4113,8 +4153,9 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
   int conf_min_k = 0;
   if (const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K")) conf_min_k = std::max(0, std::atoi(ev));
   static const bool debug_steps = (std::getenv("HTR_DEBUG_STEPS") != nullptr);
-  std::vector<std::vector<float>> draft_probs;
-  std::vector<float> tgt_logits_f32, p_target, head_confs;
+  std::vector<SparseProbs> draft_probs;
+  SparseProbs p_target;
+  std::vector<float> tgt_logits_f32, head_confs;
   std::vector<int32_t> prev_toks_ch;
   int total_k_eff = 0;
   const bool use_dual_sam = (!std::getenv("HTR_DUAL_SAM") || std::atoi(std::getenv("HTR_DUAL_SAM")) != 0);
@@ -4144,7 +4185,7 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
     }
     if (!used_sam) {
       if (prob_mode) {
-        run_dspark_draft_prob(0, next_tok, cur_pos, K, sp, rng, draft_toks, draft_probs, k_eff);
+        run_dspark_draft_prob_sparse(0, next_tok, cur_pos, K, sp, rng, draft_toks, draft_probs, k_eff);
       } else {
         run_dspark_draft(0, next_tok, cur_pos, K, draft_toks, allow_sl);
       }
@@ -4181,41 +4222,32 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
       copy_target_logits_f32(k_eff + 1, tgt_logits_f32);
       bool rejected = false;
       for (int i = 0; i < k_eff; ++i) {
-        compute_filtered_probs(tgt_logits_f32.data() + static_cast<size_t>(i) * V, V, sp, p_target);
+        compute_filtered_probs_sparse(tgt_logits_f32.data() + static_cast<size_t>(i) * V, V, sp, p_target, sampler_scratch_);
         int32_t x = draft_toks[i];
-        float px = p_target[x];
+        float px = p_target.prob_of(x);
         if (used_sam) {
           if (rng.next_f32() < px) {
             ++n_acc;
           } else {
-            p_target[x] = 0.0f;
-            float sum = 0.0f;
-            for (int v = 0; v < V; ++v) sum += p_target[v];
-            if (sum > 0.0f) {
-              float inv = 1.0f / sum;
-              for (int v = 0; v < V; ++v) p_target[v] *= inv;
-              bonus_tok = sample_from_probs(p_target.data(), V, rng);
-            } else {
-              bonus_tok = x;
-            }
+            bonus_tok = sample_excluding_sparse_probs(p_target, x, rng);
             rejected = true;
             break;
           }
         } else {
-          float qx = draft_probs[i][x];
+          float qx = draft_probs[i].prob_of(x);
           float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
           if (rng.next_f32() < acc_p) {
             ++n_acc;
           } else {
-            bonus_tok = sample_residual_probs(p_target.data(), draft_probs[i].data(), V, rng);
+            bonus_tok = sample_residual_sparse_probs(p_target, draft_probs[i], rng);
             rejected = true;
             break;
           }
         }
       }
       if (!rejected) {
-        compute_filtered_probs(tgt_logits_f32.data() + static_cast<size_t>(k_eff) * V, V, sp, p_target);
-        bonus_tok = sample_from_probs(p_target.data(), V, rng);
+        compute_filtered_probs_sparse(tgt_logits_f32.data() + static_cast<size_t>(k_eff) * V, V, sp, p_target, sampler_scratch_);
+        bonus_tok = sample_from_sparse_probs(p_target, rng);
       }
     }
     total_accepted += n_acc;

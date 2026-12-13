@@ -101,6 +101,21 @@ void Ernie55Scheduler::worker_loop() {
   std::vector<std::shared_ptr<Job>> active;
   int batch_steps = 0, batch_acc_sum = 0, batch_req_sum = 0;
   double batch_draft_ms = 0, batch_verify_ms = 0, batch_ctx_ms = 0;
+  static const bool e3_prof = (std::getenv("HTR_E3_PROF") && std::atoi(std::getenv("HTR_E3_PROF")) != 0);
+  double e3_draft_gpu_ms = 0, e3_draft_d2h_ms = 0, e3_draft_cpu_ms = 0;
+  double e3_verify_d2h_ms = 0, e3_verify_cpu_ms = 0;
+  // E2 persistent worker-owned scratch buffers (zero steady-state mmap/munmap churn)
+  SamplerScratch w_scratch;
+  std::vector<float> w_step_logits, w_t_logits, w_p_logits, w_confs;
+  SparseProbs w_p_probs, w_t_probs;
+  std::vector<SparseProbs> w_b1_draft_probs;
+  std::vector<std::vector<SparseProbs>> w_batch_draft_probs;
+  std::vector<std::vector<int32_t>> w_drafts;
+  std::vector<int32_t> w_prev_vec, w_prev_all, w_out_toks, w_b1_draft_toks, w_b1_target_pred, w_b1_vin;
+  std::vector<uint8_t> w_seq_done;
+  std::vector<int> w_k_effs, w_valid_lens, w_sids, w_cpos;
+  std::vector<int32_t> w_anchors;
+  std::vector<BatchSeqSpec> w_vbatch;
 
   while (true) {
     // 1) Admit pending requests into free seq_id slots
@@ -125,17 +140,16 @@ void Ernie55Scheduler::worker_loop() {
         int prefix_hit = 0;
         int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds, &prefix_hit);
         if (job->is_prob() || !job->req.first_token_ban.empty()) {
-          std::vector<float> p_logits, p_probs;
-          eng_.copy_target_logits_f32(1, p_logits);
+          eng_.copy_target_logits_f32(1, w_p_logits);
           // min-think policy: first token only (see GenerationRequest::first_token_ban)
           for (int32_t b : job->req.first_token_ban) {
-            if (b >= 0 && b < V) p_logits[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
+            if (b >= 0 && b < V) w_p_logits[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
           }
           if (job->is_prob()) {
-            (void)compute_filtered_probs(p_logits.data(), V, job->sp, p_probs);
-            first_tok = sample_from_probs(p_probs.data(), V, job->rng);
+            (void)compute_filtered_probs_sparse(w_p_logits.data(), V, job->sp, w_p_probs, w_scratch);
+            first_tok = sample_from_sparse_probs(w_p_probs, job->rng);
           } else {
-            first_tok = static_cast<int32_t>(std::max_element(p_logits.begin(), p_logits.begin() + V) - p_logits.begin());
+            first_tok = static_cast<int32_t>(std::max_element(w_p_logits.begin(), w_p_logits.begin() + V) - w_p_logits.begin());
           }
         }
         auto t1 = std::chrono::steady_clock::now();
@@ -198,10 +212,9 @@ void Ernie55Scheduler::worker_loop() {
       if (K == 0) {
         int32_t tok = eng_.forward_step(0, {job->next_tok}, job->cur_pos++);
         if (job->is_prob()) {
-          std::vector<float> p_logits, p_probs;
-          eng_.copy_target_logits_f32(1, p_logits);
-          (void)compute_filtered_probs(p_logits.data(), V, job->sp, p_probs);
-          tok = sample_from_probs(p_probs.data(), V, job->rng);
+          eng_.copy_target_logits_f32(1, w_p_logits);
+          (void)compute_filtered_probs_sparse(w_p_logits.data(), V, job->sp, w_p_probs, w_scratch);
+          tok = sample_from_sparse_probs(w_p_probs, job->rng);
         }
         job->next_tok = tok;
         if (!emit_token(job, tok)) {
@@ -269,67 +282,58 @@ void Ernie55Scheduler::worker_loop() {
         }
       } else {
         // Exact T > 0 probabilistic rejection sampling + optional confidence-based verify truncation
-        std::vector<int32_t> draft_toks, target_pred;
-        std::vector<std::vector<float>> draft_probs;
+        w_b1_draft_toks.clear();
+        w_b1_target_pred.clear();
         int k_eff = 0;
         bool used_sam = false;
         static const int sam_min_mp = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
         if (job->sam && job->sam_cooldown == 0) {
-          int n_sam = job->sam->propose(K, sam_min_mp, draft_toks);
+          int n_sam = job->sam->propose(K, sam_min_mp, w_b1_draft_toks);
           if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
         }
         if (!used_sam) {
-          eng_.run_dspark_draft_prob(0, job->next_tok, job->cur_pos, K, job->sp, job->rng,
-                                     draft_toks, draft_probs, k_eff);
+          eng_.run_dspark_draft_prob_sparse(0, job->next_tok, job->cur_pos, K, job->sp, job->rng,
+                                            w_b1_draft_toks, w_b1_draft_probs, k_eff);
         }
-        std::vector<int32_t> vin(k_eff + 1);
-        vin[0] = job->next_tok;
-        for (int i = 0; i < k_eff; ++i) vin[i + 1] = draft_toks[i];
-        eng_.forward_step_ex(0, vin, job->cur_pos, true, true, &target_pred);
+        w_b1_vin.resize(static_cast<size_t>(k_eff + 1));
+        w_b1_vin[0] = job->next_tok;
+        for (int i = 0; i < k_eff; ++i) w_b1_vin[static_cast<size_t>(i + 1)] = w_b1_draft_toks[static_cast<size_t>(i)];
+        eng_.forward_step_ex(0, w_b1_vin, job->cur_pos, true, true, &w_b1_target_pred);
 
-        std::vector<float> t_logits, t_probs;
-        eng_.copy_target_logits_f32(k_eff + 1, t_logits);
+        eng_.copy_target_logits_f32(k_eff + 1, w_t_logits);
 
         int n_acc = 0;
         int32_t bonus = 0;
         bool rejected = false;
         for (int i = 0; i < k_eff; ++i) {
-          (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, t_probs);
-          const int32_t x = draft_toks[i];
-          const float px = t_probs[x];
+          (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(i) * V, V, job->sp, w_t_probs, w_scratch);
+          const int32_t x = w_b1_draft_toks[static_cast<size_t>(i)];
+          const float px = w_t_probs.prob_of(x);
           if (used_sam) {
             if (job->rng.next_f32() < px) {
               ++n_acc;
             } else {
-              t_probs[x] = 0.0f;
-              float sum = 0.0f;
-              for (int v = 0; v < V; ++v) sum += t_probs[v];
-              if (sum > 0.0f) {
-                float inv = 1.0f / sum;
-                for (int v = 0; v < V; ++v) t_probs[v] *= inv;
-                bonus = sample_from_probs(t_probs.data(), V, job->rng);
-              } else {
-                bonus = x;
-              }
+              bonus = sample_excluding_sparse_probs(w_t_probs, x, job->rng);
               rejected = true;
               break;
             }
           } else {
-            const float qx = draft_probs[i][x];
+            const float qx = w_b1_draft_probs[static_cast<size_t>(i)].prob_of(x);
             const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
             if (job->rng.next_f32() < acc_p) {
               ++n_acc;
             } else {
-              bonus = sample_residual_probs(t_probs.data(), draft_probs[i].data(), V, job->rng);
+              bonus = sample_residual_sparse_probs(w_t_probs, w_b1_draft_probs[static_cast<size_t>(i)], job->rng);
               rejected = true;
               break;
             }
           }
         }
         if (!rejected) {
-          (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, t_probs);
-          bonus = sample_from_probs(t_probs.data(), V, job->rng);
+          (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(k_eff) * V, V, job->sp, w_t_probs, w_scratch);
+          bonus = sample_from_sparse_probs(w_t_probs, job->rng);
         }
+        const auto& draft_toks = w_b1_draft_toks;
         ServeMetrics::get().note_draft(k_eff, n_acc);
 
         if (job->sam) {
@@ -356,8 +360,14 @@ void Ernie55Scheduler::worker_loop() {
                     batch_steps, double(batch_acc_sum) / std::max(1, batch_req_sum),
                     1.0 + double(batch_acc_sum) / std::max(1, batch_req_sum),
                     batch_draft_ms / batch_steps, batch_verify_ms / batch_steps, batch_ctx_ms / batch_steps);
+        if (e3_prof) {
+          std::printf("  [E3-PROF] per-step ms: draft_gpu=%.2f draft_d2h=%.2f draft_cpu=%.2f | verify_d2h=%.2f verify_cpu=%.2f\n",
+                      e3_draft_gpu_ms / batch_steps, e3_draft_d2h_ms / batch_steps, e3_draft_cpu_ms / batch_steps,
+                      e3_verify_d2h_ms / batch_steps, e3_verify_cpu_ms / batch_steps);
+        }
         batch_steps = batch_acc_sum = batch_req_sum = 0;
         batch_draft_ms = batch_verify_ms = batch_ctx_ms = 0;
+        e3_draft_gpu_ms = e3_draft_d2h_ms = e3_draft_cpu_ms = e3_verify_d2h_ms = e3_verify_cpu_ms = 0;
       }
       continue;
     }
@@ -378,13 +388,12 @@ void Ernie55Scheduler::worker_loop() {
       std::vector<int32_t> out_toks;
       eng_.forward_batch_step(batch, false, true, out_toks);
       if (any_prob) {
-        std::vector<float> t_logits, t_probs;
-        eng_.copy_target_logits_f32(B, t_logits);
+        eng_.copy_target_logits_f32(B, w_t_logits);
         for (int b = 0; b < B; ++b) {
           if (active[b]->is_prob()) {
-            (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(batch[b].tok_off) * V,
-                                         V, active[b]->sp, t_probs);
-            out_toks[batch[b].tok_off] = sample_from_probs(t_probs.data(), V, active[b]->rng);
+            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(batch[b].tok_off) * V,
+                                                V, active[b]->sp, w_t_probs, w_scratch);
+            out_toks[batch[b].tok_off] = sample_from_sparse_probs(w_t_probs, active[b]->rng);
           }
         }
       }
@@ -400,65 +409,73 @@ void Ernie55Scheduler::worker_loop() {
       }
       active.swap(next_active);
     } else {
-      std::vector<int> sids(B), cpos(B);
-      std::vector<int32_t> anchors(B);
+      w_sids.resize(static_cast<size_t>(B));
+      w_cpos.resize(static_cast<size_t>(B));
+      w_anchors.resize(static_cast<size_t>(B));
       for (int b = 0; b < B; ++b) {
-        sids[b] = active[b]->seq_id;
-        cpos[b] = active[b]->cur_pos;
-        anchors[b] = active[b]->next_tok;
+        w_sids[static_cast<size_t>(b)] = active[b]->seq_id;
+        w_cpos[static_cast<size_t>(b)] = active[b]->cur_pos;
+        w_anchors[static_cast<size_t>(b)] = active[b]->next_tok;
       }
-      std::vector<std::vector<int32_t>> drafts;
-      std::vector<std::vector<std::vector<float>>> batch_draft_probs;
-      std::vector<int> k_effs(B, K);
+      auto& sids = w_sids;
+      auto& cpos = w_cpos;
+      auto& anchors = w_anchors;
+      auto& drafts = w_drafts;
+      w_k_effs.assign(static_cast<size_t>(B), K);
+      auto& k_effs = w_k_effs;
 
       auto bt0 = std::chrono::steady_clock::now();
       eng_.run_dspark_draft_batch(sids, anchors, cpos, K, drafts, /*allow_shortlist=*/!any_prob, /*run_markov_argmax=*/!any_prob);
       if (any_prob) {
-        // Batched GPU Markov+MultiMax F32 logits (~0.3 ms/step for all B sequences!) + fast O(V) CPU sampling!
-        batch_draft_probs.resize(B);
-        std::vector<int32_t> prev_vec(B);
-        std::vector<bool> seq_done(B, false);
+        if (static_cast<int>(w_batch_draft_probs.size()) < B) w_batch_draft_probs.resize(static_cast<size_t>(B));
+        w_prev_vec.resize(static_cast<size_t>(B));
+        w_seq_done.assign(static_cast<size_t>(B), 0);
         for (int b = 0; b < B; ++b) {
-          prev_vec[b] = anchors[b];
-          drafts[b].clear();
-          batch_draft_probs[b].clear();
-          drafts[b].reserve(K);
-          if (active[b]->is_prob()) batch_draft_probs[b].reserve(K);
+          w_prev_vec[static_cast<size_t>(b)] = anchors[static_cast<size_t>(b)];
+          drafts[static_cast<size_t>(b)].clear();
+          if (active[b]->is_prob() && static_cast<int>(w_batch_draft_probs[static_cast<size_t>(b)].size()) < K) {
+            w_batch_draft_probs[static_cast<size_t>(b)].resize(static_cast<size_t>(K));
+          }
         }
-        std::vector<float> step_logits;
         for (int i = 0; i < K; ++i) {
           bool any_alive = false;
-          for (int b = 0; b < B; ++b) if (!seq_done[b]) { any_alive = true; break; }
+          for (int b = 0; b < B; ++b) if (!w_seq_done[static_cast<size_t>(b)]) { any_alive = true; break; }
           if (!any_alive) break;
-          eng_.run_dspark_draft_step_logits_gpu(prev_vec, i, K, B, step_logits);
+          eng_.run_dspark_draft_step_logits_gpu(
+              w_prev_vec, i, K, B, w_step_logits,
+              e3_prof ? &e3_draft_gpu_ms : nullptr,
+              e3_prof ? &e3_draft_d2h_ms : nullptr);
+          auto tc0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           for (int b = 0; b < B; ++b) {
-            if (seq_done[b]) continue;
-            const float* row = step_logits.data() + static_cast<size_t>(b) * V;
+            if (w_seq_done[static_cast<size_t>(b)]) continue;
+            const float* row = w_step_logits.data() + static_cast<size_t>(b) * V;
             if (!active[b]->is_prob()) {
               int32_t best_id = 0;
               float best_v = row[0];
               for (int v = 1; v < V; ++v) {
                 if (row[v] > best_v) { best_v = row[v]; best_id = v; }
               }
-              drafts[b].push_back(best_id);
-              prev_vec[b] = best_id;
+              drafts[static_cast<size_t>(b)].push_back(best_id);
+              w_prev_vec[static_cast<size_t>(b)] = best_id;
             } else {
-              std::vector<float> q_probs;
-              (void)compute_filtered_probs(row, V, active[b]->sp, q_probs);
-              int32_t tok = sample_from_probs(q_probs.data(), V, active[b]->rng);
-              float tok_conf = q_probs[tok];
-              drafts[b].push_back(tok);
-              batch_draft_probs[b].push_back(std::move(q_probs));
-              prev_vec[b] = tok;
+              auto& q_probs = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)];
+              (void)compute_filtered_probs_sparse(row, V, active[b]->sp, q_probs, w_scratch);
+              int32_t tok = sample_from_sparse_probs(q_probs, active[b]->rng);
+              float tok_conf = q_probs.prob_of(tok);
+              drafts[static_cast<size_t>(b)].push_back(tok);
+              w_prev_vec[static_cast<size_t>(b)] = tok;
               if (active[b]->sp.conf_trunc_thresh > 0.0f && (i + 1) < K &&
                   tok_conf < active[b]->sp.conf_trunc_thresh) {
-                seq_done[b] = true;
+                w_seq_done[static_cast<size_t>(b)] = 1;
               }
             }
           }
+          if (e3_prof) {
+            e3_draft_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+          }
         }
         for (int b = 0; b < B; ++b) {
-          k_effs[b] = static_cast<int>(drafts[b].size());
+          k_effs[static_cast<size_t>(b)] = static_cast<int>(drafts[static_cast<size_t>(b)].size());
         }
       }
       // Trained DSparkConfidenceHead per-sequence truncation (works on BOTH T=0 greedy AND T>0 prob!)
@@ -511,13 +528,18 @@ void Ernie55Scheduler::worker_loop() {
       auto bv1 = std::chrono::steady_clock::now();
       batch_verify_ms += std::chrono::duration<double, std::milli>(bv1 - bv0).count();
 
-      std::vector<float> t_logits, t_probs;
       if (any_prob) {
-        eng_.copy_target_logits_f32(T_total, t_logits);
+        auto tv0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        eng_.copy_target_logits_f32(T_total, w_t_logits);
+        if (e3_prof) {
+          e3_verify_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+        }
       }
 
-      std::vector<int> valid_lens(B, 0);
+      w_valid_lens.assign(static_cast<size_t>(B), 0);
+      auto& valid_lens = w_valid_lens;
       std::vector<std::shared_ptr<Job>> next_active;
+      auto tvc0 = (e3_prof && any_prob) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       for (int b = 0; b < B; ++b) {
         const int off = vbatch[b].tok_off;
         const int kb = k_effs[b];
@@ -529,25 +551,30 @@ void Ernie55Scheduler::worker_loop() {
         } else {
           bool rejected = false;
           for (int i = 0; i < kb; ++i) {
-            (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(off + i) * V,
-                                         V, active[b]->sp, t_probs);
+            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(off + i) * V,
+                                                V, active[b]->sp, w_t_probs, w_scratch);
             const int32_t x = drafts[b][i];
-            const float px = t_probs[x];
-            const float qx = batch_draft_probs[b][i][x];
+            const float px = w_t_probs.prob_of(x);
+            const float qx = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)].prob_of(x);
             const float acc_p = (qx > 0.0f) ? std::min(1.0f, px / qx) : 0.0f;
             if (active[b]->rng.next_f32() < acc_p) {
               ++n_acc;
             } else {
-              bonus = sample_residual_probs(t_probs.data(), batch_draft_probs[b][i].data(), V, active[b]->rng);
+              bonus = sample_residual_sparse_probs(w_t_probs, w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)], active[b]->rng);
               rejected = true;
               break;
             }
           }
           if (!rejected) {
-            (void)compute_filtered_probs(t_logits.data() + static_cast<size_t>(off + kb) * V,
-                                         V, active[b]->sp, t_probs);
-            bonus = sample_from_probs(t_probs.data(), V, active[b]->rng);
+            (void)compute_filtered_probs_sparse(w_t_logits.data() + static_cast<size_t>(off + kb) * V,
+                                                V, active[b]->sp, w_t_probs, w_scratch);
+            bonus = sample_from_sparse_probs(w_t_probs, active[b]->rng);
           }
+        }
+        if (e3_prof && active[b]->is_prob()) {
+          auto tvc1 = std::chrono::steady_clock::now();
+          e3_verify_cpu_ms += std::chrono::duration<double, std::milli>(tvc1 - tvc0).count();
+          tvc0 = tvc1;
         }
         batch_acc_sum += n_acc; ++batch_req_sum;
         ServeMetrics::get().note_draft(kb, n_acc);
