@@ -1410,15 +1410,20 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
                                         scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
                                         scratch_.vha_out.ref()};
+        const bool use_w2_bn256 = (T >= 24 && (H_MOE % 256) == 0);
+        const uint32_t gx_w2 = static_cast<uint32_t>(use_w2_bn256 ? (H_MOE / 256) : (H_MOE / 128));
         if (use_dag) ctx_->graph_fork_begin();
-        ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
-                       H_MOE / 128, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
+        ctx_->dispatch(mod_moe_dedup_,
+                       use_w2_bn256 ? "htr_k3_moe_gemv_dedup4_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
+                       gx_w2, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
         if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
-                       H_MOE / 128, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
+        ctx_->dispatch(mod_moe_dedup8_,
+                       use_w2_bn256 ? "htr_k3_moe_gemv_dedup8_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
+                       gx_w2, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
         if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
-                       H_MOE / 128, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+        ctx_->dispatch(mod_moe_dedup16_,
+                       use_w2_bn256 ? "htr_k3_moe_gemv_dedup16_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
+                       gx_w2, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
         if (use_dag) ctx_->graph_fork_join();
       } else if (use_dedup8) {
         const int32_t sm_base = T * TOPK;
@@ -5229,17 +5234,19 @@ void Ernie55Engine::forward_batch_step(std::vector<BatchSeqSpec>& batch, bool ca
 
   if (cfg_.use_decode_graph && T_total <= 50) {
     BatchGraphKey key;
-    key.B = static_cast<int>(batch.size());
     key.T_total = T_total;
     key.capture_aux = capture_aux;
     key.all_logits = all_logits;
     key.use_indexer = use_indexer;
     key.idx_max_keys = idx_max_keys;
-    key.seq_ids.reserve(batch.size());
-    key.t_lens.reserve(batch.size());
-    for (const auto& sp : batch) {
-      key.seq_ids.push_back(sp.seq_id);
-      key.t_lens.push_back(sp.t_len);
+    if (use_indexer) {
+      key.B = static_cast<int>(batch.size());
+      key.seq_ids.reserve(batch.size());
+      key.t_lens.reserve(batch.size());
+      for (const auto& sp : batch) {
+        key.seq_ids.push_back(sp.seq_id);
+        key.t_lens.push_back(sp.t_len);
+      }
     }
     HrxGraph* g_hit = nullptr;
     for (size_t ci = 0; ci < batch_verify_cache_.size(); ++ci) {
@@ -5445,7 +5452,6 @@ void Ernie55Engine::run_dspark_draft_batch(const std::vector<int>& seq_ids,
     key.B = B;
     key.T_total = T_draft;
     key.vocab_v = run_markov_argmax ? V : -V;
-    key.seq_ids = seq_ids;
     HrxGraph* g_hit = nullptr;
     for (size_t ci = 0; ci < batch_draft_cache_.size(); ++ci) {
       if (batch_draft_cache_[ci].key == key) {
