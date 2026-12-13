@@ -86,7 +86,12 @@ Silicon is shared: do not run two instances, or benchmarks alongside a server, o
 - `kernels/` Loom Low-IR GPU/NPU kernels
 - `configs/` device-pool profiles
 - `scratch/` kernel generator scripts
+- `docs/` research references and architecture notes ([`docs/REFERENCES.md`](docs/REFERENCES.md))
 
 ## Status
 
 Research-grade. Single-user serving is the tested path. API surface and flags may change.
+
+## References and acknowledgments
+
+See [`docs/REFERENCES.md`](docs/REFERENCES.md) for the research papers, hardware manuals, and open-source projects incorporated into `HTR-Loom-Serve` (including `ROCm/hrx-system`, `HawgAuto/HTR-HaloTrellis-Quantizer`, `StreamingLLM`, `ALDRISE` `Dual-SAM`, `Virtual Head Attention`, and `FlashAttention-2`).
