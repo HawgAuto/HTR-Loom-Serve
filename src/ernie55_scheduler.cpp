@@ -13,6 +13,7 @@ Ernie55Scheduler::Ernie55Scheduler(Ernie55Engine& engine, int max_seqs)
   if (const char* ev = std::getenv("HTR_K_B4")) k_b4_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_K_B8")) k_b8_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU")) conf_head_tau_.store(std::strtof(ev, nullptr), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_PREFILL_YIELD")) prefill_yield_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
 }
 
 Ernie55Scheduler::~Ernie55Scheduler() { stop(); }
@@ -121,42 +122,66 @@ void Ernie55Scheduler::worker_loop() {
   std::vector<int> w_k_effs, w_valid_lens, w_sids, w_cpos;
   std::vector<int32_t> w_anchors;
   std::vector<BatchSeqSpec> w_vbatch;
+  std::shared_ptr<Job> pf_job;
+  Ernie55Engine::PrefillCursor pf_cur;
+  std::chrono::steady_clock::time_point pf_t0;
 
   while (true) {
-    // 1) Admit pending requests into free seq_id slots
+    // 1) Admit pending requests into free seq_id slots (with E6 chunk-yielding when active streams exist)
     {
+      const bool do_yield = prefill_yield_.load(std::memory_order_relaxed);
       std::unique_lock<std::mutex> lk(q_mu_);
-      if (active.empty()) {
+      if (active.empty() && !pf_job) {
         q_cv_.wait(lk, [&]() { return !pending_.empty() || !running_.load(); });
       }
-      if (!running_.load() && active.empty() && pending_.empty()) break;
-      while (!pending_.empty() && !free_seqs.empty()) {
-        auto job = pending_.front();
-        pending_.pop();
-        auto min_it = std::min_element(free_seqs.begin(), free_seqs.end());
-        job->seq_id = *min_it;
-        free_seqs.erase(min_it);
-        lk.unlock();
-        ServeMetrics::get().queued.fetch_sub(1, std::memory_order_relaxed);
-        ServeMetrics::get().active.fetch_add(1, std::memory_order_relaxed);
+      if (!running_.load() && active.empty() && pending_.empty() && !pf_job) break;
 
-        // E0 hard context-bounds guard: never prefill an empty or over-capacity prompt into GPU KV!
+      while (pf_job || (!pending_.empty() && !free_seqs.empty())) {
         const int max_seq = eng_.max_seq_len();
-        const int prompt_n = static_cast<int>(job->req.prompt_ids.size());
-        if (prompt_n <= 0 || prompt_n > max_seq || job->req.max_tokens <= 0) {
-          finish_job(job, "length");
-          free_seqs.push_back(job->seq_id);
-          lk.lock();
-          continue;
+        if (!pf_job) {
+          auto job = pending_.front();
+          pending_.pop();
+          auto min_it = std::min_element(free_seqs.begin(), free_seqs.end());
+          job->seq_id = *min_it;
+          free_seqs.erase(min_it);
+          lk.unlock();
+          ServeMetrics::get().queued.fetch_sub(1, std::memory_order_relaxed);
+          ServeMetrics::get().active.fetch_add(1, std::memory_order_relaxed);
+
+          const int prompt_n = static_cast<int>(job->req.prompt_ids.size());
+          if (prompt_n <= 0 || prompt_n > max_seq || job->req.max_tokens <= 0) {
+            finish_job(job, "length");
+            free_seqs.push_back(job->seq_id);
+            lk.lock();
+            continue;
+          }
+          pf_job = std::move(job);
+          pf_cur = Ernie55Engine::PrefillCursor{};
+          pf_cur.seq_id = pf_job->seq_id;
+          pf_cur.use_dspark = eng_.dspark_enabled() && (pf_job->req.max_tokens > 1) && (prompt_n < max_seq);
+          pf_t0 = std::chrono::steady_clock::now();
+        } else {
+          lk.unlock();
         }
-        // Prefill this newly admitted sequence
-        const bool use_ds = eng_.dspark_enabled() && (job->req.max_tokens > 1) && (prompt_n < max_seq);
-        auto t0 = std::chrono::steady_clock::now();
-        int prefix_hit = 0;
-        int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds, &prefix_hit);
+
+        bool finished_pf = false;
+        if (do_yield && !active.empty()) {
+          finished_pf = eng_.prefill_prompt_chunk(pf_cur, pf_job->req.prompt_ids);
+        } else {
+          while (!eng_.prefill_prompt_chunk(pf_cur, pf_job->req.prompt_ids)) {}
+          finished_pf = true;
+        }
+
+        if (!finished_pf) {
+          // Yield after one complete chunk so active decode streams run one step with bounded pause!
+          break;
+        }
+
+        auto job = std::move(pf_job);
+        const int prefix_hit = pf_cur.start_pos;
+        int32_t first_tok = pf_cur.first_tok;
         if (job->is_prob() || !job->req.first_token_ban.empty()) {
           eng_.copy_target_logits_f32(1, w_p_logits);
-          // min-think policy: first token only (see GenerationRequest::first_token_ban)
           for (int32_t b : job->req.first_token_ban) {
             if (b >= 0 && b < V) w_p_logits[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
           }
@@ -168,7 +193,7 @@ void Ernie55Scheduler::worker_loop() {
           }
         }
         auto t1 = std::chrono::steady_clock::now();
-        job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        job->stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - pf_t0).count();
         job->t_decode_start = t1;
         job->t_last_emit = t1;
         {
@@ -179,7 +204,7 @@ void Ernie55Scheduler::worker_loop() {
           sm.prefix_cached.fetch_add(n_hit, std::memory_order_relaxed);
           sm.prefill_computed.fetch_add(n_prompt - n_hit, std::memory_order_relaxed);
           sm.prefill_ns.fetch_add(static_cast<uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - pf_t0).count()), std::memory_order_relaxed);
         }
         job->cur_pos = job->stats.prompt_tokens;
         job->next_tok = first_tok;
@@ -211,6 +236,10 @@ void Ernie55Scheduler::worker_loop() {
           free_seqs.push_back(job->seq_id);
         }
 
+        if (do_yield && !active.empty()) {
+          // After completing one prefill while active streams exist, give them a decode turn before admitting another!
+          break;
+        }
         lk.lock();
       }
     }

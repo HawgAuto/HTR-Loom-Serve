@@ -235,7 +235,24 @@ class Ernie55Engine {
 
   int32_t forward_step(int seq_id, const std::vector<int32_t>& token_ids, int start_pos);
   // Block-128 Prefix-Cached prompt prefill (100% bit-exact!). Returns first predicted token & populates draft SWA KV if use_dspark.
-  int32_t prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark, int* out_prefix_hit = nullptr);
+  struct PrefillCursor {
+    int seq_id = -1;
+    bool use_dspark = false;
+    bool started = false;
+    bool done = false;
+    int start_pos = 0;
+    int off = 0;
+    int p_save = 0;
+    int tail_after_save = 0;
+    int chunk_sz = 4096;
+    int32_t first_tok = 0;
+  };
+  // E6 chunk-yielding prefill: executes at most one complete chunk_sz prefill chunk.
+  // Returns true when prefill is complete (first_tok set, draft context ready, prefix saved if eligible).
+  // Returns false when yielding between complete chunks (no global scratch owned across yields).
+  bool prefill_prompt_chunk(PrefillCursor& cur, const std::vector<int32_t>& prompt_ids);
+  int32_t prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark,
+                         int* out_prefix_hit = nullptr);
   Ernie55PrefixCache& prefix_cache() { return prefix_cache_; }
   int max_seq_len() const { return kv_.max_seq_len; }
   void set_mhc_p14_min_t(int t) { mhc_p14_min_t_ = t; }

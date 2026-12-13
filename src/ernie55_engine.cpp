@@ -3969,62 +3969,94 @@ void Ernie55Engine::test_fullbox_routed_l1_parity() {
   bench_l1(1,  "FullBox-P2B");
 }
 
-int32_t Ernie55Engine::prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids,
-                                      bool use_dspark, int* out_prefix_hit) {
+bool Ernie55Engine::prefill_prompt_chunk(PrefillCursor& cur, const std::vector<int32_t>& prompt_ids) {
   const int N = static_cast<int>(prompt_ids.size());
-  int start_pos = 0;
-  if (prefix_cache_.enabled() && N > 128) {
-    int p_hit = prefix_cache_.lookup_longest(prompt_ids, kv_.max_seq_len);
-    if (p_hit > 0) {
-      ctx_->sync();
-      int restored_anc = 0;
-      if (prefix_cache_.restore(*ctx_, prompt_ids, p_hit, kv_, seq_id, &restored_anc)) {
-        start_pos = p_hit;
-        if (seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size())) {
-          draft_anchor_len_[seq_id] = restored_anc;
+  if (!cur.started) {
+    cur.started = true;
+    cur.done = false;
+    cur.start_pos = 0;
+    cur.off = 0;
+    cur.chunk_sz = std::max(128, (cfg_.max_batch_tokens / 128) * 128);
+    if (prefix_cache_.enabled() && N > 128) {
+      int p_hit = prefix_cache_.lookup_longest(prompt_ids, kv_.max_seq_len);
+      if (p_hit > 0) {
+        ctx_->sync();
+        int restored_anc = 0;
+        if (prefix_cache_.restore(*ctx_, prompt_ids, p_hit, kv_, cur.seq_id, &restored_anc)) {
+          cur.start_pos = p_hit;
+          if (cur.seq_id >= 0 && cur.seq_id < static_cast<int>(draft_anchor_len_.size())) {
+            draft_anchor_len_[cur.seq_id] = restored_anc;
+          }
         }
       }
     }
+    cur.p_save = (prefix_cache_.enabled() && N >= 256) ? (((N - 1) / 128) * 128) : 0;
+    cur.tail_after_save = N - cur.p_save;
   }
-  if (out_prefix_hit) *out_prefix_hit = start_pos;
 
-  // Zero-split prefill: run [start_pos .. N) in ONE pass! Because kv_.swa_cap (4096) >> 256 and
-  // DSA/c128 KV caches are append-only, all KV state at p_save = ((N-1)/128)*128 stays 100% intact
-  // after writing the <=128-token tail [p_save .. N). We only extend draft context KV by (N - p_save) <= 128 tokens!
-  const int p_save = (prefix_cache_.enabled() && N >= 256) ? (((N - 1) / 128) * 128) : 0;
-  const int tail_after_save = N - p_save;  // in [1 .. 128]
-  std::vector<int32_t> delta(prompt_ids.begin() + start_pos, prompt_ids.end());
-  int32_t first_tok = forward_step_ex(seq_id, delta, start_pos, /*capture_aux=*/use_dspark, /*all_logits=*/false);
+  const int T_orig = N - cur.start_pos;
+  const int rem = T_orig - cur.off;
+  int len = std::min(cur.chunk_sz, rem);
+  if (rem > cur.chunk_sz && (rem - cur.chunk_sz) < 128) {
+    len = ((rem - 128) / 128) * 128;
+    if (len <= 0 || len > cur.chunk_sz) len = cur.chunk_sz;
+  }
+  const bool is_last = (cur.off + len >= T_orig);
+  std::vector<int32_t> slice(prompt_ids.begin() + cur.start_pos + cur.off,
+                             prompt_ids.begin() + cur.start_pos + cur.off + len);
+  if (!is_last) {
+    const bool cap_first_anc = (cur.use_dspark && (cur.start_pos + cur.off) == 0);
+    forward_step_ex(cur.seq_id, slice, cur.start_pos + cur.off, cap_first_anc, /*all_logits=*/false, nullptr);
+    ctx_->sync();
+    cur.off += len;
+    return false;
+  }
+
+  cur.first_tok = forward_step_ex(cur.seq_id, slice, cur.start_pos + cur.off,
+                                  /*capture_aux=*/cur.use_dspark, /*all_logits=*/false, nullptr);
+  last_prefill_chunk_len_ = len;
   int draft_ctx_filled = 0;
   bool gpu_synced = false;
-  if (use_dspark) {
-    const int cur_anc = (seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size()))
-                            ? draft_anchor_len_[seq_id] : 0;
+  if (cur.use_dspark) {
+    const int cur_anc = (cur.seq_id >= 0 && cur.seq_id < static_cast<int>(draft_anchor_len_.size()))
+                            ? draft_anchor_len_[cur.seq_id] : 0;
     const bool save_admissible =
-        (p_save > start_pos && tail_after_save <= 128 &&
-         prefix_cache_.estimate_entry(kv_, p_save, cur_anc).eligible);
+        (cur.p_save > cur.start_pos && cur.tail_after_save <= 128 &&
+         prefix_cache_.estimate_entry(kv_, cur.p_save, cur_anc).eligible);
     const bool want_save_ctx = (save_admissible &&
-                                last_prefill_chunk_len_ >= Ernie55Config::HCA_SWA_WINDOW + tail_after_save);
-    const int target_ctx = want_save_ctx ? (Ernie55Config::HCA_SWA_WINDOW + tail_after_save)
+                                last_prefill_chunk_len_ >= Ernie55Config::HCA_SWA_WINDOW + cur.tail_after_save);
+    const int target_ctx = want_save_ctx ? (Ernie55Config::HCA_SWA_WINDOW + cur.tail_after_save)
                                          : Ernie55Config::HCA_SWA_WINDOW;
-    int n_ctx = std::min({N - start_pos, last_prefill_chunk_len_, target_ctx, 256});
-    int off = N - n_ctx;
+    int n_ctx = std::min({T_orig, last_prefill_chunk_len_, target_ctx, 256});
+    int off_ctx = N - n_ctx;
     int aux_off = last_prefill_chunk_len_ - n_ctx;
-    precompute_draft_context_kv(seq_id, off, n_ctx, aux_off);
+    precompute_draft_context_kv(cur.seq_id, off_ctx, n_ctx, aux_off);
     draft_ctx_filled = n_ctx;
     ctx_->sync();
     gpu_synced = true;
   }
-  if (prefix_cache_.enabled() && p_save > start_pos &&
-      tail_after_save <= (kv_.swa_cap - Ernie55Config::HCA_SWA_WINDOW) &&
-      (!use_dspark || draft_ctx_filled >= Ernie55Config::HCA_SWA_WINDOW + tail_after_save)) {
-    const int cur_anc = (use_dspark && seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size()))
-                            ? draft_anchor_len_[seq_id] : 0;
-    if (prefix_cache_.estimate_entry(kv_, p_save, cur_anc).eligible) {
+  if (prefix_cache_.enabled() && cur.p_save > cur.start_pos &&
+      cur.tail_after_save <= (kv_.swa_cap - Ernie55Config::HCA_SWA_WINDOW) &&
+      (!cur.use_dspark || draft_ctx_filled >= Ernie55Config::HCA_SWA_WINDOW + cur.tail_after_save)) {
+    const int cur_anc = (cur.use_dspark && cur.seq_id >= 0 && cur.seq_id < static_cast<int>(draft_anchor_len_.size()))
+                            ? draft_anchor_len_[cur.seq_id] : 0;
+    if (prefix_cache_.estimate_entry(kv_, cur.p_save, cur_anc).eligible) {
       if (!gpu_synced) ctx_->sync();
-      prefix_cache_.save(*ctx_, prompt_ids, p_save, kv_, seq_id, cur_anc);
+      prefix_cache_.save(*ctx_, prompt_ids, cur.p_save, kv_, cur.seq_id, cur_anc);
     }
   }
+  cur.done = true;
+  return true;
+}
+
+int32_t Ernie55Engine::prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids,
+                                      bool use_dspark, int* out_prefix_hit) {
+  PrefillCursor cur;
+  cur.seq_id = seq_id;
+  cur.use_dspark = use_dspark;
+  while (!prefill_prompt_chunk(cur, prompt_ids)) {}
+  if (out_prefix_hit) *out_prefix_hit = cur.start_pos;
+  int32_t first_tok = cur.first_tok;
   if (fullbox_sh_ && fullbox_sh_->total_calls() > 0) {
     double nc = double(fullbox_sh_->total_calls());
     std::printf("[FullBox SharedExpert] calls=%d npu_total=%.1f ms (%.1f ms/L: xq=%.1f w13=%.1f situ=%.1f w2=%.1f ydq=%.1f) | gpu_wait=%.1f ms (%.2f ms/L)\n",
