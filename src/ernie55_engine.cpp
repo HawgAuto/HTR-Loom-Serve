@@ -2895,6 +2895,14 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
         }
         di_mark(di_tk);
       }
+      if (T <= 7 && has_p22_topk_) {
+        int32_t out_s_arg = idx_stride;
+        hrx_buffer_ref_t ptr[5] = {scratch_.swa_len.ref(), scratch_.positions.ref(),
+                                   scratch_.dsa_slots.ref(), scratch_.dsa_idx.ref(),
+                                   scratch_.dsa_lens.ref()};
+        ctx_->dispatch(mod_p22_topk_, "dsa_idx_tree_patch",
+                       static_cast<uint32_t>(T), 1, 1, ptr, 5, &out_s_arg, 4);
+      }
       if (T >= 128 && !ctx_->capturing_graph()) ctx_->flush();
       if (sp_dsa) {
         std::printf("  [SUBPROF DSA_IDX L%d mk=%d] wqb=%.2f qrf=%.2f top8+dq=%.2f score=%.2f topk=%.2f\n",
@@ -3056,7 +3064,7 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
     for (int c = 0; c < nc; ++c) cp_psl[c] = c0 + c;
   }
   if (tree && static_cast<int>(tree->depths.size()) == T &&
-      static_cast<int>(tree->masks.size()) == T && T <= 7 && !use_indexer) {
+      static_cast<int>(tree->masks.size()) == T && T <= 7 && (!use_indexer || has_p22_topk_)) {
     for (int i = 0; i < T; ++i) {
       const int d = tree->depths[static_cast<size_t>(i)];
       const int p_eff = start_pos + d;
@@ -3073,15 +3081,17 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
       sw_len[i] = (tot_len & 0xFF) | ((tr_span & 0xFF) << 8) | (static_cast<int32_t>(mask) << 16);
       cp_len[i] = has_c128_idx_ ? (p_eff >> 7) : 0;
       ds_sl[i] = start_pos + i;
-      ix_kl[i] = start_pos + T;
-      int32_t* row = ds_idx + size_t(i) * idx_stride;
-      int j_out = 0;
-      for (int k = 0; k < start_pos && j_out < idx_stride; ++k) row[j_out++] = k;
-      for (int j = 0; j < T && j_out < idx_stride; ++j) {
-        if ((mask >> j) & 1U) row[j_out++] = start_pos + j;
+      ix_kl[i] = p_eff + 1;
+      if (!use_indexer) {
+        int32_t* row = ds_idx + size_t(i) * idx_stride;
+        int j_out = 0;
+        for (int k = 0; k < start_pos && j_out < idx_stride; ++k) row[j_out++] = k;
+        for (int j = 0; j < T && j_out < idx_stride; ++j) {
+          if ((mask >> j) & 1U) row[j_out++] = start_pos + j;
+        }
+        ds_len[i] = j_out;
+        for (int j = j_out; j < idx_stride; ++j) row[j] = -1;
       }
-      ds_len[i] = j_out;
-      for (int j = j_out; j < idx_stride; ++j) row[j] = -1;
     }
   } else {
   for (int i = 0; i < T; ++i) {

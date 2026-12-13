@@ -1,6 +1,22 @@
 #include "prefix_cache.hpp"
 
 #include <algorithm>
+#include <sys/mman.h>
+
+namespace {
+inline void advise_nohugepage_if_large(void* ptr, size_t bytes) {
+#ifdef MADV_NOHUGEPAGE
+  if (ptr && bytes >= (2ULL << 20)) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t p_aligned = p & ~uintptr_t(4095);
+    size_t len = bytes + static_cast<size_t>(p - p_aligned);
+    (void)madvise(reinterpret_cast<void*>(p_aligned), len, MADV_NOHUGEPAGE);
+  }
+#else
+  (void)ptr; (void)bytes;
+#endif
+}
+}  // namespace
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -551,6 +567,7 @@ void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>&
   for (size_t l = 0; l < kv.hca_layers.size(); ++l) {
     if (!kv.hca_layers[l].swa_kv) continue;
     e->hca_swa[l].resize(swa_bytes);
+    advise_nohugepage_if_large(e->hca_swa[l].data(), swa_bytes);
     ctx.copy_d2h(kv.hca_layers[l].swa_kv, static_cast<size_t>(seq_id) * swa_seq_stride + swa_slot_off,
                  e->hca_swa[l].data(), swa_bytes);
     e->leaf_bytes += swa_bytes;

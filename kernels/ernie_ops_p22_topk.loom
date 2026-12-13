@@ -996,3 +996,80 @@ kernel.def export("dsa_idx_topk2048_select_v3") @dsa_idx_topk2048_select_v3(%T: 
   kernel.return
 }
 
+
+// S7.1: 1-wavefront (<1 us) DSA Top-2048 Tree Index Patch for long-context DDTree+SMART (cur_pos > 2048).
+// When (sw_len[tok] >> 16) == 0 (linear step), exits immediately in 1 cycle -> zero overhead inside verify HrxGraph!
+// When mask != 0 (tree step), overwrites the final (d+1) local SWA slots of dsa_idx_out[tok] with {start_pos + j : (mask >> j) & 1}.
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_dsa_idx_tree_patch(
+    %tid: reg<amdgpu.vgpr>,
+    %tok: reg<amdgpu.sgpr>,
+    %sw_len_base: reg<amdgpu.sgpr x2>,
+    %pos_base: reg<amdgpu.sgpr x2>,
+    %dsa_slots_base: reg<amdgpu.sgpr x2>,
+    %dsa_idx_base: reg<amdgpu.sgpr x2>,
+    %dsa_lens_base: reg<amdgpu.sgpr x2>,
+    %out_stride: reg<amdgpu.sgpr>) asm {
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_2 = s_mov_b32 2
+  %s_7 = s_mov_b32 7
+  %s_16 = s_mov_b32 16
+  %zero_v = v_mov_b32 0
+  %t_x4 = s_lshl_b32 %tok, %s_2
+  %t_x4_v = v_mov_b32_copy %t_x4
+  %swl_v = global_load_b32_saddr %t_x4_v, %sw_len_base
+  %swl_s = v_readfirstlane_b32 %swl_v
+  %mask_s = s_lshr_b32 %swl_s, %s_16
+  %is_zero = s_cmp_eq_i32 %mask_s, %s_0
+  low.cond_br %is_zero, ^ret, ^do_patch : reg<amdgpu.scc>
+^do_patch:
+  %st_v = global_load_b32_saddr %zero_v, %dsa_slots_base
+  %start_pos = v_readfirstlane_b32 %st_v
+  %pos_v = global_load_b32_saddr %t_x4_v, %pos_base
+  %pos_s = v_readfirstlane_b32 %pos_v
+  %len_v = global_load_b32_saddr %t_x4_v, %dsa_lens_base
+  %tot_len = v_readfirstlane_b32 %len_v
+  %d_s = s_sub_u32 %pos_s, %start_pos
+  %d_p1 = s_add_u32 %d_s, %s_1
+  %base_col = s_sub_u32 %tot_len, %d_p1
+  %row_base = s_mul_i32 %tok, %out_stride
+  %col0 = s_add_u32 %row_base, %base_col
+  low.br ^loop(%s_0: reg<amdgpu.sgpr>, %col0: reg<amdgpu.sgpr>)
+^loop(%j: reg<amdgpu.sgpr>, %col: reg<amdgpu.sgpr>):
+  %more = s_cmp_lt_u32 %j, %s_7
+  low.cond_br %more, ^body, ^ret : reg<amdgpu.scc>
+^body:
+  %bit_s = s_lshr_b32 %mask_s, %j
+  %has_b = s_and_b32 %bit_s, %s_1
+  %is_clr = s_cmp_eq_i32 %has_b, %s_0
+  low.cond_br %is_clr, ^next, ^store : reg<amdgpu.scc>
+^store:
+  %slot_s = s_add_u32 %start_pos, %j
+  %slot_v = v_mov_b32_copy %slot_s
+  %addr_s = s_lshl_b32 %col, %s_2
+  %addr_v = v_mov_b32_copy %addr_s
+  global_store_b32_saddr %addr_v, %slot_v, %dsa_idx_base
+  %col_n = s_add_u32 %col, %s_1
+  %j_n1 = s_add_u32 %j, %s_1
+  low.br ^loop(%j_n1: reg<amdgpu.sgpr>, %col_n: reg<amdgpu.sgpr>)
+^next:
+  %j_n2 = s_add_u32 %j, %s_1
+  low.br ^loop(%j_n2: reg<amdgpu.sgpr>, %col: reg<amdgpu.sgpr>)
+^ret:
+  return
+}
+
+kernel.def export("dsa_idx_tree_patch") @dsa_idx_tree_patch(%T: index) {
+  %one = index.constant 1 : index
+  %b32 = index.constant 32 : index
+  kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%b32, %one, %one) : index
+} launch(%sw_len: buffer, %pos: buffer, %dsa_slots: buffer, %dsa_idx: buffer, %dsa_lens: buffer, %out_stride: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_dsa_idx_tree_patch(%tv, %bx32, %sw_len, %pos, %dsa_slots, %dsa_idx, %dsa_lens, %out_stride)
+      : (vector<1xi32>, i32, buffer, buffer, buffer, buffer, buffer, i32)
+  kernel.return
+}

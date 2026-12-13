@@ -394,8 +394,17 @@ void Ernie55Scheduler::worker_loop() {
         }
         float conf0 = 1.0f;
         const bool do_g_sl = (eng_.dspark_shortlist_enabled() && job->hi_cooldown == 0 && job->next_tok < 65536);
+        const bool use_adapt_g = adapt_k_enabled_.load(std::memory_order_relaxed);
+        int k_cap_g = K;
+        if (use_adapt_g && !used_sam && job->adapt_steps >= 4) {
+          if (job->ema_acc >= 1.35f)      k_cap_g = K;
+          else if (job->ema_acc >= 0.85f) k_cap_g = std::min(K, 3);
+          else if (job->ema_acc >= 0.50f) k_cap_g = std::min(K, 2);
+          else                            k_cap_g = std::min(K, 1);
+        }
         if (!used_sam) {
-          eng_.run_dspark_draft(0, job->next_tok, job->cur_pos, K, draft_toks, /*allow_shortlist=*/(job->hi_cooldown == 0));
+          k_eff = k_cap_g;
+          eng_.run_dspark_draft(0, job->next_tok, job->cur_pos, k_cap_g, draft_toks, /*allow_shortlist=*/(job->hi_cooldown == 0));
           static const float b1_conf_tau = []() {
             const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU");
             return ev ? std::strtof(ev, nullptr) : 0.35f;
@@ -404,15 +413,15 @@ void Ernie55Scheduler::worker_loop() {
             const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
             return ev ? std::max(0, std::atoi(ev)) : 0;
           }();
-          if (b1_conf_tau > 0.0f && eng_.has_dspark_conf_head()) {
-            std::vector<int32_t> prev_toks(K);
+          if (b1_conf_tau > 0.0f && eng_.has_dspark_conf_head() && k_cap_g > 0) {
+            std::vector<int32_t> prev_toks(static_cast<size_t>(k_cap_g));
             prev_toks[0] = job->next_tok;
-            for (int i = 1; i < K; ++i) prev_toks[i] = draft_toks[i - 1];
+            for (int i = 1; i < k_cap_g; ++i) prev_toks[static_cast<size_t>(i)] = draft_toks[static_cast<size_t>(i - 1)];
             std::vector<float> confs;
-            eng_.compute_dspark_confidence_head(1, K, prev_toks.data(), confs);
+            eng_.compute_dspark_confidence_head(1, k_cap_g, prev_toks.data(), confs);
             if (!confs.empty()) conf0 = confs[0];
-            for (int i = b1_conf_min_k; i < K; ++i) {
-              if (confs[i] < b1_conf_tau) { k_eff = i; break; }
+            for (int i = b1_conf_min_k; i < k_cap_g; ++i) {
+              if (confs[static_cast<size_t>(i)] < b1_conf_tau) { k_eff = i; break; }
             }
           }
         }
@@ -437,7 +446,7 @@ void Ernie55Scheduler::worker_loop() {
         }();
         const bool can_tree_g = (use_tree_g && !used_sam && k_eff >= 1 && K >= 2 && b1g_room >= 2 &&
                                  conf0 < g_fork_conf &&
-                                 (job->cur_pos + 7 <= 2048) && ((job->cur_pos & 127) <= 120));
+                                 (job->cur_pos + 7 <= max_seq) && ((job->cur_pos & 127) <= 120));
         bool forked_g = false;
         int k_a = k_eff, k_b = 0;
         int32_t b0_tok = -1, b1_tok = -1;
@@ -541,6 +550,11 @@ void Ernie55Scheduler::worker_loop() {
           bonus = target_pred[static_cast<size_t>(n_acc)];
         }
         ServeMetrics::get().note_draft(forked_g ? (k_a + k_b) : k_eff, n_acc);
+        if (!used_sam && k_eff > 0) {
+          if (job->adapt_steps == 0) job->ema_acc = static_cast<float>(n_acc);
+          else job->ema_acc = 0.8f * job->ema_acc + 0.2f * static_cast<float>(n_acc);
+          ++job->adapt_steps;
+        }
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);
           job->sam->push(bonus);
@@ -640,7 +654,7 @@ void Ernie55Scheduler::worker_loop() {
           return ev ? std::strtof(ev, nullptr) : 0.14f;
         }();
         const bool can_tree_s = (use_tree_s && !used_sam && k_eff >= 1 && K >= 2 && b1p_room >= 2 &&
-                                 (job->cur_pos + 7 <= 2048) && ((job->cur_pos & 127) <= 120));
+                                 (job->cur_pos + 7 <= max_seq) && ((job->cur_pos & 127) <= 120));
         bool forked_s = false;
         int k_a = k_eff, k_b = 0;
         int32_t b0_tok = -1, b1_tok = -1;
@@ -937,96 +951,144 @@ void Ernie55Scheduler::worker_loop() {
       auto& k_effs = w_k_effs;
 
       auto bt0 = std::chrono::steady_clock::now();
-      static const bool use_prob_sl_bat = (!std::getenv("HTR_DSPARK_PROB_SHORTLIST") || std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
-      bool bat_allow_sl = true;
-      for (int b = 0; b < B; ++b) {
-        if (active[b]->hi_cooldown > 0 || anchors[b] >= 65536) { bat_allow_sl = false; break; }
-      }
-      const bool do_bat_sl = (!any_prob) ? bat_allow_sl : (use_prob_sl_bat && bat_allow_sl);
-      const int V_draft = (eng_.dspark_shortlist_enabled() && do_bat_sl) ? 65536 : V;
-      eng_.run_dspark_draft_batch(sids, anchors, cpos, K, drafts, /*allow_shortlist=*/do_bat_sl, /*run_markov_argmax=*/!any_prob);
-      if (any_prob) {
-        if (static_cast<int>(w_batch_draft_probs.size()) < B) w_batch_draft_probs.resize(static_cast<size_t>(B));
-        w_prev_vec.resize(static_cast<size_t>(B));
-        w_seq_done.assign(static_cast<size_t>(B), 0);
+      // S7.2: Uniform-Shape Batch AdaptiveSpecController + All-Hit Dual-SAM in B >= 2 (ZERO HrxGraph thrashing!)
+      static const int sam_min_b = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
+      const bool use_adapt_b = adapt_k_enabled_.load(std::memory_order_relaxed);
+      std::vector<uint8_t> used_sam_b(static_cast<size_t>(B), 0);
+      std::vector<std::vector<int32_t>> sam_drafts_b(static_cast<size_t>(B));
+      bool all_sam_b = !any_prob;
+      int min_sam_len = K;
+      if (all_sam_b) {
         for (int b = 0; b < B; ++b) {
-          w_prev_vec[static_cast<size_t>(b)] = anchors[static_cast<size_t>(b)];
-          drafts[static_cast<size_t>(b)].clear();
-          if (active[b]->is_prob() && static_cast<int>(w_batch_draft_probs[static_cast<size_t>(b)].size()) < K) {
-            w_batch_draft_probs[static_cast<size_t>(b)].resize(static_cast<size_t>(K));
-          }
-        }
-        for (int i = 0; i < K; ++i) {
-          bool any_alive = false;
-          w_sf_deltas.assign(static_cast<size_t>(B), -1.0f);
-          for (int b = 0; b < B; ++b) {
-            if (!w_seq_done[static_cast<size_t>(b)]) {
-              any_alive = true;
-              if (!active[b]->is_prob()) w_sf_deltas[static_cast<size_t>(b)] = 0.0f;
-              else if (can_gpu_sparse_filter(active[b]->sp, V_draft)) w_sf_deltas[static_cast<size_t>(b)] = 18.1f * active[b]->sp.temperature;
+          if (active[b]->sam && active[b]->sam_cooldown == 0) {
+            int n_sam = active[b]->sam->propose(K, sam_min_b, sam_drafts_b[static_cast<size_t>(b)]);
+            if (n_sam >= 3) {
+              used_sam_b[static_cast<size_t>(b)] = 1;
+              if (n_sam < min_sam_len) min_sam_len = n_sam;
+              continue;
             }
           }
-          if (!any_alive) break;
-          const bool d_gf = eng_.run_dspark_draft_step_filtered_gpu(
-              w_prev_vec, i, K, B, V_draft, w_sf_deltas.data(), w_step_logits,
-              e3_prof ? &e3_draft_gpu_ms : nullptr,
-              e3_prof ? &e3_draft_d2h_ms : nullptr);
-          auto tc0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+          all_sam_b = false;
+          break;
+        }
+      }
+
+      // Compute uniform batch K_bat from mean EMA across warmed slots (keeps HrxGraph cache <= K+1 entries!)
+      int K_bat = K;
+      if (!all_sam_b && use_adapt_b) {
+        int warmed = 0;
+        float sum_ema = 0.0f;
+        for (int b = 0; b < B; ++b) {
+          if (active[b]->adapt_steps >= 4) { sum_ema += active[b]->ema_acc; ++warmed; }
+        }
+        if (warmed == B) {
+          const float mean_ema = sum_ema / float(B);
+          if (mean_ema >= 1.35f)      K_bat = K;
+          else if (mean_ema >= 0.85f) K_bat = std::min(K, 3);
+          else                        K_bat = std::min(K, 2);
+        }
+      }
+
+      if (static_cast<int>(drafts.size()) != B) drafts.resize(static_cast<size_t>(B));
+      if (all_sam_b) {
+        for (int b = 0; b < B; ++b) {
+          drafts[static_cast<size_t>(b)].assign(sam_drafts_b[static_cast<size_t>(b)].begin(),
+                                                sam_drafts_b[static_cast<size_t>(b)].begin() + min_sam_len);
+          k_effs[static_cast<size_t>(b)] = min_sam_len;
+        }
+      } else {
+        std::fill(used_sam_b.begin(), used_sam_b.end(), 0);
+        static const bool use_prob_sl_bat = (!std::getenv("HTR_DSPARK_PROB_SHORTLIST") || std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
+        bool bat_allow_sl = true;
+        for (int b = 0; b < B; ++b) {
+          if (active[b]->hi_cooldown > 0 || anchors[b] >= 65536) { bat_allow_sl = false; break; }
+        }
+        const bool do_bat_sl = (!any_prob) ? bat_allow_sl : (use_prob_sl_bat && bat_allow_sl);
+        const int V_draft = (eng_.dspark_shortlist_enabled() && do_bat_sl) ? 65536 : V;
+        eng_.run_dspark_draft_batch(sids, anchors, cpos, K_bat, drafts, /*allow_shortlist=*/do_bat_sl, /*run_markov_argmax=*/!any_prob);
+        if (any_prob) {
+          if (static_cast<int>(w_batch_draft_probs.size()) < B) w_batch_draft_probs.resize(static_cast<size_t>(B));
+          w_prev_vec.resize(static_cast<size_t>(B));
+          w_seq_done.assign(static_cast<size_t>(B), 0);
           for (int b = 0; b < B; ++b) {
-            if (w_seq_done[static_cast<size_t>(b)]) continue;
-            if (!active[b]->is_prob()) {
-              int32_t best_id = eng_.resolve_argmax_row(b, V_draft, d_gf, w_step_logits.data(), w_sf_row_fb);
-              drafts[static_cast<size_t>(b)].push_back(best_id);
-              w_prev_vec[static_cast<size_t>(b)] = best_id;
-            } else {
-              auto& q_probs = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)];
-              (void)eng_.resolve_filtered_probs_row(b, V_draft, active[b]->sp, d_gf, w_step_logits.data(),
-                                                    q_probs, w_scratch, w_sf_row_fb);
-              int32_t tok = sample_from_sparse_probs(q_probs, active[b]->rng);
-              float tok_conf = q_probs.prob_of(tok);
-              drafts[static_cast<size_t>(b)].push_back(tok);
-              w_prev_vec[static_cast<size_t>(b)] = tok;
-              if (active[b]->sp.conf_trunc_thresh > 0.0f && (i + 1) < K &&
-                  tok_conf < active[b]->sp.conf_trunc_thresh) {
-                w_seq_done[static_cast<size_t>(b)] = 1;
+            w_prev_vec[static_cast<size_t>(b)] = anchors[static_cast<size_t>(b)];
+            drafts[static_cast<size_t>(b)].clear();
+            if (active[b]->is_prob() && static_cast<int>(w_batch_draft_probs[static_cast<size_t>(b)].size()) < K_bat) {
+              w_batch_draft_probs[static_cast<size_t>(b)].resize(static_cast<size_t>(K_bat));
+            }
+          }
+          for (int i = 0; i < K_bat; ++i) {
+            bool any_alive = false;
+            w_sf_deltas.assign(static_cast<size_t>(B), -1.0f);
+            for (int b = 0; b < B; ++b) {
+              if (!w_seq_done[static_cast<size_t>(b)]) {
+                any_alive = true;
+                if (!active[b]->is_prob()) w_sf_deltas[static_cast<size_t>(b)] = 0.0f;
+                else if (can_gpu_sparse_filter(active[b]->sp, V_draft)) w_sf_deltas[static_cast<size_t>(b)] = 18.1f * active[b]->sp.temperature;
               }
             }
+            if (!any_alive) break;
+            const bool d_gf = eng_.run_dspark_draft_step_filtered_gpu(
+                w_prev_vec, i, K_bat, B, V_draft, w_sf_deltas.data(), w_step_logits,
+                e3_prof ? &e3_draft_gpu_ms : nullptr,
+                e3_prof ? &e3_draft_d2h_ms : nullptr);
+            auto tc0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            for (int b = 0; b < B; ++b) {
+              if (w_seq_done[static_cast<size_t>(b)]) continue;
+              if (!active[b]->is_prob()) {
+                int32_t best_id = eng_.resolve_argmax_row(b, V_draft, d_gf, w_step_logits.data(), w_sf_row_fb);
+                drafts[static_cast<size_t>(b)].push_back(best_id);
+                w_prev_vec[static_cast<size_t>(b)] = best_id;
+              } else {
+                auto& q_probs = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)];
+                (void)eng_.resolve_filtered_probs_row(b, V_draft, active[b]->sp, d_gf, w_step_logits.data(),
+                                                      q_probs, w_scratch, w_sf_row_fb);
+                int32_t tok = sample_from_sparse_probs(q_probs, active[b]->rng);
+                float tok_conf = q_probs.prob_of(tok);
+                drafts[static_cast<size_t>(b)].push_back(tok);
+                w_prev_vec[static_cast<size_t>(b)] = tok;
+                if (active[b]->sp.conf_trunc_thresh > 0.0f && (i + 1) < K_bat &&
+                    tok_conf < active[b]->sp.conf_trunc_thresh) {
+                  w_seq_done[static_cast<size_t>(b)] = 1;
+                }
+              }
+            }
+            if (e3_prof) {
+              e3_draft_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            }
           }
-          if (e3_prof) {
-            e3_draft_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+          for (int b = 0; b < B; ++b) {
+            k_effs[static_cast<size_t>(b)] = static_cast<int>(drafts[static_cast<size_t>(b)].size());
           }
+        } else {
+          for (int b = 0; b < B; ++b) k_effs[static_cast<size_t>(b)] = K_bat;
         }
-        for (int b = 0; b < B; ++b) {
-          k_effs[static_cast<size_t>(b)] = static_cast<int>(drafts[static_cast<size_t>(b)].size());
-        }
-      }
-      // Trained DSparkConfidenceHead per-sequence truncation (works on BOTH T=0 greedy AND T>0 prob!)
-      const float conf_head_tau = conf_head_tau_.load(std::memory_order_relaxed);
-      const int conf_min_k = []() {
-        const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
-        return ev ? std::max(0, std::atoi(ev)) : 0;
-      }();
-      if (conf_head_tau > 0.0f && eng_.has_dspark_conf_head()) {
-        std::vector<int32_t> prev_all(static_cast<size_t>(B) * K, 0);
-        for (int b = 0; b < B; ++b) {
-          prev_all[static_cast<size_t>(b) * K + 0] = anchors[b];
-          for (int i = 1; i < K; ++i) {
-            prev_all[static_cast<size_t>(b) * K + i] = (i - 1 < k_effs[b]) ? drafts[b][i - 1] : 0;
+        // Trained DSparkConfidenceHead uniform batch truncation (ZERO HrxGraph thrashing!)
+        const float conf_head_tau = conf_head_tau_.load(std::memory_order_relaxed);
+        const int conf_min_k = []() {
+          const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
+          return ev ? std::max(0, std::atoi(ev)) : 0;
+        }();
+        if (conf_head_tau > 0.0f && eng_.has_dspark_conf_head() && K_bat > 0) {
+          std::vector<int32_t> prev_all(static_cast<size_t>(B) * K_bat, 0);
+          for (int b = 0; b < B; ++b) {
+            prev_all[static_cast<size_t>(b) * K_bat + 0] = anchors[b];
+            for (int i = 1; i < K_bat; ++i) {
+              prev_all[static_cast<size_t>(b) * K_bat + i] = (i - 1 < k_effs[b]) ? drafts[b][i - 1] : 0;
+            }
           }
+          std::vector<float> confs;
+          eng_.compute_dspark_confidence_head(B, K_bat, prev_all.data(), confs);
+          int k_min_cur = K_bat;
+          for (int b = 0; b < B; ++b) k_min_cur = std::min(k_min_cur, k_effs[b]);
+          int k_uniform = k_min_cur;
+          for (int i = conf_min_k; i < k_min_cur; ++i) {
+            float sum_c = 0.0f;
+            for (int b = 0; b < B; ++b) sum_c += confs[static_cast<size_t>(b) * K_bat + i];
+            if (sum_c / float(B) < conf_head_tau) { k_uniform = i; break; }
+          }
+          for (int b = 0; b < B; ++b) k_effs[b] = k_uniform;
         }
-        std::vector<float> confs;
-        eng_.compute_dspark_confidence_head(B, K, prev_all.data(), confs);
-        // Compute mean confidence at each draft position i across the batch -> uniform k_eff_batch
-        // so HrxGraph cache has ONLY K+1 entries (ZERO graph thrashing!) and 100% uniform batch shapes!
-        int k_min_cur = K;
-        for (int b = 0; b < B; ++b) k_min_cur = std::min(k_min_cur, k_effs[b]);
-        int k_uniform = k_min_cur;
-        for (int i = conf_min_k; i < k_min_cur; ++i) {
-          float sum_c = 0.0f;
-          for (int b = 0; b < B; ++b) sum_c += confs[static_cast<size_t>(b) * K + i];
-          if (sum_c / float(B) < conf_head_tau) { k_uniform = i; break; }
-        }
-        for (int b = 0; b < B; ++b) k_effs[b] = k_uniform;
       }
       auto bt1 = std::chrono::steady_clock::now();
       batch_draft_ms += std::chrono::duration<double, std::milli>(bt1 - bt0).count();
@@ -1117,6 +1179,17 @@ void Ernie55Scheduler::worker_loop() {
         }
         batch_acc_sum += n_acc; ++batch_req_sum;
         ServeMetrics::get().note_draft(kb, n_acc);
+        if (!used_sam_b[static_cast<size_t>(b)] && kb > 0) {
+          if (active[b]->adapt_steps == 0) active[b]->ema_acc = static_cast<float>(n_acc);
+          else active[b]->ema_acc = 0.8f * active[b]->ema_acc + 0.2f * static_cast<float>(n_acc);
+          ++active[b]->adapt_steps;
+        }
+        if (active[b]->sam) {
+          for (int i = 0; i < n_acc; ++i) active[b]->sam->push(drafts[b][i]);
+          active[b]->sam->push(bonus);
+          if (used_sam_b[static_cast<size_t>(b)]) { if (n_acc < 2) active[b]->sam_cooldown = 2; }
+          else if (active[b]->sam_cooldown > 0) --active[b]->sam_cooldown;
+        }
         if (bonus >= 65536) active[b]->hi_cooldown = 32;
         else if (active[b]->hi_cooldown > 0) active[b]->hi_cooldown = std::max(0, active[b]->hi_cooldown - (n_acc + 1));
         bool alive = true;
