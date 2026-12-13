@@ -14,6 +14,7 @@ Ernie55Scheduler::Ernie55Scheduler(Ernie55Engine& engine, int max_seqs)
   if (const char* ev = std::getenv("HTR_K_B8")) k_b8_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU")) conf_head_tau_.store(std::strtof(ev, nullptr), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_TREE")) tree_enabled_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_DSPARK_ADAPT_K")) adapt_k_enabled_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_PREFILL_YIELD")) prefill_yield_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
 }
 
@@ -489,8 +490,28 @@ void Ernie55Scheduler::worker_loop() {
           int n_sam = job->sam->propose(K, sam_min_mp, w_b1_draft_toks);
           if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
         }
-        if (!used_sam) {
-          eng_.run_dspark_draft_prob_sparse(0, job->next_tok, job->cur_pos, K, job->sp, job->rng,
+        // S4.3 AdaptiveSpecController: dynamic K ladder {K, 3, 2, 0(M=1)} from per-job EMA acceptance
+        const bool use_adapt_k = adapt_k_enabled_.load(std::memory_order_relaxed);
+        int k_cap = K;
+        if (use_adapt_k && !used_sam && job->adapt_steps >= 4) {
+          if (job->ema_acc >= 1.35f) {
+            k_cap = K;
+          } else if (job->ema_acc >= 0.85f) {
+            k_cap = std::min(K, 3);
+          } else if (job->ema_acc >= 0.50f) {
+            k_cap = std::min(K, 2);
+          } else {
+            if (job->adapt_m1_probe > 0) {
+              --job->adapt_m1_probe;
+              k_cap = 0;
+            } else {
+              k_cap = std::min(K, 2);
+              job->adapt_m1_probe = 16;
+            }
+          }
+        }
+        if (!used_sam && k_cap > 0) {
+          eng_.run_dspark_draft_prob_sparse(0, job->next_tok, job->cur_pos, k_cap, job->sp, job->rng,
                                             w_b1_draft_toks, w_b1_draft_probs, k_eff,
                                             /*allow_shortlist=*/(job->hi_cooldown == 0));
           const float b1p_conf_tau = conf_head_tau_.load(std::memory_order_relaxed);
@@ -499,12 +520,12 @@ void Ernie55Scheduler::worker_loop() {
             return ev ? std::max(0, std::atoi(ev)) : 0;
           }();
           if (b1p_conf_tau > 0.0f && eng_.has_dspark_conf_head() && k_eff > b1p_conf_min_k) {
-            w_prev_all.resize(static_cast<size_t>(K));
+            w_prev_all.resize(static_cast<size_t>(k_cap));
             w_prev_all[0] = job->next_tok;
-            for (int i = 1; i < K; ++i) {
+            for (int i = 1; i < k_cap; ++i) {
               w_prev_all[static_cast<size_t>(i)] = (i - 1 < k_eff) ? w_b1_draft_toks[static_cast<size_t>(i - 1)] : 0;
             }
-            eng_.compute_dspark_confidence_head(1, K, w_prev_all.data(), w_confs);
+            eng_.compute_dspark_confidence_head(1, k_cap, w_prev_all.data(), w_confs);
             for (int i = b1p_conf_min_k; i < k_eff; ++i) {
               if (w_confs[static_cast<size_t>(i)] < b1p_conf_tau) { k_eff = i; break; }
             }
@@ -548,7 +569,7 @@ void Ernie55Scheduler::worker_loop() {
                 const int V_d = do_sl_tr ? 65536 : V;
                 std::vector<int32_t> p1_v(1, b0_tok);
                 float d_tr = can_gpu_sparse_filter(job->sp, V_d) ? (18.1f * job->sp.temperature) : -1.0f;
-                bool gf_tr = eng_.run_dspark_draft_step_filtered_gpu(p1_v, 1, K, 1, V_d, &d_tr, w_tr_logits1);
+                bool gf_tr = eng_.run_dspark_draft_step_filtered_gpu(p1_v, 1, k_cap, 1, V_d, &d_tr, w_tr_logits1);
                 (void)eng_.resolve_filtered_probs_row(0, V_d, job->sp, gf_tr, w_tr_logits1.data(), w_tr_qb1, w_scratch, w_sf_row_fb);
                 b1_tok = sample_from_sparse_probs(w_tr_qb1, job->rng);
                 if (w_tr_qb1.prob_of(b1_tok) >= 0.25f) k_b = 2;
@@ -704,6 +725,11 @@ void Ernie55Scheduler::worker_loop() {
           }
         }
         ServeMetrics::get().note_draft(forked_s ? (k_a + k_b) : k_eff, n_acc);
+        if (!used_sam && k_cap > 0 && k_eff > 0) {
+          const float obs = (n_acc >= k_cap && k_cap < K) ? static_cast<float>(k_cap + 1) : static_cast<float>(n_acc);
+          job->ema_acc = 0.75f * job->ema_acc + 0.25f * obs;
+          ++job->adapt_steps;
+        }
 
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);

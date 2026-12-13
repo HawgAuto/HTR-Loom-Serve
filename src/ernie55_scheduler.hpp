@@ -33,6 +33,7 @@ class Ernie55Scheduler {
   void set_conf_head_tau(float tau) { conf_head_tau_.store(tau, std::memory_order_relaxed); }
   void set_prefill_yield(bool enabled) { prefill_yield_.store(enabled, std::memory_order_relaxed); }
   void set_tree_enabled(bool enabled) { tree_enabled_.store(enabled, std::memory_order_relaxed); }
+  void set_adapt_k_enabled(bool enabled) { adapt_k_enabled_.store(enabled, std::memory_order_relaxed); }
 
   // Thread-safe GenerationFn target for OpenAiHttpServer (blocks caller until completion, streaming via emit).
   GenerationStats generate(const GenerationRequest& req, const TokenEmitFn& emit);
@@ -56,6 +57,10 @@ class Ernie55Scheduler {
     std::unique_ptr<SuffixDraftMatcher> sam;
     int sam_cooldown = 0;
     int hi_cooldown = 0;
+    // S4.3 AdaptiveSpecController per-job EMA state (B=1 sampled)
+    float ema_acc = 2.0f;
+    int adapt_steps = 0;
+    int adapt_m1_probe = 0;
   };
 
   void worker_loop();
@@ -75,6 +80,7 @@ class Ernie55Scheduler {
   std::atomic<float> conf_head_tau_{0.35f};
   std::atomic<bool> prefill_yield_{false};
   std::atomic<bool> tree_enabled_{true};
+  std::atomic<bool> adapt_k_enabled_{true};
 };
 
 }  // namespace htr
