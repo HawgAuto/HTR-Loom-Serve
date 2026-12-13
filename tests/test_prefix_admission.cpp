@@ -204,6 +204,81 @@ int main() {
     std::printf("[PASS] E0/E1 cross-slot restore + draft_anchor_kvc A->B->A integrity\n");
   }
 
-  std::printf("ALL E1a/E1b/E1c/E0 PREFIX TESTS PASSED!\n");
+  // 8) S6.2 PrefixRingCache: multi-turn BLAKE3-128 block deduplication, D2H savings, branch sharing, bit-exact restore, refcount eviction
+  {
+    // Fill distinct per-block byte patterns into slot 0 for blocks 0..15 (2048 tokens)
+    std::vector<uint8_t> comp_pat(16 * 584), dsa_kv_pat(2048 * 352), dsa_idx_pat(2048 * 132);
+    for (int b = 0; b < 16; ++b) {
+      std::memset(comp_pat.data() + size_t(b) * 584, 0x10 + b, 584);
+      std::memset(dsa_kv_pat.data() + size_t(b) * 128 * 352, 0x30 + b, 128 * 352);
+      std::memset(dsa_idx_pat.data() + size_t(b) * 128 * 132, 0x50 + b, 128 * 132);
+    }
+    ctx.copy_h2d(comp_pat.data(), kv.hca_layers[0].comp_kv, 0, comp_pat.size());
+    ctx.copy_h2d(dsa_kv_pat.data(), kv.dsa_layers[0].kv_nvfp4, 0, dsa_kv_pat.size());
+    ctx.copy_h2d(dsa_idx_pat.data(), kv.dsa_layers[0].idx_k_fp8, 0, dsa_idx_pat.size());
+    ctx.sync();
+
+    Ernie55PrefixCache pc(64ULL * 1024 * 1024);
+    size_t naive_bytes = 0;
+    const std::vector<int> turns = {128, 256, 512, 1024, 2048};
+    for (int len : turns) {
+      naive_bytes += pc.estimate_entry(kv, len, 32).payload_bytes;
+      pc.save(ctx, tokA, len, kv, 0, 32);
+    }
+    const auto st = pc.stats();
+    check(pc.num_entries() == 5, "5 multi-turn entries resident");
+    check(st.unique_blocks == 16, "exactly 16 unique 128-token blocks across 1+2+4+8+16=31 logical blocks");
+    check(st.blocks_reused == 1 + 2 + 4 + 8, "15 blocks reused with zero D2H copy");
+    const size_t blk_bytes = 584ULL + 128ULL * (352ULL + 132ULL);
+    check(pc.used_bytes() == naive_bytes - 15ULL * blk_bytes, "deduplicated RAM saves exact 15 shared blocks");
+    check(st.save_bytes_copied == pc.used_bytes(), "save_bytes_copied matches deduplicated physical bytes");
+
+    // Verify shared-prefix branch B (shares first 1024 tokens with tokA, diverges at 1024..1535)
+    std::vector<int32_t> tokB(tokA.begin(), tokA.begin() + 1536);
+    for (int i = 1024; i < 1536; ++i) tokB[i] = 777000 + i;
+    pc.reset_stats();
+    pc.save(ctx, tokB, 1536, kv, 0, 32);
+    check(pc.stats().blocks_reused == 8, "branch B reuses 8 blocks (1024 toks) from tokA");
+    check(pc.stats().unique_blocks == 20, "16 + 4 new blocks = 20 unique blocks");
+
+    // Poison slot 1 and restore 2048-token entry into slot 1; verify bit-exact block reconstruction
+    std::vector<uint8_t> z_comp(16 * 584, 0), z_kv(2048 * 352, 0), z_idx(2048 * 132, 0);
+    ctx.copy_h2d(z_comp.data(), kv.hca_layers[0].comp_kv, size_t(kv.max_comp) * 584, z_comp.size());
+    ctx.copy_h2d(z_kv.data(), kv.dsa_layers[0].kv_nvfp4, size_t(kv.max_seq_len) * 352, z_kv.size());
+    ctx.copy_h2d(z_idx.data(), kv.dsa_layers[0].idx_k_fp8, size_t(kv.max_seq_len) * 132, z_idx.size());
+    ctx.sync();
+
+    int restored_anc = -1;
+    check(pc.restore(ctx, tokA, 2048, kv, 1, &restored_anc), "restore 2048 into slot 1");
+    ctx.sync();
+    check(restored_anc == 32, "2048 anchor len restored");
+    std::vector<uint8_t> got_comp(16 * 584, 0), got_kv(2048 * 352, 0), got_idx(2048 * 132, 0);
+    ctx.copy_d2h(kv.hca_layers[0].comp_kv, size_t(kv.max_comp) * 584, got_comp.data(), got_comp.size());
+    ctx.copy_d2h(kv.dsa_layers[0].kv_nvfp4, size_t(kv.max_seq_len) * 352, got_kv.data(), got_kv.size());
+    ctx.copy_d2h(kv.dsa_layers[0].idx_k_fp8, size_t(kv.max_seq_len) * 132, got_idx.data(), got_idx.size());
+    check(got_comp == comp_pat, "2048 hca_comp bit-exact across 16 deduplicated blocks");
+    check(got_kv == dsa_kv_pat, "2048 dsa_kv bit-exact across 16 deduplicated blocks");
+    check(got_idx == dsa_idx_pat, "2048 dsa_idx bit-exact across 16 deduplicated blocks");
+
+    // Verify collision-safe parent check under hash_mask == 0:
+    // two prompts differing in block 0 but IDENTICAL in block 1 must NEVER share block 1!
+    Ernie55PrefixCache pc0(64ULL * 1024 * 1024);
+    pc0.set_hash_mask_for_test(0);
+    std::vector<int32_t> c1(256, 42), c2(256, 42);
+    c1[0] = 100;
+    c2[0] = 200;
+    pc0.save(ctx, c1, 256, kv, 0, 0);
+    pc0.save(ctx, c2, 256, kv, 0, 0);
+    check(pc0.stats().unique_blocks == 4, "under hash_mask=0, diverging block0 prevents false block1 sharing");
+
+    // Verify full eviction returns unique_blocks and used_bytes to 0
+    pc.set_max_bytes(1);
+    check(pc.num_entries() == 0 && pc.used_bytes() == 0 && pc.stats().unique_blocks == 0,
+          "full eviction releases all refcounted blocks to 0 bytes");
+    std::printf("[PASS] S6.2 PrefixRingCache BLAKE3-128 block dedup (naive=%zu B -> dedup=%zu B, reused=%llu blks, bit-exact)\n",
+                naive_bytes, st.save_bytes_copied, static_cast<unsigned long long>(st.blocks_reused));
+  }
+
+  std::printf("ALL E1a/E1b/E1c/E0/S6.2 PREFIX TESTS PASSED!\n");
   return 0;
 }
