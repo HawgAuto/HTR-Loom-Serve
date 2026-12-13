@@ -94,4 +94,4 @@ Research-grade. Single-user serving is the tested path. API surface and flags ma
 
 ## References and acknowledgments
 
-See [`docs/REFERENCES.md`](docs/REFERENCES.md) for the research papers, hardware manuals, and open-source projects incorporated into `HTR-Loom-Serve` (including `ROCm/hrx-system`, `HawgAuto/HTR-HaloTrellis-Quantizer`, `StreamingLLM`, `ALDRISE` `Dual-SAM`, `Virtual Head Attention`, and `FlashAttention-2`).
+See [`docs/REFERENCES.md`](docs/REFERENCES.md) for the research papers, hardware manuals, and open-source projects incorporated into `HTR-Loom-Serve` (including `ROCm/hrx-system`, `HawgAuto/HTR-HaloTrellis-Quantizer`, `Halogen`, `CIRU`, `StreamingLLM`, `ALDRISE` `Dual-SAM`, `Virtual Head Attention`, and `FlashAttention-2`).
