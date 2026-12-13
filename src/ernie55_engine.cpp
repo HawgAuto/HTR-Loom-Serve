@@ -657,8 +657,12 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     ctx_->sync();
     sp_t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
+  static const int cfg_fb_min_t = []() {
+    const char* ev = std::getenv("HTR_FB_MIN_T");
+    return ev ? std::max(128, std::atoi(ev)) : 128;
+  }();
   const bool use_fullbox_sh = (fullbox_layer >= 0 && fullbox_sh_ && fullbox_sh_->ready() &&
-                               T >= 512 && moe.expert_K == 3 && !ctx_->capturing_graph());
+                               T >= cfg_fb_min_t && moe.expert_K == 3 && !ctx_->capturing_graph());
   if (use_fullbox_sh) {
     fullbox_sh_->launch_async(fullbox_layer, x_bf16, T);
   }
@@ -687,8 +691,12 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
   const bool want_fb_routed = (fullbox_layer >= 0 && fullbox_routed_ && fullbox_routed_->ready() &&
                                cfg_.repack_b128 && T >= cfg_fb_moe_min_t && moe.expert_K == 3 &&
                                cfg_fb_moe_chunks > 0 && !ctx_->capturing_graph());
+  static const int cfg_p33_min_t = []() {
+    const char* ev = std::getenv("HTR_P33_MIN_T");
+    return ev ? std::max(51, std::atoi(ev)) : 128;
+  }();
   const bool do_p25_rt_plan = (use_p25_mq_rt && ctx_->has_q2() && !ctx_->capturing_graph() && !sp_on &&
-                               cfg_.repack_b128 && T >= 512 && moe.expert_K == 3 &&
+                               cfg_.repack_b128 && T >= cfg_p33_min_t && moe.expert_K == 3 && TOPK == 10 &&
                                has_bf16_wmma_ && has_p15a_ && use_p8_env_rt && use_p9_moe_gpu_rt &&
                                !want_fb_routed);
   bool plan_done_on_q2 = false;
@@ -851,7 +859,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
       if (n_staged > 0) {
         fullbox_routed_->wait_and_scatter(scratch_.vha_out);
       }
-    } else if (cfg_.repack_b128 && (T >= 512) && use_p8_env && use_p9_moe_gpu && has_p15a_ && TOPK == 10) {
+    } else if (cfg_.repack_b128 && (T >= cfg_p33_min_t) && use_p8_env && use_p9_moe_gpu && has_p15a_ && TOPK == 10) {
       // ZERO-SYNC GPU MoE Prefill Bucketing (Bundle P9: eliminates ALL 42x ctx_->sync() GPU drain stalls!)
       const int nslots = T * TOPK;
       static const bool use_p30_env = []() {
@@ -1686,8 +1694,12 @@ void Ernie55Engine::run_hca_post_proj(int layer_idx, const HrxBuffer& attn_out_b
 
 void Ernie55Engine::run_hca_post_proj_w(const HcaAttnWeights& hca, const HrxBuffer& attn_out_bf16,
                                         const HrxBuffer& out_bf16, int T, int fullbox_layer) {
+  static const int cfg_fb_hca_min_t = []() {
+    const char* ev = std::getenv("HTR_FB_MIN_T");
+    return ev ? std::max(128, std::atoi(ev)) : 128;
+  }();
   const bool use_fb_hca = (fullbox_layer >= 0 && fullbox_attn_ && fullbox_attn_->has_hca(fullbox_layer) &&
-                           T >= 512 && cfg_.repack_b128 && has_vha_wmma_ && !ctx_->capturing_graph());
+                           T >= cfg_fb_hca_min_t && cfg_.repack_b128 && has_vha_wmma_ && !ctx_->capturing_graph());
   const bool use_fb_hca_full = (use_fb_hca && !fullbox_attn_->is_lite());
   const bool use_fb_hca_lite = (use_fb_hca && fullbox_attn_->is_lite());
   // 1+2) Fused VHA post-mix + 8-group FWHT-128+su (Bundle P9: 0-ULP, eliminates 256 MiB vha_out round-trip!)
@@ -2164,8 +2176,12 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
     }
     ctx_->graph_fork_join();
   } else {
+  static const int cfg_fb_hca_pre_min_t = []() {
+    const char* ev = std::getenv("HTR_FB_MIN_T");
+    return ev ? std::max(128, std::atoi(ev)) : 128;
+  }();
   const bool use_fb_hca = (fullbox_layer >= 0 && fullbox_attn_ && fullbox_attn_->has_hca(fullbox_layer) &&
-                           T >= 512 && cfg_.repack_b128 && has_vha_wmma_ && !force_decode_path &&
+                           T >= cfg_fb_hca_pre_min_t && cfg_.repack_b128 && has_vha_wmma_ && !force_decode_path &&
                            !ctx_->capturing_graph());
   const bool fb_do_comp = (use_fb_hca && hca_idx >= 0 && has_c128_idx_ && !defer_c128);
   if (use_fb_hca && fullbox_attn_->is_lite() && !fullbox_attn_->has_qup()) {
@@ -2541,8 +2557,12 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   const bool use_dag = (ctx_->capturing_graph() && T <= 64);
   if (use_dag) ctx_->graph_fork_begin();
 
+  static const int cfg_fb_dsa_min_t = []() {
+    const char* ev = std::getenv("HTR_FB_MIN_T");
+    return ev ? std::max(128, std::atoi(ev)) : 128;
+  }();
   const bool use_fb_dsa = (fullbox_attn_ && fullbox_attn_->has_dsa(layer_idx) &&
-                           T >= 512 && cfg_.repack_b128 && !use_dag && !ctx_->capturing_graph());
+                           T >= cfg_fb_dsa_min_t && cfg_.repack_b128 && !use_dag && !ctx_->capturing_graph());
   static const bool want_subprof_dsa = (std::getenv("HTR_SUBPROF") && std::atoi(std::getenv("HTR_SUBPROF")) != 0);
   static int first_dsa_l = -1;
   if (first_dsa_l < 0) first_dsa_l = layer_idx;
