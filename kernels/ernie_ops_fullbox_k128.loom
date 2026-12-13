@@ -350,7 +350,7 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_fullbox_unpack_y_k128_
   %c_sel_bf16 = v_mov_b32 117834498
   %c16_0 = v_mov_b32 16
   %wsc_off_0b = v_add_u32 %tid_x32, %c16_0
-  %yv_0 = global_load_b128_saddr %y_off_0, %y_base
+  %yv_0 = global_load_b128_saddr %y_off_0, %y_base {slc = 1, dlc = 1}
   %ws_0a = global_load_b128_saddr %tid_x32, %wsc_base
   %ws_0b = global_load_b128_saddr %wsc_off_0b, %wsc_base
   %ov_0 = global_load_b128_saddr %out_off_0, %out_base
@@ -471,7 +471,7 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_fullbox_unpack_y_k128_
   %wsc_off_1a = v_add_u32 %tid_x32, %wg_1
   %c16_1 = v_mov_b32 16
   %wsc_off_1b = v_add_u32 %wsc_off_1a, %c16_1
-  %yv_1 = global_load_b128_saddr %y_off_1, %y_base
+  %yv_1 = global_load_b128_saddr %y_off_1, %y_base {slc = 1, dlc = 1}
   %ws_1a = global_load_b128_saddr %wsc_off_1a, %wsc_base
   %ws_1b = global_load_b128_saddr %wsc_off_1b, %wsc_base
   %ov_1 = global_load_b128_saddr %out_off_1, %out_base
@@ -592,7 +592,7 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_fullbox_unpack_y_k128_
   %wsc_off_2a = v_add_u32 %tid_x32, %wg_2
   %c16_2 = v_mov_b32 16
   %wsc_off_2b = v_add_u32 %wsc_off_2a, %c16_2
-  %yv_2 = global_load_b128_saddr %y_off_2, %y_base
+  %yv_2 = global_load_b128_saddr %y_off_2, %y_base {slc = 1, dlc = 1}
   %ws_2a = global_load_b128_saddr %wsc_off_2a, %wsc_base
   %ws_2b = global_load_b128_saddr %wsc_off_2b, %wsc_base
   %ov_2 = global_load_b128_saddr %out_off_2, %out_base
@@ -713,7 +713,7 @@ low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_fullbox_unpack_y_k128_
   %wsc_off_3a = v_add_u32 %tid_x32, %wg_3
   %c16_3 = v_mov_b32 16
   %wsc_off_3b = v_add_u32 %wsc_off_3a, %c16_3
-  %yv_3 = global_load_b128_saddr %y_off_3, %y_base
+  %yv_3 = global_load_b128_saddr %y_off_3, %y_base {slc = 1, dlc = 1}
   %ws_3a = global_load_b128_saddr %wsc_off_3a, %wsc_base
   %ws_3b = global_load_b128_saddr %wsc_off_3b, %wsc_base
   %ov_3 = global_load_b128_saddr %out_off_3, %out_base
