@@ -171,5 +171,68 @@ int main() {
     std::printf("[BENCH B=8 K=2 CPU sampling] stock_dense=%.3f ms/round -> E2_sparse=%.3f ms/round (%.2fx faster, exact_checksum=OK)\n",
                 old_ms, new_ms, old_ms / new_ms);
   }
+
+  // 4) S11.2 AVX-512 dense softmax precision vs exact FP64 std::exp reference + microbench
+  {
+    using Clock = std::chrono::steady_clock;
+    double worst_max_abs = 0.0;
+    double worst_tvd = 0.0;
+    for (float temp : {0.7f, 1.0f}) {
+      SamplingParams dense_p{temp, 1.0f, 0, 71, 0.0f};
+      for (int mode = 0; mode < 4; ++mode) {
+        auto lg = make_logits(V, 12345 + mode * 31 + int(temp * 10), mode);
+        compute_filtered_probs_sparse(lg.data(), V, dense_p, sp_t, scratch);
+        check(sp_t.is_dense && static_cast<int>(sp_t.dense.size()) == V, "S11.2 is_dense");
+
+        const double inv_t = 1.0 / static_cast<double>(temp);
+        double max_z = -1e300;
+        for (int i = 0; i < V; ++i) {
+          double z = static_cast<double>(lg[static_cast<size_t>(i)]) * inv_t;
+          if (z > max_z) max_z = z;
+        }
+        std::vector<double> ref_p(static_cast<size_t>(V));
+        double sum = 0.0;
+        for (int i = 0; i < V; ++i) {
+          double e = std::exp(static_cast<double>(lg[static_cast<size_t>(i)]) * inv_t - max_z);
+          ref_p[static_cast<size_t>(i)] = e;
+          sum += e;
+        }
+        double l1 = 0.0, max_abs = 0.0, sum_fast = 0.0;
+        for (int i = 0; i < V; ++i) {
+          double rp = ref_p[static_cast<size_t>(i)] / sum;
+          double fp = static_cast<double>(sp_t.dense[static_cast<size_t>(i)]);
+          check(std::isfinite(fp) && fp >= 0.0, "S11.2 finite non-negative prob");
+          double d = std::abs(fp - rp);
+          if (d > max_abs) max_abs = d;
+          l1 += d;
+          sum_fast += fp;
+        }
+        double tvd = 0.5 * l1;
+        if (max_abs > worst_max_abs) worst_max_abs = max_abs;
+        if (tvd > worst_tvd) worst_tvd = tvd;
+        check(std::abs(sum_fast - 1.0) < 1e-5, "S11.2 dense prob sum == 1");
+        check(max_abs < 1e-6, "S11.2 max_abs < 1e-6 vs FP64 std::exp");
+        check(tvd < 1e-6, "S11.2 TVD < 1e-6 vs FP64 std::exp");
+      }
+    }
+    SamplingParams dense_t07{0.7f, 1.0f, 0, 17, 0.0f};
+    std::vector<std::vector<float>> rows(10);
+    for (int i = 0; i < 10; ++i) rows[static_cast<size_t>(i)] = make_logits(V, 30000 + i, 0);
+    SparseProbs q_d, t_d;
+    compute_filtered_probs_sparse(rows[0].data(), V, dense_t07, q_d, scratch);
+    SamplerRng rng_b(4242);
+    volatile int64_t sink = 0;
+    constexpr int REPS = 20;
+    auto t0 = Clock::now();
+    for (int r = 0; r < REPS; ++r) {
+      for (int i = 0; i < 10; ++i) {
+        compute_filtered_probs_sparse(rows[static_cast<size_t>(i)].data(), V, dense_t07, t_d, scratch);
+        if (i < 4) sink += sample_residual_sparse_probs(t_d, q_d, rng_b);
+      }
+    }
+    double ms_step = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / REPS;
+    std::printf("[PASS] S11.2 AVX-512 dense softmax vs FP64 ref: worst_max_abs=%.3e worst_TVD=%.3e | B=4 verify_cpu_sim=%.3f ms/step (sink=%lld)\n",
+                worst_max_abs, worst_tvd, ms_step, static_cast<long long>(sink));
+  }
   return 0;
 }

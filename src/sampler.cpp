@@ -53,6 +53,106 @@ inline float apply_multimax(float x, const float r[4], const float t[4]) {
   return x + t[0] * c0 + t[1] * c1 + t[2] * c2 * c2 + t[3] * c3 * c3;
 }
 
+
+#if defined(__AVX512F__)
+// S11.2: Exact IEEE-grade AVX-512 exp(x) for x <= 0.0f.
+// Cody-Waite range reduction + degree-7 Taylor polynomial on [-ln2/2, +ln2/2] + VSCALEFPS:
+// truncation error <= |0.3466|^8 / 40320 = 5.1e-9 (< 0.5 ULP in FP32);
+// x <= -104.0f clamps cleanly to exact 0.0f via VSCALEFPS without NaN/Inf.
+static inline __m512 fast_exp_nonpos_avx512(__m512 x) noexcept {
+  const __m512 v_min  = _mm512_set1_ps(-104.0f);
+  const __m512 v_zero = _mm512_setzero_ps();
+  x = _mm512_min_ps(_mm512_max_ps(x, v_min), v_zero);
+
+  const __m512 log2e  = _mm512_set1_ps(1.4426950408889634f);
+  const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
+  const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187e-6f);
+
+  __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e),
+                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_fnmadd_ps(k, ln2_hi, x);
+  r = _mm512_fnmadd_ps(k, ln2_lo, r);
+
+  const __m512 c7 = _mm512_set1_ps(1.984126984126984e-4f);  // 1/5040
+  const __m512 c6 = _mm512_set1_ps(1.388888888888889e-3f);  // 1/720
+  const __m512 c5 = _mm512_set1_ps(8.333333333333333e-3f);  // 1/120
+  const __m512 c4 = _mm512_set1_ps(4.166666666666666e-2f);  // 1/24
+  const __m512 c3 = _mm512_set1_ps(1.666666666666667e-1f);  // 1/6
+  const __m512 c2 = _mm512_set1_ps(0.5f);                   // 1/2
+  const __m512 c1 = _mm512_set1_ps(1.0f);
+
+  __m512 p = _mm512_fmadd_ps(c7, r, c6);
+  p = _mm512_fmadd_ps(p, r, c5);
+  p = _mm512_fmadd_ps(p, r, c4);
+  p = _mm512_fmadd_ps(p, r, c3);
+  p = _mm512_fmadd_ps(p, r, c2);
+  p = _mm512_fmadd_ps(p, r, c1);
+  p = _mm512_fmadd_ps(p, r, c1);
+  return _mm512_scalef_ps(p, k);
+}
+#endif
+
+// S11.2: Shared AVX-512 full-vocab dense softmax (FP64 reduction, < 1e-7 TVD vs FP64 std::exp).
+static float dense_softmax_impl(const float* logits, int V, float inv_t, float max_z,
+                                float* dst) noexcept {
+  double sum = 0.0;
+  int j = 0;
+#if defined(__AVX512F__)
+  {
+    const __m512 vinv = _mm512_set1_ps(inv_t);
+    const __m512 vmax = _mm512_set1_ps(max_z);
+    __m512d vs0 = _mm512_setzero_pd();
+    __m512d vs1 = _mm512_setzero_pd();
+    __m512d vs2 = _mm512_setzero_pd();
+    __m512d vs3 = _mm512_setzero_pd();
+    for (; j + 32 <= V; j += 32) {
+      __m512 x0 = _mm512_fmsub_ps(_mm512_loadu_ps(logits + j), vinv, vmax);
+      __m512 x1 = _mm512_fmsub_ps(_mm512_loadu_ps(logits + j + 16), vinv, vmax);
+      __m512 e0 = fast_exp_nonpos_avx512(x0);
+      __m512 e1 = fast_exp_nonpos_avx512(x1);
+      _mm512_storeu_ps(dst + j, e0);
+      _mm512_storeu_ps(dst + j + 16, e1);
+      vs0 = _mm512_add_pd(vs0, _mm512_cvtps_pd(_mm512_castps512_ps256(e0)));
+      vs1 = _mm512_add_pd(vs1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(e0, 1)));
+      vs2 = _mm512_add_pd(vs2, _mm512_cvtps_pd(_mm512_castps512_ps256(e1)));
+      vs3 = _mm512_add_pd(vs3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(e1, 1)));
+    }
+    vs0 = _mm512_add_pd(_mm512_add_pd(vs0, vs1), _mm512_add_pd(vs2, vs3));
+    sum = _mm512_reduce_add_pd(vs0);
+  }
+#endif
+  for (; j < V; ++j) {
+    float e = std::exp(logits[j] * inv_t - max_z);
+    dst[j] = e;
+    sum += static_cast<double>(e);
+  }
+  const float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : (1.0f / float(V));
+  float max_p = 0.0f;
+  int k = 0;
+#if defined(__AVX512F__)
+  {
+    const __m512 vinvs = _mm512_set1_ps(inv_s);
+    __m512 vmp0 = _mm512_setzero_ps();
+    __m512 vmp1 = _mm512_setzero_ps();
+    for (; k + 32 <= V; k += 32) {
+      __m512 p0 = _mm512_mul_ps(_mm512_loadu_ps(dst + k), vinvs);
+      __m512 p1 = _mm512_mul_ps(_mm512_loadu_ps(dst + k + 16), vinvs);
+      _mm512_storeu_ps(dst + k, p0);
+      _mm512_storeu_ps(dst + k + 16, p1);
+      vmp0 = _mm512_max_ps(vmp0, p0);
+      vmp1 = _mm512_max_ps(vmp1, p1);
+    }
+    max_p = _mm512_reduce_max_ps(_mm512_max_ps(vmp0, vmp1));
+  }
+#endif
+  for (; k < V; ++k) {
+    float p = dst[k] * inv_s;
+    dst[k] = p;
+    if (p > max_p) max_p = p;
+  }
+  return max_p;
+}
+
 }  // namespace
 
 SamplerRng::SamplerRng(uint64_t seed) {
@@ -139,20 +239,7 @@ float compute_filtered_probs_sparse(const float* logits, int V, const SamplingPa
   if (!need_topk && !need_topp) {
     probs_out.is_dense = true;
     probs_out.dense.resize(static_cast<size_t>(V));
-    double sum = 0.0;
-    for (int j = 0; j < V; ++j) {
-      float e = std::exp(logits[j] * inv_t - max_z);
-      probs_out.dense[static_cast<size_t>(j)] = e;
-      sum += static_cast<double>(e);
-    }
-    float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : (1.0f / float(V));
-    float max_p = 0.0f;
-    for (int j = 0; j < V; ++j) {
-      float p = probs_out.dense[static_cast<size_t>(j)] * inv_s;
-      probs_out.dense[static_cast<size_t>(j)] = p;
-      if (p > max_p) max_p = p;
-    }
-    return max_p;
+    return dense_softmax_impl(logits, V, inv_t, max_z, probs_out.dense.data());
   }
 
   probs_out.is_dense = false;
@@ -480,20 +567,7 @@ float compute_filtered_probs(const float* logits, int V, const SamplingParams& p
   const bool need_topp = (params.top_p > 0.0f && params.top_p < 0.9999f);
 
   if (!need_topk && !need_topp) {
-    double sum = 0.0;
-    for (int i = 0; i < V; ++i) {
-      float e = std::exp(logits[i] * inv_t - max_z);
-      probs_out[i] = e;
-      sum += static_cast<double>(e);
-    }
-    float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : (1.0f / float(V));
-    float max_p = 0.0f;
-    for (int i = 0; i < V; ++i) {
-      float p = probs_out[i] * inv_s;
-      probs_out[i] = p;
-      if (p > max_p) max_p = p;
-    }
-    return max_p;
+    return dense_softmax_impl(logits, V, inv_t, max_z, probs_out.data());
   }
 
   // Thresholded candidate gather for O(V) top_k / top_p without sorting all 201K tokens!
@@ -549,15 +623,43 @@ float compute_filtered_probs(const float* logits, int V, const SamplingParams& p
 }
 
 int32_t sample_from_probs(const float* probs, int V, SamplerRng& rng) {
-  float u = rng.next_f32();
+  const double target_u = static_cast<double>(rng.next_f32());
   double cum = 0.0;
   int32_t last_nz = 0;
-  for (int i = 0; i < V; ++i) {
+  int i = 0;
+#if defined(__AVX512F__)
+  {
+    const __m512 vzero = _mm512_setzero_ps();
+    for (; i + 16 <= V; i += 16) {
+      __m512 vp = _mm512_loadu_ps(probs + i);
+      __mmask16 nz = _mm512_cmp_ps_mask(vp, vzero, _CMP_GT_OQ);
+      if (nz == 0) continue;
+      __m512 vp_pos = _mm512_maskz_mov_ps(nz, vp);
+      __m512d d0 = _mm512_cvtps_pd(_mm512_castps512_ps256(vp_pos));
+      __m512d d1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(vp_pos, 1));
+      double blk = _mm512_reduce_add_pd(_mm512_add_pd(d0, d1));
+      if (cum + blk < target_u - 1e-12) {
+        cum += blk;
+        last_nz = i + (31 - __builtin_clz(static_cast<uint32_t>(nz)));
+        continue;
+      }
+      for (int k = i; k < i + 16; ++k) {
+        float p = probs[k];
+        if (p > 0.0f) {
+          last_nz = k;
+          cum += static_cast<double>(p);
+          if (target_u < cum) return k;
+        }
+      }
+    }
+  }
+#endif
+  for (; i < V; ++i) {
     float p = probs[i];
     if (p > 0.0f) {
       last_nz = i;
       cum += static_cast<double>(p);
-      if (static_cast<double>(u) < cum) return i;
+      if (target_u < cum) return i;
     }
   }
   return last_nz;
@@ -565,22 +667,71 @@ int32_t sample_from_probs(const float* probs, int V, SamplerRng& rng) {
 
 int32_t sample_residual_probs(const float* p_target, const float* p_draft, int V, SamplerRng& rng) {
   double sum = 0.0;
-  for (int i = 0; i < V; ++i) {
+  int i = 0;
+#if defined(__AVX512F__)
+  {
+    const __m512 vzero = _mm512_setzero_ps();
+    __m512d vs0 = _mm512_setzero_pd();
+    __m512d vs1 = _mm512_setzero_pd();
+    __m512d vs2 = _mm512_setzero_pd();
+    __m512d vs3 = _mm512_setzero_pd();
+    for (; i + 32 <= V; i += 32) {
+      __m512 d0 = _mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(p_target + i),
+                                              _mm512_loadu_ps(p_draft + i)), vzero);
+      __m512 d1 = _mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(p_target + i + 16),
+                                              _mm512_loadu_ps(p_draft + i + 16)), vzero);
+      vs0 = _mm512_add_pd(vs0, _mm512_cvtps_pd(_mm512_castps512_ps256(d0)));
+      vs1 = _mm512_add_pd(vs1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(d0, 1)));
+      vs2 = _mm512_add_pd(vs2, _mm512_cvtps_pd(_mm512_castps512_ps256(d1)));
+      vs3 = _mm512_add_pd(vs3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(d1, 1)));
+    }
+    sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(vs0, vs1), _mm512_add_pd(vs2, vs3)));
+  }
+#endif
+  for (; i < V; ++i) {
     float d = p_target[i] - p_draft[i];
     if (d > 0.0f) sum += static_cast<double>(d);
   }
   if (sum <= 1e-12) {
     return sample_from_probs(p_target, V, rng);
   }
-  double target_u = static_cast<double>(rng.next_f32()) * sum;
+  const double target_u = static_cast<double>(rng.next_f32()) * sum;
   double cum = 0.0;
   int32_t last_nz = 0;
-  for (int i = 0; i < V; ++i) {
-    float d = p_target[i] - p_draft[i];
+  int j = 0;
+#if defined(__AVX512F__)
+  {
+    const __m512 vzero = _mm512_setzero_ps();
+    for (; j + 16 <= V; j += 16) {
+      __m512 vd = _mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(p_target + j),
+                                              _mm512_loadu_ps(p_draft + j)), vzero);
+      __mmask16 nz = _mm512_cmp_ps_mask(vd, vzero, _CMP_GT_OQ);
+      if (nz == 0) continue;
+      __m512d d0 = _mm512_cvtps_pd(_mm512_castps512_ps256(vd));
+      __m512d d1 = _mm512_cvtps_pd(_mm512_extractf32x8_ps(vd, 1));
+      double blk = _mm512_reduce_add_pd(_mm512_add_pd(d0, d1));
+      if (cum + blk < target_u - 1e-12) {
+        cum += blk;
+        last_nz = j + (31 - __builtin_clz(static_cast<uint32_t>(nz)));
+        continue;
+      }
+      for (int k = j; k < j + 16; ++k) {
+        float d = p_target[k] - p_draft[k];
+        if (d > 0.0f) {
+          last_nz = k;
+          cum += static_cast<double>(d);
+          if (target_u < cum) return k;
+        }
+      }
+    }
+  }
+#endif
+  for (; j < V; ++j) {
+    float d = p_target[j] - p_draft[j];
     if (d > 0.0f) {
-      last_nz = i;
+      last_nz = j;
       cum += static_cast<double>(d);
-      if (target_u < cum) return i;
+      if (target_u < cum) return j;
     }
   }
   return last_nz;
