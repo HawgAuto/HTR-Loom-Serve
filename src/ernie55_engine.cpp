@@ -232,6 +232,10 @@ bool Ernie55Engine::init() {
     pcache_mb = (v > 0) ? static_cast<size_t>(v) : 0;
   }
   prefix_cache_.set_max_bytes(pcache_mb * 1024ULL * 1024ULL);
+  if (const char* ev = std::getenv("HTR_MHC_P14_MIN_T")) {
+    int v = std::atoi(ev);
+    if (v >= 1) mhc_p14_min_t_ = v;
+  }
   if (const char* ev = std::getenv("HTR_MAX_BATCH_GRAPHS")) {
     int cap = std::atoi(ev);
     if (cap > 0) max_batch_graphs_ = static_cast<size_t>(cap);
@@ -355,18 +359,18 @@ void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBu
                                            const HrxBuffer& res_out, const MhcWeights& hc,
                                            const HrxBuffer& norm_w, int T) {
   int32_t sk_iters = Ernie55Config::HC_SINKHORN_ITERS;
+  static const bool use_p14_mhc = (!std::getenv("HTR_P14") || std::atoi(std::getenv("HTR_P14")) != 0);
+  if (T >= mhc_p14_min_t_ && has_mhc_p14_ && use_p14_mhc) {
+    struct { int32_t T_d, sk; } fargs{T, sk_iters};
+    hrx_buffer_ref_t r_fus[10] = {
+        sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
+        hc.fn_bf16.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
+        norm_w.ref(), scratch_.layer_in.ref()};
+    ctx_->dispatch(mod_mhc_p14_, "mhc_fused_post_sinkhorn_pre_dot2_bf16",
+                   static_cast<uint32_t>((T + 1) / 2), 1, 1, r_fus, 10, &fargs, sizeof(fargs));
+    return;
+  }
   if (T >= 128 && has_mhc_prefill_ && has_bf16_wmma_) {
-    static const bool use_p14_mhc = (!std::getenv("HTR_P14") || std::atoi(std::getenv("HTR_P14")) != 0);
-    if (has_mhc_p14_ && use_p14_mhc) {
-      struct { int32_t T_d, sk; } fargs{T, sk_iters};
-      hrx_buffer_ref_t r_fus[10] = {
-          sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
-          hc.fn_bf16.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
-          norm_w.ref(), scratch_.layer_in.ref()};
-      ctx_->dispatch(mod_mhc_p14_, "mhc_fused_post_sinkhorn_pre_dot2_bf16",
-                     static_cast<uint32_t>((T + 1) / 2), 1, 1, r_fus, 10, &fargs, sizeof(fargs));
-      return;
-    }
     static const bool use_p9_mhc = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
     if (use_p9_mhc) {
       int32_t t_arg = T;
@@ -2694,7 +2698,9 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
       int rem = T_orig - off;
       int len = std::min(chunk_sz, rem);
       if (rem > chunk_sz && (rem - chunk_sz) < 128) {
-        len = ((rem - 128 + 127) / 128) * 128;
+        // Leave >= 128 tokens in the final chunk while keeping this chunk a multiple of 128
+        // (e.g., rem=4097, chunk_sz=4096 -> len=3968 + final=129 instead of 4096 + 1!).
+        len = ((rem - 128) / 128) * 128;
         if (len <= 0 || len > chunk_sz) len = chunk_sz;
       }
       const bool is_last = (off + len >= T_orig);
@@ -4177,21 +4183,24 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
       break;
     }
     auto td0 = std::chrono::steady_clock::now();
-    int k_eff = K;
+    const int gen_room = std::max(0, std::min(kv_.max_seq_len - 1 - cur_pos,
+                                              req.max_tokens - st.completion_tokens - 1));
+    const int k_cap = std::min(K, gen_room);
+    int k_eff = k_cap;
     bool used_sam = false;
-    if (use_dual_sam && sam_cooldown == 0) {
-      int n_sam = sam.propose(K, sam_min_match, draft_toks);
+    if (k_cap >= 2 && use_dual_sam && sam_cooldown == 0) {
+      int n_sam = sam.propose(k_cap, sam_min_match, draft_toks);
       if (n_sam >= 2) {
         k_eff = n_sam;
         used_sam = true;
         ++sam_steps;
       }
     }
-    if (!used_sam) {
+    if (!used_sam && k_cap > 0) {
       if (prob_mode) {
-        run_dspark_draft_prob_sparse(0, next_tok, cur_pos, K, sp, rng, draft_toks, draft_probs, k_eff);
+        run_dspark_draft_prob_sparse(0, next_tok, cur_pos, k_cap, sp, rng, draft_toks, draft_probs, k_eff);
       } else {
-        run_dspark_draft(0, next_tok, cur_pos, K, draft_toks, allow_sl);
+        run_dspark_draft(0, next_tok, cur_pos, k_cap, draft_toks, allow_sl);
       }
       if (conf_head_tau > 0.0f && has_dspark_conf_head() && k_eff > conf_min_k) {
         prev_toks_ch.resize(static_cast<size_t>(K));

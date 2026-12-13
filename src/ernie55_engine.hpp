@@ -237,6 +237,8 @@ class Ernie55Engine {
   // Block-128 Prefix-Cached prompt prefill (100% bit-exact!). Returns first predicted token & populates draft SWA KV if use_dspark.
   int32_t prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark, int* out_prefix_hit = nullptr);
   Ernie55PrefixCache& prefix_cache() { return prefix_cache_; }
+  int max_seq_len() const { return kv_.max_seq_len; }
+  void set_mhc_p14_min_t(int t) { mhc_p14_min_t_ = t; }
   void set_max_batch_graphs(size_t cap) { max_batch_graphs_ = std::max<size_t>(1, cap); }
   void print_and_reset_graph_stats(const char* tag = "E4");
   int32_t forward_step_ex(int seq_id, const std::vector<int32_t>& token_ids, int start_pos,
@@ -420,6 +422,7 @@ class Ernie55Engine {
   };
   static constexpr size_t MAX_CACHED_BATCH_GRAPHS = 64;
   size_t max_batch_graphs_ = MAX_CACHED_BATCH_GRAPHS;
+  int mhc_p14_min_t_ = 128;
   uint64_t batch_verify_hits_ = 0, batch_verify_misses_ = 0, batch_verify_evicts_ = 0;
   uint64_t batch_draft_hits_ = 0, batch_draft_misses_ = 0, batch_draft_evicts_ = 0;
   std::vector<BatchGraphEntry> batch_verify_cache_;

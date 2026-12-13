@@ -140,8 +140,17 @@ void Ernie55Scheduler::worker_loop() {
         ServeMetrics::get().queued.fetch_sub(1, std::memory_order_relaxed);
         ServeMetrics::get().active.fetch_add(1, std::memory_order_relaxed);
 
+        // E0 hard context-bounds guard: never prefill an empty or over-capacity prompt into GPU KV!
+        const int max_seq = eng_.max_seq_len();
+        const int prompt_n = static_cast<int>(job->req.prompt_ids.size());
+        if (prompt_n <= 0 || prompt_n > max_seq || job->req.max_tokens <= 0) {
+          finish_job(job, "length");
+          free_seqs.push_back(job->seq_id);
+          lk.lock();
+          continue;
+        }
         // Prefill this newly admitted sequence
-        const bool use_ds = eng_.dspark_enabled() && (job->req.max_tokens > 1);
+        const bool use_ds = eng_.dspark_enabled() && (job->req.max_tokens > 1) && (prompt_n < max_seq);
         auto t0 = std::chrono::steady_clock::now();
         int prefix_hit = 0;
         int32_t first_tok = eng_.prefill_prompt(job->seq_id, job->req.prompt_ids, use_ds, &prefix_hit);
@@ -188,11 +197,16 @@ void Ernie55Scheduler::worker_loop() {
         }
 
         if (emit_token(job, first_tok)) {
-          active.push_back(job);
-          std::sort(active.begin(), active.end(),
-                    [](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
-                      return a->seq_id < b->seq_id;
-                    });
+          if (job->cur_pos >= max_seq) {
+            finish_job(job, "length");
+            free_seqs.push_back(job->seq_id);
+          } else {
+            active.push_back(job);
+            std::sort(active.begin(), active.end(),
+                      [](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
+                        return a->seq_id < b->seq_id;
+                      });
+          }
         } else {
           free_seqs.push_back(job->seq_id);
         }
@@ -202,6 +216,21 @@ void Ernie55Scheduler::worker_loop() {
     }
 
     if (active.empty()) continue;
+    const int max_seq = eng_.max_seq_len();
+    {
+      std::vector<std::shared_ptr<Job>> still_alive;
+      still_alive.reserve(active.size());
+      for (auto& j : active) {
+        if (j->cur_pos >= max_seq) {
+          finish_job(j, "length");
+          free_seqs.push_back(j->seq_id);
+        } else {
+          still_alive.push_back(std::move(j));
+        }
+      }
+      active.swap(still_alive);
+      if (active.empty()) continue;
+    }
 
     const int B = static_cast<int>(active.size());
     const bool use_ds = eng_.dspark_enabled();
@@ -211,6 +240,14 @@ void Ernie55Scheduler::worker_loop() {
       else if (B <= 2) K = k_b2_.load(std::memory_order_relaxed);
       else if (B <= 4) K = k_b4_.load(std::memory_order_relaxed);
       else K = k_b8_.load(std::memory_order_relaxed);
+      // E0 hard pre-draft clamp: keep BOTH draft [cur_pos..cur_pos+K-1] and verify [cur_pos..cur_pos+K] strictly < max_seq!
+      int min_room = K;
+      for (int b = 0; b < B; ++b) {
+        const int ctx_room = std::max(0, max_seq - 1 - active[b]->cur_pos);
+        const int tok_room = std::max(0, active[b]->req.max_tokens - active[b]->stats.completion_tokens - 1);
+        min_room = std::min(min_room, std::min(ctx_room, tok_room));
+      }
+      K = std::max(0, min_room);
     }
 
     // 2) Single-sequence fast path (uses HrxGraph when seq_id == 0!)
@@ -258,6 +295,9 @@ void Ernie55Scheduler::worker_loop() {
             }
           }
         }
+        const int b1g_room = std::max(0, std::min(max_seq - 1 - job->cur_pos,
+                                                  job->req.max_tokens - job->stats.completion_tokens - 1));
+        if (k_eff > b1g_room) k_eff = b1g_room;
         std::vector<int32_t> vin(k_eff + 1);
         vin[0] = job->next_tok;
         for (int i = 0; i < k_eff; ++i) vin[i + 1] = draft_toks[i];
@@ -301,7 +341,26 @@ void Ernie55Scheduler::worker_loop() {
         if (!used_sam) {
           eng_.run_dspark_draft_prob_sparse(0, job->next_tok, job->cur_pos, K, job->sp, job->rng,
                                             w_b1_draft_toks, w_b1_draft_probs, k_eff);
+          const float b1p_conf_tau = conf_head_tau_.load(std::memory_order_relaxed);
+          static const int b1p_conf_min_k = []() {
+            const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
+            return ev ? std::max(0, std::atoi(ev)) : 0;
+          }();
+          if (b1p_conf_tau > 0.0f && eng_.has_dspark_conf_head() && k_eff > b1p_conf_min_k) {
+            w_prev_all.resize(static_cast<size_t>(K));
+            w_prev_all[0] = job->next_tok;
+            for (int i = 1; i < K; ++i) {
+              w_prev_all[static_cast<size_t>(i)] = (i - 1 < k_eff) ? w_b1_draft_toks[static_cast<size_t>(i - 1)] : 0;
+            }
+            eng_.compute_dspark_confidence_head(1, K, w_prev_all.data(), w_confs);
+            for (int i = b1p_conf_min_k; i < k_eff; ++i) {
+              if (w_confs[static_cast<size_t>(i)] < b1p_conf_tau) { k_eff = i; break; }
+            }
+          }
         }
+        const int b1p_room = std::max(0, std::min(max_seq - 1 - job->cur_pos,
+                                                  job->req.max_tokens - job->stats.completion_tokens - 1));
+        if (k_eff > b1p_room) k_eff = b1p_room;
         w_b1_vin.resize(static_cast<size_t>(k_eff + 1));
         w_b1_vin[0] = job->next_tok;
         for (int i = 0; i < k_eff; ++i) w_b1_vin[static_cast<size_t>(i + 1)] = w_b1_draft_toks[static_cast<size_t>(i)];
@@ -516,6 +575,11 @@ void Ernie55Scheduler::worker_loop() {
       auto bt1 = std::chrono::steady_clock::now();
       batch_draft_ms += std::chrono::duration<double, std::milli>(bt1 - bt0).count();
 
+      for (int b = 0; b < B; ++b) {
+        const int room = std::max(0, std::min(max_seq - 1 - cpos[b],
+                                              active[b]->req.max_tokens - active[b]->stats.completion_tokens - 1));
+        if (k_effs[b] > room) k_effs[b] = room;
+      }
       std::vector<BatchSeqSpec> vbatch(B);
       int T_total = 0;
       for (int b = 0; b < B; ++b) {
