@@ -276,16 +276,17 @@ class Ernie55Engine {
                                     const SamplingParams& sp, SamplerRng& rng,
                                     std::vector<int32_t>& out_draft,
                                     std::vector<SparseProbs>& out_probs,
-                                    int& out_k_eff);
+                                    int& out_k_eff, bool allow_shortlist = false);
   // Batched GPU Markov+MultiMax FP32 logits for B sequences at draft step `step` (0..K-1) -> [B, V].
   // Optional out_gpu_ms / out_d2h_ms separate GPU kernel+sync wait from synchronous D2H copy (E3 profiling).
   void run_dspark_draft_step_logits_gpu(const std::vector<int32_t>& prev_toks,
                                         int step, int K, int B,
                                         std::vector<float>& out_logits_f32,
                                         double* out_gpu_ms = nullptr,
-                                        double* out_d2h_ms = nullptr);
+                                        double* out_d2h_ms = nullptr,
+                                        int vocab_v = Ernie55Config::VOCAB_SIZE);
   // Copy post-MultiMax target FP32 logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
-  void copy_target_logits_f32(int T, std::vector<float>& out_logits) const;
+  void copy_target_logits_f32(int T, std::vector<float>& out_logits, int vocab_v = Ernie55Config::VOCAB_SIZE) const;
   // Copy raw draft BF16 base logits [T, VOCAB_SIZE] to host (used only when temperature > 0).
   void copy_draft_base_logits_bf16(int T, std::vector<uint16_t>& out_logits) const;
   const Ernie55DraftWeights& draft_weights() const { return draft_; }
@@ -308,6 +309,7 @@ class Ernie55Engine {
                               std::vector<std::vector<int32_t>>& out_drafts,
                               bool allow_shortlist = true, bool run_markov_argmax = true);
   bool dspark_enabled() const { return cfg_.dspark_k > 0 && draft_.loaded && has_dspark_ops_; }
+  bool dspark_shortlist_enabled() const { return cfg_.dspark_shortlist; }
   bool has_dspark_conf_head() const { return !draft_.conf_head_w.empty(); }
   void compute_dspark_confidence_head(int B, int K, const int32_t* prev_toks,
                                       std::vector<float>& out_conf) const;

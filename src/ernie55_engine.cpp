@@ -3254,8 +3254,8 @@ void Ernie55Engine::run_dspark_draft(int seq_id, int32_t anchor_tok, int cur_pos
   for (int i = 0; i < K; ++i) out_draft[i] = dtok_p[i + 1];
 }
 
-void Ernie55Engine::copy_target_logits_f32(int T, std::vector<float>& out_logits) const {
-  const size_t n = static_cast<size_t>(T) * Ernie55Config::VOCAB_SIZE;
+void Ernie55Engine::copy_target_logits_f32(int T, std::vector<float>& out_logits, int vocab_v) const {
+  const size_t n = static_cast<size_t>(T) * static_cast<size_t>(vocab_v);
   out_logits.resize(n);
   ctx_->copy_d2h(scratch_.logits_f32, 0, out_logits.data(), n * sizeof(float));
 }
@@ -3300,9 +3300,10 @@ void Ernie55Engine::run_dspark_draft_step_logits_gpu(const std::vector<int32_t>&
                                                      int step, int K, int B,
                                                      std::vector<float>& out_logits_f32,
                                                      double* out_gpu_ms,
-                                                     double* out_d2h_ms) {
-  constexpr int V = Ernie55Config::VOCAB_SIZE;
-  constexpr int GX = V / 256;
+                                                     double* out_d2h_ms,
+                                                     int vocab_v) {
+  const int V = vocab_v;
+  const int GX = V / 256;
   const bool prof = (out_gpu_ms != nullptr || out_d2h_ms != nullptr);
   auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto* dtok_p = static_cast<int32_t*>(scratch_.dspark_tok_buf.host_ptr());
@@ -3330,7 +3331,7 @@ void Ernie55Engine::run_dspark_draft_step_logits_gpu(const std::vector<int32_t>&
   }
   ctx_->sync();
   auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  copy_target_logits_f32(B, out_logits_f32);
+  copy_target_logits_f32(B, out_logits_f32, V);
   if (prof) {
     auto t2 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3342,18 +3343,21 @@ void Ernie55Engine::run_dspark_draft_prob_sparse(int seq_id, int32_t anchor_tok,
                                                  const SamplingParams& sp, SamplerRng& rng,
                                                  std::vector<int32_t>& out_draft,
                                                  std::vector<SparseProbs>& out_probs,
-                                                 int& out_k_eff) {
+                                                 int& out_k_eff,
+                                                 bool allow_shortlist) {
+  static const bool use_prob_sl = (std::getenv("HTR_DSPARK_PROB_SHORTLIST") && std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
+  const bool do_sl = (cfg_.dspark_shortlist && use_prob_sl && allow_shortlist && anchor_tok < 65536);
   std::vector<int32_t> greedy_dummy;
-  run_dspark_draft(seq_id, anchor_tok, cur_pos, K, greedy_dummy, /*allow_shortlist=*/false, /*run_markov_argmax=*/false);
+  run_dspark_draft(seq_id, anchor_tok, cur_pos, K, greedy_dummy, /*allow_shortlist=*/do_sl, /*run_markov_argmax=*/false);
 
-  constexpr int V = Ernie55Config::VOCAB_SIZE;
+  const int V = do_sl ? 65536 : Ernie55Config::VOCAB_SIZE;
   out_draft.clear();
   if (static_cast<int>(out_probs.size()) < K) out_probs.resize(static_cast<size_t>(K));
 
   std::vector<int32_t> prev_vec(1, anchor_tok);
   int used = 0;
   for (int i = 0; i < K; ++i) {
-    run_dspark_draft_step_logits_gpu(prev_vec, i, K, 1, draft_step_logits_);
+    run_dspark_draft_step_logits_gpu(prev_vec, i, K, 1, draft_step_logits_, nullptr, nullptr, V);
     (void)compute_filtered_probs_sparse(draft_step_logits_.data(), V, sp, out_probs[static_cast<size_t>(i)], sampler_scratch_);
     int32_t tok = sample_from_sparse_probs(out_probs[static_cast<size_t>(i)], rng);
     float tok_conf = out_probs[static_cast<size_t>(i)].prob_of(tok);

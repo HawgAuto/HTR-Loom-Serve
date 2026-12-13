@@ -369,7 +369,8 @@ void Ernie55Scheduler::worker_loop() {
         }
         if (!used_sam) {
           eng_.run_dspark_draft_prob_sparse(0, job->next_tok, job->cur_pos, K, job->sp, job->rng,
-                                            w_b1_draft_toks, w_b1_draft_probs, k_eff);
+                                            w_b1_draft_toks, w_b1_draft_probs, k_eff,
+                                            /*allow_shortlist=*/(job->hi_cooldown == 0));
           const float b1p_conf_tau = conf_head_tau_.load(std::memory_order_relaxed);
           static const int b1p_conf_min_k = []() {
             const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
@@ -437,6 +438,8 @@ void Ernie55Scheduler::worker_loop() {
           if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
           else if (job->sam_cooldown > 0) --job->sam_cooldown;
         }
+        if (bonus >= 65536) job->hi_cooldown = 32;
+        else if (job->hi_cooldown > 0) job->hi_cooldown = std::max(0, job->hi_cooldown - (n_acc + 1));
         bool alive = true;
         for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(job, draft_toks[i]);
         if (alive) alive = emit_token(job, bonus);
@@ -520,7 +523,14 @@ void Ernie55Scheduler::worker_loop() {
       auto& k_effs = w_k_effs;
 
       auto bt0 = std::chrono::steady_clock::now();
-      eng_.run_dspark_draft_batch(sids, anchors, cpos, K, drafts, /*allow_shortlist=*/!any_prob, /*run_markov_argmax=*/!any_prob);
+      static const bool use_prob_sl_bat = (std::getenv("HTR_DSPARK_PROB_SHORTLIST") && std::atoi(std::getenv("HTR_DSPARK_PROB_SHORTLIST")) != 0);
+      bool bat_allow_sl = true;
+      for (int b = 0; b < B; ++b) {
+        if (active[b]->hi_cooldown > 0 || anchors[b] >= 65536) { bat_allow_sl = false; break; }
+      }
+      const bool do_bat_sl = (!any_prob) ? bat_allow_sl : (use_prob_sl_bat && bat_allow_sl);
+      const int V_draft = (eng_.dspark_shortlist_enabled() && do_bat_sl) ? 65536 : V;
+      eng_.run_dspark_draft_batch(sids, anchors, cpos, K, drafts, /*allow_shortlist=*/do_bat_sl, /*run_markov_argmax=*/!any_prob);
       if (any_prob) {
         if (static_cast<int>(w_batch_draft_probs.size()) < B) w_batch_draft_probs.resize(static_cast<size_t>(B));
         w_prev_vec.resize(static_cast<size_t>(B));
@@ -539,22 +549,23 @@ void Ernie55Scheduler::worker_loop() {
           eng_.run_dspark_draft_step_logits_gpu(
               w_prev_vec, i, K, B, w_step_logits,
               e3_prof ? &e3_draft_gpu_ms : nullptr,
-              e3_prof ? &e3_draft_d2h_ms : nullptr);
+              e3_prof ? &e3_draft_d2h_ms : nullptr,
+              V_draft);
           auto tc0 = e3_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           for (int b = 0; b < B; ++b) {
             if (w_seq_done[static_cast<size_t>(b)]) continue;
-            const float* row = w_step_logits.data() + static_cast<size_t>(b) * V;
+            const float* row = w_step_logits.data() + static_cast<size_t>(b) * V_draft;
             if (!active[b]->is_prob()) {
               int32_t best_id = 0;
               float best_v = row[0];
-              for (int v = 1; v < V; ++v) {
+              for (int v = 1; v < V_draft; ++v) {
                 if (row[v] > best_v) { best_v = row[v]; best_id = v; }
               }
               drafts[static_cast<size_t>(b)].push_back(best_id);
               w_prev_vec[static_cast<size_t>(b)] = best_id;
             } else {
               auto& q_probs = w_batch_draft_probs[static_cast<size_t>(b)][static_cast<size_t>(i)];
-              (void)compute_filtered_probs_sparse(row, V, active[b]->sp, q_probs, w_scratch);
+              (void)compute_filtered_probs_sparse(row, V_draft, active[b]->sp, q_probs, w_scratch);
               int32_t tok = sample_from_sparse_probs(q_probs, active[b]->rng);
               float tok_conf = q_probs.prob_of(tok);
               drafts[static_cast<size_t>(b)].push_back(tok);
@@ -675,6 +686,8 @@ void Ernie55Scheduler::worker_loop() {
         }
         batch_acc_sum += n_acc; ++batch_req_sum;
         ServeMetrics::get().note_draft(kb, n_acc);
+        if (bonus >= 65536) active[b]->hi_cooldown = 32;
+        else if (active[b]->hi_cooldown > 0) active[b]->hi_cooldown = std::max(0, active[b]->hi_cooldown - (n_acc + 1));
         bool alive = true;
         for (int i = 0; i < n_acc && alive; ++i) alive = emit_token(active[b], drafts[b][i]);
         if (alive) alive = emit_token(active[b], bonus);
@@ -699,8 +712,14 @@ void Ernie55Scheduler::worker_loop() {
                     batch_steps, double(batch_acc_sum) / std::max(1, batch_req_sum),
                     1.0 + double(batch_acc_sum) / std::max(1, batch_req_sum),
                     batch_draft_ms / batch_steps, batch_verify_ms / batch_steps, batch_ctx_ms / batch_steps);
+        if (e3_prof) {
+          std::printf("  [E3-PROF] per-step ms: draft_gpu=%.2f draft_d2h=%.2f draft_cpu=%.2f | verify_d2h=%.2f verify_cpu=%.2f\n",
+                      e3_draft_gpu_ms / batch_steps, e3_draft_d2h_ms / batch_steps, e3_draft_cpu_ms / batch_steps,
+                      e3_verify_d2h_ms / batch_steps, e3_verify_cpu_ms / batch_steps);
+        }
         batch_steps = batch_acc_sum = batch_req_sum = 0;
         batch_draft_ms = batch_verify_ms = batch_ctx_ms = 0;
+        e3_draft_gpu_ms = e3_draft_d2h_ms = e3_draft_cpu_ms = e3_verify_d2h_ms = e3_verify_cpu_ms = 0;
       }
       active.swap(next_active);
     }
