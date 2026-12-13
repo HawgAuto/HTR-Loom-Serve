@@ -19,6 +19,8 @@ int main(int argc, char** argv) {
   htr::EngineConfig cfg;
   std::string host = "0.0.0.0";
   int port = 8000;
+  int think_budget = 0;
+  if (const char* e = std::getenv("HTR_THINK_BUDGET"); e && *e) think_budget = std::atoi(e);
 
   for (int i = 1; i < argc; ++i) {
     auto arg = [&](const char* flag) { return std::strcmp(argv[i], flag) == 0 && i + 1 < argc; };
@@ -37,6 +39,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--repack-b128") == 0) cfg.repack_b128 = true;
     else if (std::strcmp(argv[i], "--no-repack-b128") == 0) cfg.repack_b128 = false;
     else if (std::strcmp(argv[i], "--no-graph") == 0) cfg.use_decode_graph = false;
+    else if (arg("--think-budget")) think_budget = std::atoi(argv[++i]);
   }
 
   std::printf("=== htr-loom-serve (bare-host libhrx + native .loom gfx1151) ===\n");
@@ -54,6 +57,7 @@ int main(int argc, char** argv) {
         return scheduler.generate(req, emit);
       });
   server.set_context_limit(cfg.max_seq_len);
+  server.set_think_budget(think_budget);
   if (!server.start(host, port)) {
     std::fprintf(stderr, "Failed to bind HTTP server on %s:%d\n", host.c_str(), port);
     return 1;

@@ -61,11 +61,19 @@ class Ernie55Scheduler {
     float ema_acc = 2.0f;
     int adapt_steps = 0;
     int adapt_m1_probe = 0;
+    // S6.1 --think-budget per-job state
+    bool in_think = false;
+    int think_limit = 0;
+    int think_used = 0;
+    std::vector<int32_t> forced_close_ids;
   };
 
   void worker_loop();
   void finish_job(const std::shared_ptr<Job>& job, const char* reason);
   bool emit_token(const std::shared_ptr<Job>& job, int32_t tok);
+  bool maybe_force_close_think(const std::shared_ptr<Job>& job, int max_seq,
+                               std::vector<float>& w_logits, SparseProbs& w_probs,
+                               SamplerScratch& w_scratch);
 
   Ernie55Engine& eng_;
   int max_seqs_ = 8;

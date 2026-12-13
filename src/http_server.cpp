@@ -379,6 +379,21 @@ void OpenAiHttpServer::handle_chat_completions(int fd, const std::string& body) 
   if (num("top_k", v)) greq.top_k = std::max(0, static_cast<int>(v));
   if (num("seed", v)) greq.seed = static_cast<uint64_t>(std::max(0.0, v));
   if (num("conf_trunc_thresh", v)) greq.conf_trunc_thresh = static_cast<float>(std::max(0.0, v));
+  int req_think_budget = default_think_budget_;
+  {
+    static const int env_tb = [] {
+      const char* e = std::getenv("HTR_THINK_BUDGET");
+      return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (default_think_budget_ == 0 && env_tb != 0) req_think_budget = env_tb;
+    if (num("think_budget", v)) req_think_budget = static_cast<int>(v);
+    if (const JsonValue* th = req.get("thinking"); th && th->type == JsonValue::Type::Object) {
+      if (const JsonValue* bt = th->get("budget_tokens"); bt && bt->type == JsonValue::Type::Number) {
+        int bti = static_cast<int>(std::strtod(bt->s.c_str(), nullptr));
+        if (bti > 0) req_think_budget = bti;
+      }
+    }
+  }
   if (const JsonValue* st = req.get("stream"); st && st->type == JsonValue::Type::Bool) greq.stream = st->b;
 
   greq.prompt_ids = tok_.encode_chat(messages, ropts);
@@ -395,6 +410,7 @@ void OpenAiHttpServer::handle_chat_completions(int fd, const std::string& body) 
     if (std::getenv("HTR_TRACE_GEN")) std::fprintf(stderr, "[req] default max_tokens=%d (prompt=%lld ctx_limit=%lld)\n",
                                  greq.max_tokens, static_cast<long long>(used), static_cast<long long>(context_limit_));
   }
+  greq.think_budget = compute_think_budget_limit(ropts.enable_thinking, req_think_budget, greq.max_tokens);
   const int64_t created = unix_now();
   const std::string cid = "chatcmpl-" + std::to_string(created);
 

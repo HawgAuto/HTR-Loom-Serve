@@ -47,7 +47,9 @@ int main() {
   htr::ErnieTokenizer tok;
   if (!tok.load(htr::model_dir() + "/tokenizer.json")) return 1;
 
+  int last_seen_think_budget = -999;
   auto mock_gen = [&](const htr::GenerationRequest& req, const htr::TokenEmitFn& emit) {
+    last_seen_think_budget = req.think_budget;
     htr::GenerationStats st;
     st.prompt_tokens = static_cast<int>(req.prompt_ids.size());
     auto think_ids = tok.encode_text("Reasoning step.");
@@ -91,6 +93,40 @@ int main() {
       r2.find("\"content\"") == std::string::npos ||
       r2.find("data: [DONE]") == std::string::npos) {
     std::fprintf(stderr, "FAIL SSE chat: %s\n", r2.c_str());
+    return 1;
+  }
+
+  // S6.1: think_budget math + HTTP JSON parsing checks
+  if (htr::compute_think_budget_limit(true, 0, 128) != 43 ||
+      htr::compute_think_budget_limit(true, 40, 300) != 40 ||
+      htr::compute_think_budget_limit(true, -1, 300) != 0 ||
+      htr::compute_think_budget_limit(false, 40, 300) != 0 ||
+      htr::compute_think_budget_limit(true, 0, 32) != 0) {
+    std::fprintf(stderr, "FAIL compute_think_budget_limit\n");
+    return 1;
+  }
+  auto post_json = [&](const std::string& body) {
+    return http_exchange(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\n\r\n" + body);
+  };
+  (void)post_json(R"({"model":"ernie-5.5-flash","messages":[{"role":"user","content":"Hi"}],"max_tokens":128,"stream":false})");
+  if (last_seen_think_budget != 43) {
+    std::fprintf(stderr, "FAIL auto@128 think_budget=%d expected 43\n", last_seen_think_budget);
+    return 1;
+  }
+  (void)post_json(R"({"model":"ernie-5.5-flash","messages":[{"role":"user","content":"Hi"}],"max_tokens":300,"think_budget":40,"stream":false})");
+  if (last_seen_think_budget != 40) {
+    std::fprintf(stderr, "FAIL explicit think_budget=%d expected 40\n", last_seen_think_budget);
+    return 1;
+  }
+  (void)post_json(R"({"model":"ernie-5.5-flash","messages":[{"role":"user","content":"Hi"}],"max_tokens":300,"thinking":{"budget_tokens":55},"stream":false})");
+  if (last_seen_think_budget != 55) {
+    std::fprintf(stderr, "FAIL thinking.budget_tokens=%d expected 55\n", last_seen_think_budget);
+    return 1;
+  }
+  (void)post_json(R"({"model":"ernie-5.5-flash","messages":[{"role":"user","content":"Hi"}],"max_tokens":300,"think_budget":-1,"stream":false})");
+  if (last_seen_think_budget != 0) {
+    std::fprintf(stderr, "FAIL disabled think_budget=%d expected 0\n", last_seen_think_budget);
     return 1;
   }
 

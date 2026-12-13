@@ -87,6 +87,13 @@ bool Ernie55Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) 
     return false;
   }
   ++job->stats.completion_tokens;
+  if (job->in_think) {
+    if (tok == eng_.tokenizer().think_end_id()) {
+      job->in_think = false;
+    } else {
+      ++job->think_used;
+    }
+  }
   {
     auto& sm = ServeMetrics::get();
     const auto now = std::chrono::steady_clock::now();
@@ -99,6 +106,56 @@ bool Ernie55Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) 
     finish_job(job, "length");
     return false;
   }
+  return true;
+}
+
+bool Ernie55Scheduler::maybe_force_close_think(const std::shared_ptr<Job>& job, int max_seq,
+                                               std::vector<float>& w_logits, SparseProbs& w_probs,
+                                               SamplerScratch& w_scratch) {
+  if (!job->in_think || job->think_limit <= 0 || job->think_used < job->think_limit ||
+      job->forced_close_ids.empty()) {
+    return true;
+  }
+  job->in_think = false;
+  const int f_len = static_cast<int>(job->forced_close_ids.size());
+  const int rem_tok = job->req.max_tokens - job->stats.completion_tokens;
+  const int rem_ctx = max_seq - job->cur_pos;
+  if (rem_tok <= f_len || rem_ctx <= f_len + 1) {
+    return true;
+  }
+
+  std::vector<int32_t> forced_seq;
+  forced_seq.reserve(static_cast<size_t>(f_len + 1));
+  forced_seq.push_back(job->next_tok);
+  forced_seq.insert(forced_seq.end(), job->forced_close_ids.begin(), job->forced_close_ids.end());
+
+  constexpr int V = Ernie55Config::VOCAB_SIZE;
+  int32_t post_tok = eng_.forward_step_ex(job->seq_id, forced_seq, job->cur_pos,
+                                          /*cap_aux=*/true, /*all_logits=*/false, nullptr);
+  if (job->is_prob()) {
+    eng_.copy_target_logits_f32(1, w_logits);
+    (void)compute_filtered_probs_sparse(w_logits.data(), V, job->sp, w_probs, w_scratch);
+    post_tok = sample_from_sparse_probs(w_probs, job->rng);
+  }
+
+  bool alive = true;
+  for (int32_t ft : job->forced_close_ids) {
+    if (!emit_token(job, ft)) { alive = false; break; }
+  }
+  if (alive) alive = emit_token(job, post_tok);
+  if (!alive) return false;
+
+  const int n_commit = static_cast<int>(forced_seq.size());
+  if (eng_.dspark_enabled()) {
+    eng_.precompute_draft_context_kv(job->seq_id, job->cur_pos, n_commit, 0);
+  }
+  job->cur_pos += n_commit;
+  job->next_tok = post_tok;
+  if (job->sam) {
+    for (int32_t ft : job->forced_close_ids) job->sam->push(ft);
+    job->sam->push(post_tok);
+  }
+  if (post_tok >= 65536) job->hi_cooldown = 32;
   return true;
 }
 
@@ -226,7 +283,31 @@ void Ernie55Scheduler::worker_loop() {
           if (first_tok >= 65536) job->hi_cooldown = 32;
         }
 
-        if (emit_token(job, first_tok)) {
+        if (job->req.enable_thinking && job->req.think_budget > 0 && eng_.tokenizer().think_end_id() >= 0) {
+          job->in_think = true;
+          job->think_limit = job->req.think_budget;
+          job->think_used = 0;
+          const auto& tok_ref = eng_.tokenizer();
+          std::vector<int32_t> fc;
+          if (job->req.max_tokens <= 256) {
+            auto pre = tok_ref.encode_text("\n");
+            auto suf = tok_ref.encode_text("\n");
+            fc.insert(fc.end(), pre.begin(), pre.end());
+            fc.push_back(tok_ref.think_end_id());
+            fc.insert(fc.end(), suf.begin(), suf.end());
+          } else {
+            auto pre = tok_ref.encode_text(
+                "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n");
+            auto suf = tok_ref.encode_text("\n\n");
+            fc.insert(fc.end(), pre.begin(), pre.end());
+            fc.push_back(tok_ref.think_end_id());
+            fc.insert(fc.end(), suf.begin(), suf.end());
+          }
+          job->forced_close_ids = std::move(fc);
+        }
+
+        if (emit_token(job, first_tok) &&
+            maybe_force_close_think(job, max_seq, w_p_logits, w_p_probs, w_scratch)) {
           if (job->cur_pos >= max_seq) {
             finish_job(job, "length");
             free_seqs.push_back(job->seq_id);
@@ -297,7 +378,8 @@ void Ernie55Scheduler::worker_loop() {
           tok = sample_from_sparse_probs(w_p_probs, job->rng);
         }
         job->next_tok = tok;
-        if (!emit_token(job, tok)) {
+        if (!emit_token(job, tok) ||
+            !maybe_force_close_think(job, max_seq, w_p_logits, w_p_probs, w_scratch)) {
           free_seqs.push_back(job->seq_id);
           active.clear();
         }
@@ -334,8 +416,12 @@ void Ernie55Scheduler::worker_loop() {
             }
           }
         }
-        const int b1g_room = std::max(0, std::min(max_seq - 1 - job->cur_pos,
-                                                  job->req.max_tokens - job->stats.completion_tokens - 1));
+        const int b1g_troom = (job->in_think && job->think_limit > 0)
+                                  ? std::max(0, job->think_limit - job->think_used - 1)
+                                  : std::numeric_limits<int>::max();
+        const int b1g_room = std::max(0, std::min({max_seq - 1 - job->cur_pos,
+                                                   job->req.max_tokens - job->stats.completion_tokens - 1,
+                                                   b1g_troom}));
         if (k_eff > b1g_room) k_eff = b1g_room;
 
         // S3.1: Zero-extra-backbone DSpark 2-branch DDTree+SMART (T <= 7, 100% bit-exact greedy!)
@@ -475,6 +561,10 @@ void Ernie55Scheduler::worker_loop() {
           // Disjoint draft_ctx_{pos,slots} buffers + same in-order stream -> no sync before next draft_graph!
           job->cur_pos += (n_acc + 1);
           job->next_tok = bonus;
+          if (!maybe_force_close_think(job, max_seq, w_p_logits, w_p_probs, w_scratch)) {
+            free_seqs.push_back(job->seq_id);
+            active.clear();
+          }
         } else {
           free_seqs.push_back(job->seq_id);
           active.clear();
@@ -531,8 +621,12 @@ void Ernie55Scheduler::worker_loop() {
             }
           }
         }
-        const int b1p_room = std::max(0, std::min(max_seq - 1 - job->cur_pos,
-                                                  job->req.max_tokens - job->stats.completion_tokens - 1));
+        const int b1p_troom = (job->in_think && job->think_limit > 0)
+                                  ? std::max(0, job->think_limit - job->think_used - 1)
+                                  : std::numeric_limits<int>::max();
+        const int b1p_room = std::max(0, std::min({max_seq - 1 - job->cur_pos,
+                                                   job->req.max_tokens - job->stats.completion_tokens - 1,
+                                                   b1p_troom}));
         if (k_eff > b1p_room) k_eff = b1p_room;
 
         // S3.1: Zero-extra-backbone DSpark 2-branch DDTree+SMART (T <= 7, proven 0-TV exact!)
@@ -750,6 +844,10 @@ void Ernie55Scheduler::worker_loop() {
           eng_.precompute_draft_context_kv(0, job->cur_pos, n_acc + 1, 0);
           job->cur_pos += (n_acc + 1);
           job->next_tok = bonus;
+          if (!maybe_force_close_think(job, max_seq, w_p_logits, w_p_probs, w_scratch)) {
+            free_seqs.push_back(job->seq_id);
+            active.clear();
+          }
         } else {
           free_seqs.push_back(job->seq_id);
           active.clear();
@@ -814,8 +912,12 @@ void Ernie55Scheduler::worker_loop() {
         int32_t tok = out_toks[batch[b].tok_off];
         active[b]->cur_pos += 1;
         active[b]->next_tok = tok;
-        if (emit_token(active[b], tok)) next_active.push_back(active[b]);
-        else free_seqs.push_back(active[b]->seq_id);
+        if (emit_token(active[b], tok) &&
+            maybe_force_close_think(active[b], max_seq, w_p_logits, w_p_probs, w_scratch)) {
+          next_active.push_back(active[b]);
+        } else {
+          free_seqs.push_back(active[b]->seq_id);
+        }
       }
       active.swap(next_active);
     } else {
@@ -930,8 +1032,12 @@ void Ernie55Scheduler::worker_loop() {
       batch_draft_ms += std::chrono::duration<double, std::milli>(bt1 - bt0).count();
 
       for (int b = 0; b < B; ++b) {
-        const int room = std::max(0, std::min(max_seq - 1 - cpos[b],
-                                              active[b]->req.max_tokens - active[b]->stats.completion_tokens - 1));
+        const int troom = (active[b]->in_think && active[b]->think_limit > 0)
+                              ? std::max(0, active[b]->think_limit - active[b]->think_used - 1)
+                              : std::numeric_limits<int>::max();
+        const int room = std::max(0, std::min({max_seq - 1 - cpos[b],
+                                               active[b]->req.max_tokens - active[b]->stats.completion_tokens - 1,
+                                               troom}));
         if (k_effs[b] > room) k_effs[b] = room;
       }
       std::vector<BatchSeqSpec> vbatch(B);
@@ -1032,6 +1138,16 @@ void Ernie55Scheduler::worker_loop() {
         eng_.commit_c128_batch(vbatch, valid_lens);
         eng_.precompute_draft_context_kv_batch(vbatch, valid_lens);
         batch_ctx_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bc0).count();
+        std::vector<std::shared_ptr<Job>> after_fc;
+        after_fc.reserve(next_active.size());
+        for (auto& j : next_active) {
+          if (maybe_force_close_think(j, max_seq, w_p_logits, w_p_probs, w_scratch)) {
+            after_fc.push_back(std::move(j));
+          } else {
+            free_seqs.push_back(j->seq_id);
+          }
+        }
+        next_active.swap(after_fc);
       } else if (batch_steps > 0) {
         std::printf("  [BATCH-DSpark] steps=%d mean_acc=%.2f (+1=%.2f) | draft=%.1f ms verify=%.1f ms ctx=%.1f ms\n",
                     batch_steps, double(batch_acc_sum) / std::max(1, batch_req_sum),
