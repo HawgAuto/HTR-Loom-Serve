@@ -351,6 +351,7 @@ class Ernie55Engine {
   HrxModule mod_dspark_ops_;
   HrxModule mod_bf16_mt_;
   HrxModule mod_moe_dedup_;
+  HrxModule mod_moe_dedup8_;
   HrxModule mod_c128_idx_;
   HrxModule mod_bf16_wmma_;
   HrxModule mod_vha_wmma_;
@@ -384,6 +385,7 @@ class Ernie55Engine {
   bool has_dspark_ops_ = false;
   bool has_bf16_mt_ = false;
   bool has_moe_dedup_ = false;
+  bool has_moe_dedup8_ = false;
   bool has_c128_idx_ = false;
   bool has_bf16_wmma_ = false;
   bool has_vha_wmma_ = false;
