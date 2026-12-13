@@ -139,7 +139,7 @@ float htr_rdna24_cbscale() {
 
 std::vector<float> build_yarn_cos_sin_table(int max_pos, int rope_dim, double rope_theta,
                                             double factor, double beta_fast, double beta_slow,
-                                            int orig_max_pos, bool use_yarn) {
+                                            int orig_max_pos, bool use_yarn, int pos_stride) {
   const int half = rope_dim / 2;
   std::vector<double> inv_freq(half);
   const double two_pi = 2.0 * 3.14159265358979323846;
@@ -174,7 +174,7 @@ std::vector<float> build_yarn_cos_sin_table(int max_pos, int rope_dim, double ro
   std::vector<float> table(static_cast<size_t>(max_pos) * half * 2);
   for (int p = 0; p < max_pos; ++p) {
     for (int i = 0; i < half; ++i) {
-      double ang = static_cast<double>(p) * inv_freq[i];
+      double ang = static_cast<double>(static_cast<int64_t>(p) * pos_stride) * inv_freq[i];
       table[(static_cast<size_t>(p) * half + i) * 2 + 0] = static_cast<float>(std::cos(ang));
       table[(static_cast<size_t>(p) * half + i) * 2 + 1] = static_cast<float>(std::sin(ang));
     }
@@ -244,15 +244,10 @@ Ernie55KvCache Ernie55KvCache::allocate(const HrxContext& ctx, int max_seqs, int
   //   - HCA SWA & DSA & DSA Indexer: theta=8e6, PLAIN RoPE (use_yarn=false)
   //   - HCA C128 compressed KV: theta=160k, YaRN (factor=16, orig=65536, beta_fast=32, beta_slow=1),
   //     evaluated at comp_pos = chunk_idx * 128!
-  auto hca_cs = build_yarn_cos_sin_table(max_seq_len, 64, 8000000.0, 1.0, 32.0, 1.0, 65536, false);
-  auto comp_full = build_yarn_cos_sin_table((kv.max_comp + 2) * 128, 64, 160000.0, 16.0, 32.0, 1.0, 65536, true);
-  std::vector<float> comp_cs(static_cast<size_t>(kv.max_comp + 2) * 32 * 2);
-  for (int c = 0; c < kv.max_comp + 2; ++c) {
-    std::memcpy(&comp_cs[size_t(c) * 64], &comp_full[size_t(c) * 128 * 64], 64 * sizeof(float));
-  }
+  auto hca_cs = build_yarn_cos_sin_table(max_seq_len, 64, 8000000.0, 1.0, 32.0, 1.0, 65536, false, 1);
+  auto comp_cs = build_yarn_cos_sin_table(kv.max_comp + 2, 64, 160000.0, 16.0, 32.0, 1.0, 65536, true, 128);
   kv.rope_hca_cs = upload_f32(hca_cs);
   kv.rope_comp_cs = upload_f32(comp_cs);
-  kv.rope_dsa_cs = upload_f32(hca_cs);
 
   kv.hca_layers.resize(num_layers);
   kv.dsa_layers.resize(num_layers);

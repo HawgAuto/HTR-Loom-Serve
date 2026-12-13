@@ -1745,10 +1745,10 @@ void Ernie55Engine::run_dsa_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int
   run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false);
   // 3) Forward GPT-J RoPE on Q[..., 192:256] and K_pe (kv_c[..., 512:576])
   struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
-  hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
   ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr, 3, &qra, sizeof(qra));
   struct { int32_t tok_s, head_s, roff, sm; } kra{576 * 2, 576 * 2, 512 * 2, 0};
-  hrx_buffer_ref_t kr[3] = {scratch_.kv_c.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  hrx_buffer_ref_t kr[3] = {scratch_.kv_c.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
   ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
   // 4) Split Q -> q_nope [T*64, 192] + q_pe [T*64, 64]; absorb W_UK -> q_abs_np [T*64, 512]; concat -> q_abs_f16 [T*64, 576]
   hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
@@ -2323,11 +2323,11 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
     ctx_->dispatch(mod_p19_dsa_, "dsa_batched_bf16_wmma_qabs_bf16", (512 + 63) / 64,
                    static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
     hrx_buffer_ref_t pr[4] = {scratch_.q_full.ref(), scratch_.positions.ref(),
-                              kv_.rope_dsa_cs.ref(), scratch_.dsa_q_abs_f16.ref()};
+                              kv_.rope_dsa().ref(), scratch_.dsa_q_abs_f16.ref()};
     ctx_->dispatch(mod_p19_dsa_, "dsa_qpe_rope_to_qabs_bf16", 1, static_cast<uint32_t>(T), 1, pr, 4);
   } else {
     struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
-    hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+    hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
     ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr, 3, &qra, sizeof(qra));
 
     hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
@@ -2375,7 +2375,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T, 512);
   if (use_dag) ctx_->graph_fork_branch();
   struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
-  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
   ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
   if (use_dag) ctx_->graph_fork_join();
 
@@ -2407,7 +2407,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
     }
     uint32_t eps_u32 = f32_bits(1e-6f);
     hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
-                               scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.dsa_slots.ref(), ix_ref};
+                               scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.dsa_slots.ref(), ix_ref};
     ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
                    static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
 
@@ -2440,7 +2440,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
       }
       di_mark(di_wqb);
       hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(),
-                                 kv_.rope_dsa_cs.ref(), scratch_.idx_q.ref()};
+                                 kv_.rope_dsa().ref(), scratch_.idx_q.ref()};
       ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T), 1, qfr, 4);
       di_mark(di_qrf);
 
@@ -3682,7 +3682,7 @@ void Ernie55Engine::profile_dsa_and_moe_hist(int T, int pos) {
       run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
       run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false);
       struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
-      hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+      hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
       ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T), 1, qr, 3, &qra, sizeof(qra));
       hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
       ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T * 64), 1, 1, sr, 3);
@@ -3702,7 +3702,7 @@ void Ernie55Engine::profile_dsa_and_moe_hist(int T, int pos) {
       ctx_->dispatch(mod_attn_helpers_, "dsa_split_kv_bf16", static_cast<uint32_t>(T), 1, 1, skv, 3);
       run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T, 512);
       struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
-      hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+      hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
       ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
       struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
       hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(), scratch_.dsa_slots.ref(), kv_ref};
@@ -3713,14 +3713,14 @@ void Ernie55Engine::profile_dsa_and_moe_hist(int T, int pos) {
       struct { int32_t T_d, M, K; } wargs{T, 128, 4096};
       ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 2, static_cast<uint32_t>((T + 127) / 128), 1, wkr, 3, &wargs, sizeof(wargs));
       hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
-                                 scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.dsa_slots.ref(), ix_ref};
+                                 scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.dsa_slots.ref(), ix_ref};
       ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert", static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
     });
     double t_idx_qw = time_ms([&]() {
       hrx_buffer_ref_t iqr[3] = {scratch_.q_c.ref(), dsa.idx_wq_b.ref(), scratch_.idx_q.ref()};
       struct { int32_t T_d, M, K; } wargs{T, 8192, 1024};
       ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 8192 / 64, static_cast<uint32_t>((T + 127) / 128), 1, iqr, 3, &wargs, sizeof(wargs));
-      hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.idx_q.ref()};
+      hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.idx_q.ref()};
       ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T), 1, qfr, 4);
       hrx_buffer_ref_t iwr[3] = {scratch_.layer_in.ref(), dsa.idx_weights_proj.ref(), scratch_.idx_w.ref()};
       struct { int32_t T_d, M, K; } wa2{T, 64, 4096};
@@ -3928,8 +3928,12 @@ int32_t Ernie55Engine::prefill_prompt(int seq_id, const std::vector<int32_t>& pr
     int p_hit = prefix_cache_.lookup_longest(prompt_ids, kv_.max_seq_len);
     if (p_hit > 0) {
       ctx_->sync();
-      if (prefix_cache_.restore(*ctx_, prompt_ids, p_hit, kv_, seq_id)) {
+      int restored_anc = 0;
+      if (prefix_cache_.restore(*ctx_, prompt_ids, p_hit, kv_, seq_id, &restored_anc)) {
         start_pos = p_hit;
+        if (seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size())) {
+          draft_anchor_len_[seq_id] = restored_anc;
+        }
       }
     }
   }
@@ -3943,8 +3947,14 @@ int32_t Ernie55Engine::prefill_prompt(int seq_id, const std::vector<int32_t>& pr
   std::vector<int32_t> delta(prompt_ids.begin() + start_pos, prompt_ids.end());
   int32_t first_tok = forward_step_ex(seq_id, delta, start_pos, /*capture_aux=*/use_dspark, /*all_logits=*/false);
   int draft_ctx_filled = 0;
+  bool gpu_synced = false;
   if (use_dspark) {
-    const bool want_save_ctx = (p_save > start_pos && tail_after_save <= 128 &&
+    const int cur_anc = (seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size()))
+                            ? draft_anchor_len_[seq_id] : 0;
+    const bool save_admissible =
+        (p_save > start_pos && tail_after_save <= 128 &&
+         prefix_cache_.estimate_entry(kv_, p_save, cur_anc).eligible);
+    const bool want_save_ctx = (save_admissible &&
                                 last_prefill_chunk_len_ >= Ernie55Config::HCA_SWA_WINDOW + tail_after_save);
     const int target_ctx = want_save_ctx ? (Ernie55Config::HCA_SWA_WINDOW + tail_after_save)
                                          : Ernie55Config::HCA_SWA_WINDOW;
@@ -3954,12 +3964,17 @@ int32_t Ernie55Engine::prefill_prompt(int seq_id, const std::vector<int32_t>& pr
     precompute_draft_context_kv(seq_id, off, n_ctx, aux_off);
     draft_ctx_filled = n_ctx;
     ctx_->sync();
+    gpu_synced = true;
   }
   if (prefix_cache_.enabled() && p_save > start_pos &&
       tail_after_save <= (kv_.swa_cap - Ernie55Config::HCA_SWA_WINDOW) &&
       (!use_dspark || draft_ctx_filled >= Ernie55Config::HCA_SWA_WINDOW + tail_after_save)) {
-    ctx_->sync();
-    prefix_cache_.save(*ctx_, prompt_ids, p_save, kv_, seq_id);
+    const int cur_anc = (use_dspark && seq_id >= 0 && seq_id < static_cast<int>(draft_anchor_len_.size()))
+                            ? draft_anchor_len_[seq_id] : 0;
+    if (prefix_cache_.estimate_entry(kv_, p_save, cur_anc).eligible) {
+      if (!gpu_synced) ctx_->sync();
+      prefix_cache_.save(*ctx_, prompt_ids, p_save, kv_, seq_id, cur_anc);
+    }
   }
   if (fullbox_sh_ && fullbox_sh_->total_calls() > 0) {
     double nc = double(fullbox_sh_->total_calls());
@@ -4355,7 +4370,7 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
   if (use_dag) ctx_->graph_fork_branch();
   run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T_total, false, 0, 2);
   struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
-  hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
   ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T_total), 1, qr, 3, &qra, sizeof(qra));
   hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
   ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T_total * 64), 1, 1, sr, 3);
@@ -4397,7 +4412,7 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
   ctx_->dispatch(mod_attn_helpers_, "dsa_split_kv_bf16", static_cast<uint32_t>(T_total), 1, 1, skv, 3);
   run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T_total, 512);
   struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
-  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa_cs.ref()};
+  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
   ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T_total), 1, kr, 3, &kra, sizeof(kra));
   struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
   hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(),
@@ -4420,7 +4435,7 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
     }
     uint32_t eps_u32 = f32_bits(1e-6f);
     hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
-                               scratch_.positions.ref(), kv_.rope_dsa_cs.ref(), scratch_.dsa_slots.ref(),
+                               scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.dsa_slots.ref(),
                                lkv.idx_k_fp8.ref()};
     ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
                    static_cast<uint32_t>(T_total), 1, 1, ikr, 7, &eps_u32, 4);
@@ -4435,7 +4450,7 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
     ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
                    iqr, 3, &iqa, sizeof(iqa));
     hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(),
-                               kv_.rope_dsa_cs.ref(), scratch_.idx_q.ref()};
+                               kv_.rope_dsa().ref(), scratch_.idx_q.ref()};
     ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T_total), 1, qfr, 4);
     hrx_buffer_ref_t iwr[3] = {x_bf16.ref(), dsa.idx_weights_proj.ref(), scratch_.idx_w.ref()};
     struct { int32_t T_d, m_dim, k_bytes; } iwa{T_total, 64, 4096 * 2};

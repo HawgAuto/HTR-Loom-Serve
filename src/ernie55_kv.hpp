@@ -19,7 +19,7 @@ void dequant_htr_w1_to_f32(const uint32_t* qweight, const uint16_t* scales_f16,
 // Build exact YaRN (cos, sin) lookup table [max_pos, rope_dim/2, 2] f32.
 std::vector<float> build_yarn_cos_sin_table(int max_pos, int rope_dim, double rope_theta,
                                             double factor, double beta_fast, double beta_slow,
-                                            int orig_max_pos, bool use_yarn = true);
+                                            int orig_max_pos, bool use_yarn = true, int pos_stride = 1);
 
 // Repack native HTR-W1 K=2 [E, mt, nt, 16] u32 -> Wave32-SoA-B128 [E, mt, nt/16, 2, 32, 4] u32.
 void repack_k2_to_w32soa_b128(const uint32_t* src, uint32_t* dst, int E, int mt, int nt);
@@ -53,9 +53,9 @@ struct Ernie55KvCache {
   int max_comp = 64;
   int num_layers = Ernie55Config::NUM_LAYERS;
 
-  HrxBuffer rope_hca_cs;   // [max_seq_len, 32, 2] f32 (theta=8e6 YaRN)
-  HrxBuffer rope_comp_cs;  // [max_comp + 2, 32, 2] f32 (theta=160k standard)
-  HrxBuffer rope_dsa_cs;   // [max_seq_len, 32, 2] f32 (theta=8e6 YaRN)
+  HrxBuffer rope_hca_cs;   // [max_seq_len, 32, 2] f32 (theta=8e6 plain RoPE; shared read-only by HCA & DSA)
+  HrxBuffer rope_comp_cs;  // [max_comp + 2, 32, 2] f32 (theta=160k YaRN at stride 128)
+  const HrxBuffer& rope_dsa() const noexcept { return rope_hca_cs; }
 
   std::vector<HcaLayerKv> hca_layers;  // indexed by layer_idx (allocated only for !is_dsa)
   std::vector<DsaLayerKv> dsa_layers;  // indexed by layer_idx (allocated only for is_dsa)
