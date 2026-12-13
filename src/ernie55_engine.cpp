@@ -41,6 +41,7 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.xt_ascale     = alloc(size_t(T) * 8 * 4, false);
   s.xt_abias      = alloc(size_t(T) * 8 * 4, false);
   for (int i = 0; i < 3; ++i) s.xt_f16_dec[i] = alloc(size_t(std::min(T, 64)) * 16384 * 2, false);
+  for (int i = 0; i < 4; ++i) s.k5_sk_part[i] = alloc(4ULL * 32 * 2048 * 4, false);
   s.q_c           = alloc(size_t(T) * 1024 * 2, false);
   s.q_full        = alloc(size_t(T) * 32768 * 2, false);
   s.kv_c          = alloc(size_t(T) * 576 * 2, false);
@@ -119,9 +120,9 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.moe_sh_u      = alloc(size_t(T) * 2048 * 2, false);
   s.moe_sh_act    = alloc(size_t(T) * 2048 * 2, false);
   s.moe_xt_f16    = alloc(4096, false);  // aliases q_full
-  s.moe_grp_e     = alloc(size_t(512 + T * 10) * 4, true);
-  s.moe_grp_off   = alloc(size_t(512 + T * 10) * 4, true);
-  s.moe_grp_cnt   = alloc(size_t(512 + T * 10) * 4, true);
+  s.moe_grp_e     = alloc(size_t(1024 + T * 10) * 4, true);
+  s.moe_grp_off   = alloc(size_t(1024 + T * 10) * 4, true);
+  s.moe_grp_cnt   = alloc(size_t(1024 + T * 10) * 4, true);
   s.moe_sorted    = alloc(size_t(T) * 10 * 4, true);
   s.moe_sorted_tk = alloc(size_t(T) * 10 * 4, false);
   s.moe_num_grp   = alloc(64, true);
@@ -163,6 +164,7 @@ bool Ernie55Engine::init() {
 
   has_mhc_prod_ = try_load_module("ernie_mhc_prod.hsaco", mod_mhc_prod_);
   has_k5_prod_  = try_load_module("htr_k5_prod.hsaco", mod_k5_prod_);
+  has_k5_splitk_ = try_load_module("htr_k5_splitk.hsaco", mod_k5_splitk_);
   has_moe_prod_ = try_load_module("htr_k3_k2_moe_prod.hsaco", mod_moe_prod_);
   has_hca_prod_ = try_load_module("ernie_hca_attn_gfx1151.hsaco", mod_hca_prod_);
   has_dsa_prod_   = try_load_module("ernie_dsa_prod.hsaco", mod_dsa_prod_);
@@ -491,6 +493,33 @@ void Ernie55Engine::run_htr_k5_linear_ref(const HtrLinearWeight& w, hrx_buffer_r
     }
   }
 
+  // 2a) Low-M Split-K (K1b): saturate 40 CUs on M<=1536 (M=512: S=4 -> 16 WGs, M=1024..1536: S=2 -> 16..24 WGs)
+  static const int k5_sk_max_m = []() {
+    const char* ev = std::getenv("HTR_K5_SPLITK");
+    if (!ev) return 1536;
+    int v = std::atoi(ev);
+    return (v <= 0) ? 0 : (v == 1 ? 1536 : v);
+  }();
+  if (cfg_.repack_b128 && has_k5_splitk_ && k5_sk_max_m > 0 &&
+      T >= 2 && T <= 32 && M_eff <= k5_sk_max_m && (M_eff % 128) == 0 && w.N_in >= 2048 && (w.N_in % 256) == 0) {
+    const int nq = w.N_in / 256;
+    const int S = (M_eff <= 512 && (nq % 4) == 0) ? 4 : (((nq % 2) == 0) ? 2 : 1);
+    if (S > 1) {
+      const int sk_slot = (xt_slot >= 0 && xt_slot <= 3) ? xt_slot : 0;
+      const HrxBuffer& part_buf = scratch_.k5_sk_part[sk_slot];
+      struct { int32_t T_d, M, K, kp; } sk_args{T, M_eff, w.N_in, nq / S};
+      hrx_buffer_ref_t sk_refs[5] = {xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), part_buf.ref()};
+      ctx_->dispatch(mod_k5_splitk_, "htr_k5_wmma_t16_sk_w32soa4_f32",
+                     static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>((T + 15) / 16),
+                     static_cast<uint32_t>(S), sk_refs, 5, &sk_args, sizeof(sk_args));
+      struct { int32_t T_d, M, S_d, add; } rd_args{T, M_eff, S, add_out ? 1 : 0};
+      hrx_buffer_ref_t rd_refs[2] = {part_buf.ref(), out_bf16};
+      ctx_->dispatch(mod_k5_splitk_, "htr_k5_splitk_reduce_f32_to_bf16",
+                     static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>(T), 1,
+                     rd_refs, 2, &rd_args, sizeof(rd_args));
+      return;
+    }
+  }
   // 2) Core K=5: T=1 GEMV | 2<=T<=8 MT-8 GEMV (230 GB/s) | 9<=T<=32 WMMA-T32 (203 GB/s) | T>32 WMMA-T64 (25.5 TF/s)
   if (cfg_.repack_b128 && T >= 2 && T <= 8) {
     struct { int32_t T_d, M, N, add; } margs{T, M_eff, w.N_in, add_out ? 1 : 0};
@@ -640,7 +669,16 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
   if (do_p25_rt_plan) {
     const int nslots_rt = T * TOPK;
     const int max_g_rt = std::min(512 + nslots_rt / 128, nslots_rt);
+    static const bool use_split3_rt = (std::getenv("HTR_P21_SPLIT3") && std::atoi(std::getenv("HTR_P21_SPLIT3")) != 0);
+    static const int p21_th_sm_rt = []() {
+      const char* ev = std::getenv("HTR_P21_TH_SM");
+      return ev ? std::max(0, std::min(32, std::atoi(ev))) : 32;
+    }();
+    static const bool use_p30_env_rt = (!std::getenv("HTR_P30_MOE") || std::atoi(std::getenv("HTR_P30_MOE")) != 0);
+    static const bool use_p28_env_rt = (!std::getenv("HTR_P28_MOE_IU8") || std::atoi(std::getenv("HTR_P28_MOE_IU8")) != 0);
     const bool use_p21_rt = (has_p21_moe_ && p21_thresh_rt > 0);
+    const bool do_split3_rt = (use_p21_rt && use_split3_rt && p21_th_sm_rt > 0 && p21_thresh_rt > 32 &&
+                               has_p28_moe_ && use_p28_env_rt && has_p30_moe_ && use_p30_env_rt);
     ctx_->gpu_to_q2_handoff();
     // Queue 2: router GEMM -> topk10 -> single-WG GPU bucketer (runs in parallel with fc1_latent on Queue 1!)
     hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
@@ -653,7 +691,11 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     hrx_buffer_ref_t brefs_rt[6] = {
         scratch_.topk_ids.ref(), scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
         scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_num_grp.ref()};
-    if (use_p21_rt) {
+    if (do_split3_rt) {
+      struct { int32_t ns, mt, th, th_sm, sm, xs; } bargs_rt{
+          nslots_rt, 128, p21_thresh_rt, p21_th_sm_rt, max_g_rt, max_g_rt + 512};
+      ctx_->dispatch_q2(mod_p21_moe_, "moe_plan_split3_gpu", 1, 1, 1, brefs_rt, 6, &bargs_rt, sizeof(bargs_rt));
+    } else if (use_p21_rt) {
       struct { int32_t ns, mt, th, sm; } bargs_rt{nslots_rt, 128, p21_thresh_rt, max_g_rt};
       ctx_->dispatch_q2(mod_p21_moe_, "moe_plan_split64_gpu", 1, 1, 1, brefs_rt, 6, &bargs_rt, sizeof(bargs_rt));
     } else {
@@ -841,13 +883,25 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
         const char* ev = std::getenv("HTR_P21_THRESH");
         return ev ? std::max(0, std::min(64, std::atoi(ev))) : 64;
       }();
+      static const bool use_split3_env = (std::getenv("HTR_P21_SPLIT3") && std::atoi(std::getenv("HTR_P21_SPLIT3")) != 0);
+      static const int p21_th_sm = []() {
+        const char* ev = std::getenv("HTR_P21_TH_SM");
+        return ev ? std::max(0, std::min(32, std::atoi(ev))) : 32;
+      }();
+      static const bool use_p28_env0 = (!std::getenv("HTR_P28_MOE_IU8") || std::atoi(std::getenv("HTR_P28_MOE_IU8")) != 0);
       const bool use_p21 = (has_p21_moe_ && p21_thresh > 0);
+      const bool use_split3 = (use_p21 && use_split3_env && p21_th_sm > 0 && p21_thresh > 32 &&
+                               has_p28_moe_ && use_p28_env0 && has_p30_moe_ && use_p30_env);
       const int sm_base = max_g;
+      const int xs_base = max_g + 512;
       if (!plan_done_on_q2) {
         hrx_buffer_ref_t brefs[6] = {
             scratch_.topk_ids.ref(), scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
             scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_num_grp.ref()};
-        if (use_p21) {
+        if (use_split3) {
+          struct { int32_t ns, mt, th, th_sm, sm, xs; } bargs{nslots, 128, p21_thresh, p21_th_sm, sm_base, xs_base};
+          ctx_->dispatch(mod_p21_moe_, "moe_plan_split3_gpu", 1, 1, 1, brefs, 6, &bargs, sizeof(bargs));
+        } else if (use_p21) {
           struct { int32_t ns, mt, th, sm; } bargs{nslots, 128, p21_thresh, sm_base};
           ctx_->dispatch(mod_p21_moe_, "moe_plan_split64_gpu", 1, 1, 1, brefs, 6, &bargs, sizeof(bargs));
         } else {
@@ -964,14 +1018,33 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
         const char* k2_sm_nm = use_p33
             ? "htr_k3_moe_prefill_wmma_iu8_bn256_t64_p33_gpu_w32soa4_bf16"
             : "htr_k3_moe_prefill_wmma_iu8_bn256_t64_opt_gpu_w32soa4_bf16";
+        double sp_w13_lg = 0, sp_w13_sm = 0, sp_w13_xs = 0, sp_q2 = 0, sp_w2_lg = 0, sp_w2_sm = 0, sp_w2_xs = 0;
+        const size_t xs_boff = static_cast<size_t>(xs_base) * 4ULL;
+        const uint32_t max_g_xs = static_cast<uint32_t>(std::min(512, nslots));
         ctx_->dispatch(moe_mod, k13_lg_nm, H_MOE / 128, max_g_lg, 1, wr13_i8, 16, &wargs, sizeof(wargs));
+        sp_mark(sp_w13_lg);
         ctx_->dispatch(moe_mod, k13_sm_nm, H_MOE / 128, max_g_sm, 1, wr13_sm_i8, 16, &wargs, sizeof(wargs));
-        sp_mark(sp_w13);
+        sp_mark(sp_w13_sm);
+        if (use_split3) {
+          hrx_buffer_ref_t wr13_xs_i8[16] = {
+              scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              moe.w2_su.ref(),
+              scratch_.moe_grp_e.ref(xs_boff), scratch_.moe_grp_off.ref(xs_boff),
+              scratch_.moe_grp_cnt.ref(xs_boff), scratch_.moe_sorted.ref(),
+              scratch_.attn_out.ref(), scratch_.moe_num_grp.ref(8)};
+          ctx_->dispatch(mod_p28_moe_, "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t32_gpu_w32soa4_bf16",
+                         H_MOE / 128, max_g_xs, 1, wr13_xs_i8, 16, &wargs, sizeof(wargs));
+          sp_mark(sp_w13_xs);
+        }
+        sp_w13 = sp_w13_lg + sp_w13_sm + sp_w13_xs;
         hrx_buffer_ref_t qr2[4] = {
             scratch_.attn_out.ref(), scratch_.q_full.ref(),
             scratch_.moe_ascale.ref(), scratch_.moe_abias.ref()};
         ctx_->dispatch(mod_p28_moe_, "htr_f16_to_i8_k2048",
                        1, static_cast<uint32_t>(nslots), 1, qr2, 4);
+        sp_mark(sp_q2);
         hrx_buffer_ref_t wr2_i8[12] = {
             scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
             moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
@@ -985,8 +1058,27 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
             scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
             scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
         ctx_->dispatch(moe_mod, k2_lg_nm, H_MOE / 256, max_g_lg, 1, wr2_i8, 12, &wargs, sizeof(wargs));
+        sp_mark(sp_w2_lg);
         ctx_->dispatch(moe_mod, k2_sm_nm, H_MOE / 256, max_g_sm, 1, wr2_sm_i8, 12, &wargs, sizeof(wargs));
-        sp_mark(sp_w2);
+        sp_mark(sp_w2_sm);
+        if (use_split3) {
+          hrx_buffer_ref_t wr2_xs_i8[12] = {
+              scratch_.q_full.ref(), scratch_.moe_ascale.ref(), scratch_.moe_abias.ref(),
+              moe.w2_qw.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+              scratch_.moe_grp_e.ref(xs_boff), scratch_.moe_grp_off.ref(xs_boff),
+              scratch_.moe_grp_cnt.ref(xs_boff), scratch_.moe_sorted.ref(),
+              scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(8)};
+          ctx_->dispatch(mod_p28_moe_, "htr_k3_moe_prefill_wmma_iu8_bn256_t32_gpu_w32soa4_bf16",
+                         H_MOE / 256, max_g_xs, 1, wr2_xs_i8, 12, &wargs, sizeof(wargs));
+          sp_mark(sp_w2_xs);
+        }
+        sp_w2 = sp_q2 + sp_w2_lg + sp_w2_sm + sp_w2_xs;
+        if (sp_on) {
+          int32_t ng[3] = {0, 0, 0};
+          ctx_->copy_d2h(scratch_.moe_num_grp, 0, ng, 12);
+          std::printf("[SUBPROF P33] G={%d,%d,%d} | fwht=%.2f w13={%.2f,%.2f,%.2f} q2=%.2f w2={%.2f,%.2f,%.2f}\n",
+                      ng[0], ng[1], ng[2], sp_fwht, sp_w13_lg, sp_w13_sm, sp_w13_xs, sp_q2, sp_w2_lg, sp_w2_sm, sp_w2_xs);
+        }
       } else if (use_p28) {
         // Bundle P28: Direct INT8 WMMA K=3 Routed MoE (16 KiB LDS: 3-4 WGs/WGP = 48-64 waves/WGP!)
         const uint32_t max_g_lg = static_cast<uint32_t>(std::min(max_g, nslots / (p21_thresh + 1) + 1));
@@ -1398,15 +1490,25 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     run_situ_and_mul(scratch_.moe_sh_g, scratch_.moe_sh_u, scratch_.moe_sh_act, T * H_MOE);
     run_htr_k5_linear(moe.sh_w2, scratch_.moe_sh_act, out_bf16, T, false);
   }
+  sp_mark(sp_shw);
   if (fuse_comb_i8) {
     hrx_buffer_ref_t fc_refs[7] = {
         scratch_.vha_out.ref(), scratch_.topk_w.ref(), moe.latent_norm.ref(),
         moe.fc2_latent.su.ref(), scratch_.xt_f16.ref(), scratch_.xt_ascale.ref(), scratch_.xt_abias.ref()};
     ctx_->dispatch(mod_p16_iu8_, "moe_combine_topk_rmsnorm_fwht128_su_to_i8_k2048",
                    1, static_cast<uint32_t>(T), 1, fc_refs, 7);
+    sp_mark(sp_comb);
     run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, out_bf16, T, true, 0, 0, true, true);
+    sp_mark(sp_fc2);
   } else {
     run_htr_k5_linear(moe.fc2_latent, scratch_.moe_normed, out_bf16, T, true, 0, 0);
+    sp_mark(sp_fc2);
+  }
+  if (sp_on) {
+    double tot = sp_shl + sp_rt + sp_fc1 + sp_plan + sp_fwht + sp_w13 + sp_w2 + sp_shw + sp_comb + sp_fc2;
+    std::printf("[SUBPROF MOE-GPU L1 T=%d] tot=%.2fms (x42=%.0fms) | rt=%.2f fc1=%.2f plan=%.2f fwht=%.2f w13=%.2f w2=%.2f sh=%.2f comb=%.2f fc2=%.2f\n",
+                T, tot, tot*42.0, sp_rt, sp_fc1, sp_plan, sp_fwht, sp_w13, sp_w2, sp_shw, sp_comb, sp_fc2);
+    std::fflush(stdout);
   }
 }
 
@@ -1532,7 +1634,11 @@ void Ernie55Engine::run_hca_post_proj_w(const HcaAttnWeights& hca, const HrxBuff
       static const bool use_p15_vha = (!std::getenv("HTR_P15") || std::atoi(std::getenv("HTR_P15")) != 0);
       int32_t t_arg = T;
       hrx_buffer_ref_t vf_refs[4] = {hca.vha_m_bf16.ref(), attn_out_bf16.ref(), hca.woa_su.ref(), scratch_.vha_out.ref()};
-      if (has_p15a_ && use_p15_vha && T >= 16) {
+      static const bool use_vha_1t = (!std::getenv("HTR_VHA_1T") || std::atoi(std::getenv("HTR_VHA_1T")) != 0);
+      if (use_vha_1t && T <= 32) {
+        ctx_->dispatch(mod_vha_wmma_, "vha_mix_fwht128_su_8g_wmma_f16_1t", 4, static_cast<uint32_t>(T), 1,
+                       vf_refs, 4, &t_arg, 4);
+      } else if (has_p15a_ && use_p15_vha && T >= 16) {
         ctx_->dispatch(mod_p15a_, "vha_mix_fwht128_su_8g_wmma_f16_v2", 4, static_cast<uint32_t>((T + 15) / 16), 1,
                        vf_refs, 4, &t_arg, 4);
       } else {

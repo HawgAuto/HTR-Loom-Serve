@@ -193,6 +193,219 @@ kernel.def export("moe_plan_split64_gpu") @moe_plan_split64_gpu() {
   kernel.return
 }
 
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_moe_plan_split3_gpu(
+    %tid: reg<amdgpu.vgpr>,
+    %eids_base: reg<amdgpu.sgpr x2>,
+    %grp_e_base: reg<amdgpu.sgpr x2>,
+    %grp_off_base: reg<amdgpu.sgpr x2>,
+    %grp_cnt_base: reg<amdgpu.sgpr x2>,
+    %slots_base: reg<amdgpu.sgpr x2>,
+    %num_grp_base: reg<amdgpu.sgpr x2>,
+    %nslots: reg<amdgpu.sgpr>,
+    %max_tile: reg<amdgpu.sgpr>,
+    %split_thresh: reg<amdgpu.sgpr>,
+    %th_sm: reg<amdgpu.sgpr>,
+    %sm_base: reg<amdgpu.sgpr>,
+    %xs_base: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 4096} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %v_0 = v_mov_b32 0
+  %v_1 = v_mov_b32 1
+  %v_4 = v_mov_b32 4
+  %v_8 = v_mov_b32 8
+  %v_2048 = v_mov_b32 2048
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_2 = s_mov_b32 2
+  %s_512 = s_mov_b32 512
+  %s_m512 = s_mov_b32 4294966784
+  %tid_x4 = v_lshlrev_b32_src0_inline %tid, 2
+  %z_ad = v_add_u32 %lds_base, %tid_x4
+  ds_write_b32 %z_ad, %v_0
+  s_barrier
+  %n_full = s_and_b32 %nslots, %s_m512
+  low.br ^hloop(%s_0: reg<amdgpu.sgpr>)
+^hloop(%hb: reg<amdgpu.sgpr>):
+  %h_ok = s_cmp_lt_u32 %hb, %n_full
+  low.cond_br %h_ok, ^hbody, ^htail : reg<amdgpu.scc>
+^hbody:
+  %hb_v = v_mov_b32_copy %hb
+  %hs_v = v_add_u32 %hb_v, %tid
+  %hs_b = v_lshlrev_b32_src0_inline %hs_v, 2
+  %he_v = global_load_b32_saddr %hs_b, %eids_base
+  %he_b = v_lshlrev_b32_src0_inline %he_v, 2
+  %hca = v_add_u32 %lds_base, %he_b
+  %h_old = ds_add_rtn_u32 %hca, %v_1
+  %hb_n = s_add_u32 %hb, %s_512
+  low.br ^hloop(%hb_n: reg<amdgpu.sgpr>)
+^htail:
+  s_barrier
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %is_w0 = s_cmp_eq_i32 %w_s, %s_0
+  low.cond_br %is_w0, ^w0_run, ^after_w0 : reg<amdgpu.scc>
+^w0_run:
+  low.br ^htloop(%n_full: reg<amdgpu.sgpr>)
+^htloop(%hts: reg<amdgpu.sgpr>):
+  %ht_ok = s_cmp_lt_u32 %hts, %nslots
+  low.cond_br %ht_ok, ^htbody, ^hdone : reg<amdgpu.scc>
+^htbody:
+  %hts_b = s_lshl_b32 %hts, %s_2
+  %hts_v = v_mov_b32_copy %hts_b
+  %ht_ev = global_load_b32_saddr %hts_v, %eids_base
+  %ht_es = v_readfirstlane_b32 %ht_ev
+  %ht_eb = s_lshl_b32 %ht_es, %s_2
+  %ht_ebv = v_mov_b32_copy %ht_eb
+  %ht_ca = v_add_u32 %lds_base, %ht_ebv
+  %ht_cv = ds_read_b32 %ht_ca
+  %ht_cn = v_add_u32 %ht_cv, %v_1
+  ds_write_b32 %ht_ca, %ht_cn
+  %hts_n = s_add_u32 %hts, %s_1
+  low.br ^htloop(%hts_n: reg<amdgpu.sgpr>)
+^hdone:
+  low.br ^gloop(%s_0: reg<amdgpu.sgpr>, %s_0: reg<amdgpu.sgpr>, %s_0: reg<amdgpu.sgpr>, %s_0: reg<amdgpu.sgpr>, %s_0: reg<amdgpu.sgpr>)
+^gloop(%ge: reg<amdgpu.sgpr>, %gg_lg: reg<amdgpu.sgpr>, %gg_sm: reg<amdgpu.sgpr>, %gg_xs: reg<amdgpu.sgpr>, %goff: reg<amdgpu.sgpr>):
+  %gm = s_cmp_lt_u32 %ge, %s_512
+  low.cond_br %gm, ^gbody, ^gdone : reg<amdgpu.scc>
+^gbody:
+  %geb = s_lshl_b32 %ge, %s_2
+  %geb_v = v_mov_b32_copy %geb
+  %gca = v_add_u32 %lds_base, %geb_v
+  %gcv = ds_read_b32 %gca
+  %gcs = v_readfirstlane_b32 %gcv
+  %has_e = s_cmp_gt_u32 %gcs, %s_0
+  low.cond_br %has_e, ^gemit, ^gnext : reg<amdgpu.scc>
+^gemit:
+  %goa = v_add_u32 %gca, %v_2048
+  %goff_v = v_mov_b32_copy %goff
+  ds_write_b32 %goa, %goff_v
+  low.br ^cloop(%gcs: reg<amdgpu.sgpr>, %gg_lg: reg<amdgpu.sgpr>, %gg_sm: reg<amdgpu.sgpr>, %gg_xs: reg<amdgpu.sgpr>, %goff: reg<amdgpu.sgpr>)
+^cloop(%rem: reg<amdgpu.sgpr>, %cg_lg: reg<amdgpu.sgpr>, %cg_sm: reg<amdgpu.sgpr>, %cg_xs: reg<amdgpu.sgpr>, %coff: reg<amdgpu.sgpr>):
+  %cm = s_cmp_gt_u32 %rem, %s_0
+  low.cond_br %cm, ^cbody, ^cdone : reg<amdgpu.scc>
+^cbody:
+  %ch = s_min_u32 %rem, %max_tile
+  %is_sm = s_cmp_le_u32 %ch, %split_thresh
+  low.cond_br %is_sm, ^c_chk_xs, ^c_large : reg<amdgpu.scc>
+^c_chk_xs:
+  %is_xs = s_cmp_le_u32 %ch, %th_sm
+  low.cond_br %is_xs, ^c_xs, ^c_small : reg<amdgpu.scc>
+^c_large:
+  %cl_b = s_lshl_b32 %cg_lg, %s_2
+  %cl_v = v_mov_b32_copy %cl_b
+  %gel_v = v_mov_b32_copy %ge
+  %col_v = v_mov_b32_copy %coff
+  %chl_v = v_mov_b32_copy %ch
+  global_store_b32_saddr %cl_v, %gel_v, %grp_e_base
+  global_store_b32_saddr %cl_v, %col_v, %grp_off_base
+  global_store_b32_saddr %cl_v, %chl_v, %grp_cnt_base
+  %cg_lg_n = s_add_u32 %cg_lg, %s_1
+  low.br ^c_step(%cg_lg_n: reg<amdgpu.sgpr>, %cg_sm: reg<amdgpu.sgpr>, %cg_xs: reg<amdgpu.sgpr>)
+^c_small:
+  %cs_idx = s_add_u32 %sm_base, %cg_sm
+  %cs_b = s_lshl_b32 %cs_idx, %s_2
+  %cs_v = v_mov_b32_copy %cs_b
+  %ges_v = v_mov_b32_copy %ge
+  %cos_v = v_mov_b32_copy %coff
+  %chs_v = v_mov_b32_copy %ch
+  global_store_b32_saddr %cs_v, %ges_v, %grp_e_base
+  global_store_b32_saddr %cs_v, %cos_v, %grp_off_base
+  global_store_b32_saddr %cs_v, %chs_v, %grp_cnt_base
+  %cg_sm_n = s_add_u32 %cg_sm, %s_1
+  low.br ^c_step(%cg_lg: reg<amdgpu.sgpr>, %cg_sm_n: reg<amdgpu.sgpr>, %cg_xs: reg<amdgpu.sgpr>)
+^c_xs:
+  %cx_idx = s_add_u32 %xs_base, %cg_xs
+  %cx_b = s_lshl_b32 %cx_idx, %s_2
+  %cx_v = v_mov_b32_copy %cx_b
+  %gex_v = v_mov_b32_copy %ge
+  %cox_v = v_mov_b32_copy %coff
+  %chx_v = v_mov_b32_copy %ch
+  global_store_b32_saddr %cx_v, %gex_v, %grp_e_base
+  global_store_b32_saddr %cx_v, %cox_v, %grp_off_base
+  global_store_b32_saddr %cx_v, %chx_v, %grp_cnt_base
+  %cg_xs_n = s_add_u32 %cg_xs, %s_1
+  low.br ^c_step(%cg_lg: reg<amdgpu.sgpr>, %cg_sm: reg<amdgpu.sgpr>, %cg_xs_n: reg<amdgpu.sgpr>)
+^c_step(%cg_lg_u: reg<amdgpu.sgpr>, %cg_sm_u: reg<amdgpu.sgpr>, %cg_xs_u: reg<amdgpu.sgpr>):
+  %rem_n = s_sub_u32 %rem, %ch
+  %coff_n = s_add_u32 %coff, %ch
+  low.br ^cloop(%rem_n: reg<amdgpu.sgpr>, %cg_lg_u: reg<amdgpu.sgpr>, %cg_sm_u: reg<amdgpu.sgpr>, %cg_xs_u: reg<amdgpu.sgpr>, %coff_n: reg<amdgpu.sgpr>)
+^cdone:
+  %ge_n1 = s_add_u32 %ge, %s_1
+  low.br ^gloop(%ge_n1: reg<amdgpu.sgpr>, %cg_lg: reg<amdgpu.sgpr>, %cg_sm: reg<amdgpu.sgpr>, %cg_xs: reg<amdgpu.sgpr>, %coff: reg<amdgpu.sgpr>)
+^gnext:
+  %ge_n0 = s_add_u32 %ge, %s_1
+  low.br ^gloop(%ge_n0: reg<amdgpu.sgpr>, %gg_lg: reg<amdgpu.sgpr>, %gg_sm: reg<amdgpu.sgpr>, %gg_xs: reg<amdgpu.sgpr>, %goff: reg<amdgpu.sgpr>)
+^gdone:
+  %gl_v = v_mov_b32_copy %gg_lg
+  %gs_v = v_mov_b32_copy %gg_sm
+  %gx_v = v_mov_b32_copy %gg_xs
+  global_store_b32_saddr %v_0, %gl_v, %num_grp_base
+  global_store_b32_saddr %v_4, %gs_v, %num_grp_base
+  global_store_b32_saddr %v_8, %gx_v, %num_grp_base
+  low.br ^after_w0
+^after_w0:
+  s_barrier
+  %lds_off = v_add_u32 %lds_base, %v_2048
+  low.br ^sloop(%s_0: reg<amdgpu.sgpr>)
+^sloop(%sb: reg<amdgpu.sgpr>):
+  %s_ok = s_cmp_lt_u32 %sb, %n_full
+  low.cond_br %s_ok, ^sbody, ^stail : reg<amdgpu.scc>
+^sbody:
+  %sb_v = v_mov_b32_copy %sb
+  %ss_v = v_add_u32 %sb_v, %tid
+  %ss_b = v_lshlrev_b32_src0_inline %ss_v, 2
+  %se_v = global_load_b32_saddr %ss_b, %eids_base
+  %se_b = v_lshlrev_b32_src0_inline %se_v, 2
+  %soa = v_add_u32 %lds_off, %se_b
+  %pos_v = ds_add_rtn_u32 %soa, %v_1
+  %pos_b = v_lshlrev_b32_src0_inline %pos_v, 2
+  global_store_b32_saddr %pos_b, %ss_v, %slots_base
+  %sb_n = s_add_u32 %sb, %s_512
+  low.br ^sloop(%sb_n: reg<amdgpu.sgpr>)
+^stail:
+  s_barrier
+  low.cond_br %is_w0, ^st_w0, ^done : reg<amdgpu.scc>
+^st_w0:
+  low.br ^stloop(%n_full: reg<amdgpu.sgpr>)
+^stloop(%sts: reg<amdgpu.sgpr>):
+  %st_ok = s_cmp_lt_u32 %sts, %nslots
+  low.cond_br %st_ok, ^stbody, ^done : reg<amdgpu.scc>
+^stbody:
+  %sts_b = s_lshl_b32 %sts, %s_2
+  %sts_v = v_mov_b32_copy %sts_b
+  %st_ev = global_load_b32_saddr %sts_v, %eids_base
+  %st_es = v_readfirstlane_b32 %st_ev
+  %st_eb = s_lshl_b32 %st_es, %s_2
+  %st_ebv = v_mov_b32_copy %st_eb
+  %st_oa = v_add_u32 %lds_off, %st_ebv
+  %st_pv = ds_read_b32 %st_oa
+  %st_ps = v_readfirstlane_b32 %st_pv
+  %st_pn = v_add_u32 %st_pv, %v_1
+  ds_write_b32 %st_oa, %st_pn
+  %st_pb = s_lshl_b32 %st_ps, %s_2
+  %st_pbv = v_mov_b32_copy %st_pb
+  %sts_val = v_mov_b32_copy %sts
+  global_store_b32_saddr %st_pbv, %sts_val, %slots_base
+  %sts_n = s_add_u32 %sts, %s_1
+  low.br ^stloop(%sts_n: reg<amdgpu.sgpr>)
+^done:
+  return
+}
+
+kernel.def export("moe_plan_split3_gpu") @moe_plan_split3_gpu() {
+  %one = index.constant 1 : index
+  %wg = index.constant 512 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%eids: buffer, %grp_e: buffer, %grp_off: buffer, %grp_cnt: buffer, %slots: buffer, %num_grp: buffer, %nslots: i32, %max_tile: i32, %split_thresh: i32, %th_sm: i32, %sm_base: i32, %xs_base: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %t32 = index.cast %tid : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_moe_plan_split3_gpu(%tv, %eids, %grp_e, %grp_off, %grp_cnt, %slots, %num_grp, %nslots, %max_tile, %split_thresh, %th_sm, %sm_base, %xs_base)
+      : (vector<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32)
+  kernel.return
+}
+
+
 
 low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_k3_moe_prefill_w1w3_situ_fwht_t32_gpu_w32soa4_bf16(
     %tid: reg<amdgpu.vgpr>,

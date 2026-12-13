@@ -54,7 +54,8 @@ struct Ernie55Scratchpad {
   HrxBuffer xt_f16;        // [T, 16384] f16 (shared FWHT-128 prologue buffer, slot 0)
   HrxBuffer xt_ascale;     // [T] f32 (Bundle P16 per-row INT8 scale = 4.0 * amax / 127)
   HrxBuffer xt_abias;      // [T] f32 (Bundle P16 per-row INT8 bias  = -127.5 * sum_s8)
-  HrxBuffer xt_f16_dec[3]; // [64, 16384] f16 x 3 (slots 1..3 for parallel DAG branches!)
+  HrxBuffer xt_f16_dec[3];
+  HrxBuffer k5_sk_part[4];  // 4x 1 MiB Split-K FP32 partials (zero DAG alias!) // [64, 16384] f16 x 3 (slots 1..3 for parallel DAG branches!)
   // Attention scratch
   HrxBuffer q_c;           // [T, 1024] bf16
   HrxBuffer q_full;        // [T, 32768] bf16
@@ -341,6 +342,7 @@ class Ernie55Engine {
 
   HrxModule mod_mhc_prod_;
   HrxModule mod_k5_prod_;
+  HrxModule mod_k5_splitk_;
   HrxModule mod_moe_prod_;
   HrxModule mod_hca_prod_;
   HrxModule mod_dsa_prod_;
@@ -373,6 +375,7 @@ class Ernie55Engine {
   HrxModule mod_p35_idx_;
   bool has_mhc_prod_ = false;
   bool has_k5_prod_ = false;
+  bool has_k5_splitk_ = false;
   bool has_moe_prod_ = false;
   bool has_hca_prod_ = false;
   bool has_dsa_prod_ = false;

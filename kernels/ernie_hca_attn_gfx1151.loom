@@ -467,7 +467,7 @@ low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_hca_d
   %sw_sw = v_lshrrev_b32_src0_inline %sub8, 2
   %sw_swx4 = v_lshlrev_b32_src0_inline %sw_sw, 2
   %sw_sc_ad = v_add_u32 %sw_tptr, %sw_swx4
-  %sw_sc_u32 = global_load_b32_saddr %sw_sc_ad, %swa_base {offset = 576}
+  %sw_sc_u32 = global_load_b32_saddr %sw_sc_ad, %swa_base {offset = 576, slc = 1, dlc = 1}
   %sw_sb = v_and_b32_src0_inline %sub8, 3
   %sw_ssh = v_lshlrev_b32_src0_inline %sw_sb, 3
   %sw_sc_r = v_lshrrev_b32 %sw_ssh, %sw_sc_u32
@@ -478,14 +478,14 @@ low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_hca_d
   %sw_is255 = v_cmp_eq_i32 %sw_sc_b, %sw_c255
   %sw_sc_f0 = v_cndmask_b32 %sw_sc_nrm, %sw_c0, %sw_is255
   %sw_sc_f = v_cndmask_b32 %sw_c0, %sw_sc_f0, %svld_kr
-  %sw_r0 = global_load_b128_saddr %sw_ad0, %swa_base
-  %sw_r4 = global_load_b128_saddr %sw_ad1, %swa_base
-  %sw_r1 = global_load_b128_saddr %sw_ad0, %swa_base {offset = 16}
-  %sw_r5 = global_load_b128_saddr %sw_ad1, %swa_base {offset = 16}
-  %sw_r2 = global_load_b128_saddr %sw_ad0, %swa_base {offset = 32}
-  %sw_r6 = global_load_b128_saddr %sw_ad1, %swa_base {offset = 32}
-  %sw_r3 = global_load_b128_saddr %sw_ad0, %swa_base {offset = 48}
-  %sw_r7 = global_load_b128_saddr %sw_ad1, %swa_base {offset = 48}
+  %sw_r0 = global_load_b128_saddr %sw_ad0, %swa_base {slc = 1, dlc = 1}
+  %sw_r4 = global_load_b128_saddr %sw_ad1, %swa_base {slc = 1, dlc = 1}
+  %sw_r1 = global_load_b128_saddr %sw_ad0, %swa_base {offset = 16, slc = 1, dlc = 1}
+  %sw_r5 = global_load_b128_saddr %sw_ad1, %swa_base {offset = 16, slc = 1, dlc = 1}
+  %sw_r2 = global_load_b128_saddr %sw_ad0, %swa_base {offset = 32, slc = 1, dlc = 1}
+  %sw_r6 = global_load_b128_saddr %sw_ad1, %swa_base {offset = 32, slc = 1, dlc = 1}
+  %sw_r3 = global_load_b128_saddr %sw_ad0, %swa_base {offset = 48, slc = 1, dlc = 1}
+  %sw_r7 = global_load_b128_saddr %sw_ad1, %swa_base {offset = 48, slc = 1, dlc = 1}
   %sw_c255_m = v_mov_b32 255
   %sw_w0_0 = slice %sw_r0[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
   %sw_c0_w0_b0_u = v_and_b32 %sw_w0_0, %fl_c127
@@ -2524,7 +2524,7 @@ low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_hca_d
   %cp_sw = v_lshrrev_b32_src0_inline %sub8, 2
   %cp_swx4 = v_lshlrev_b32_src0_inline %cp_sw, 2
   %cp_sc_ad = v_add_u32 %cp_tptr, %cp_swx4
-  %cp_sc_u32 = global_load_b32_saddr %cp_sc_ad, %comp_base {offset = 576}
+  %cp_sc_u32 = global_load_b32_saddr %cp_sc_ad, %comp_base {offset = 576, slc = 1, dlc = 1}
   %cp_sb = v_and_b32_src0_inline %sub8, 3
   %cp_ssh = v_lshlrev_b32_src0_inline %cp_sb, 3
   %cp_sc_r = v_lshrrev_b32 %cp_ssh, %cp_sc_u32
@@ -2535,14 +2535,14 @@ low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_hca_d
   %cp_is255 = v_cmp_eq_i32 %cp_sc_b, %cp_c255
   %cp_sc_f0 = v_cndmask_b32 %cp_sc_nrm, %cp_c0, %cp_is255
   %cp_sc_f = v_cndmask_b32 %cp_c0, %cp_sc_f0, %cvld_kr
-  %cp_r0 = global_load_b128_saddr %cp_ad0, %comp_base
-  %cp_r4 = global_load_b128_saddr %cp_ad1, %comp_base
-  %cp_r1 = global_load_b128_saddr %cp_ad0, %comp_base {offset = 16}
-  %cp_r5 = global_load_b128_saddr %cp_ad1, %comp_base {offset = 16}
-  %cp_r2 = global_load_b128_saddr %cp_ad0, %comp_base {offset = 32}
-  %cp_r6 = global_load_b128_saddr %cp_ad1, %comp_base {offset = 32}
-  %cp_r3 = global_load_b128_saddr %cp_ad0, %comp_base {offset = 48}
-  %cp_r7 = global_load_b128_saddr %cp_ad1, %comp_base {offset = 48}
+  %cp_r0 = global_load_b128_saddr %cp_ad0, %comp_base {slc = 1, dlc = 1}
+  %cp_r4 = global_load_b128_saddr %cp_ad1, %comp_base {slc = 1, dlc = 1}
+  %cp_r1 = global_load_b128_saddr %cp_ad0, %comp_base {offset = 16, slc = 1, dlc = 1}
+  %cp_r5 = global_load_b128_saddr %cp_ad1, %comp_base {offset = 16, slc = 1, dlc = 1}
+  %cp_r2 = global_load_b128_saddr %cp_ad0, %comp_base {offset = 32, slc = 1, dlc = 1}
+  %cp_r6 = global_load_b128_saddr %cp_ad1, %comp_base {offset = 32, slc = 1, dlc = 1}
+  %cp_r3 = global_load_b128_saddr %cp_ad0, %comp_base {offset = 48, slc = 1, dlc = 1}
+  %cp_r7 = global_load_b128_saddr %cp_ad1, %comp_base {offset = 48, slc = 1, dlc = 1}
   %cp_c255_m = v_mov_b32 255
   %cp_w0_0 = slice %cp_r0[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
   %cp_c0_w0_b0_u = v_and_b32 %cp_w0_0, %fl_c127
