@@ -2122,7 +2122,7 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
                            T >= 512 && cfg_.repack_b128 && has_vha_wmma_ && !force_decode_path &&
                            !ctx_->capturing_graph());
   const bool fb_do_comp = (use_fb_hca && hca_idx >= 0 && has_c128_idx_ && !defer_c128);
-  if (use_fb_hca && fullbox_attn_->is_lite()) {
+  if (use_fb_hca && fullbox_attn_->is_lite() && !fullbox_attn_->has_qup()) {
     // Lite Full-Box: NPU runs comp behind GPU q_down+kv_proj+q_up(P16), then NPU runs o_gate behind hca_prefill+P18 woa_8g!
     if (fb_do_comp) fullbox_attn_->launch_hca_comp(fullbox_layer, x_bf16, T);
     h_mark(h_cmp_l);
@@ -2515,7 +2515,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   run_htr_k5_linear(dsa.q_a, x_bf16, scratch_.q_c, T, false, 0, 0);
   run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T, 1024);
   d_mark(d_qa);
-  if (use_fb_dsa && fullbox_attn_->is_lite()) {
+  if (use_fb_dsa && fullbox_attn_->is_lite() && !fullbox_attn_->has_qup()) {
     fullbox_attn_->launch_dsa_ogate_lite(layer_idx, scratch_.q_c, T);
     run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false, 0, 0);
   } else if (use_fb_dsa) {

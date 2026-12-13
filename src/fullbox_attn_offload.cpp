@@ -92,6 +92,9 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
                               bool lite_mode) {
   if (!ctx.has_npu()) return false;
   lite_mode_ = lite_mode;
+  const bool want_lite_qup = (lite_mode && std::getenv("HTR_FULLBOX_ATTN_LITE_QUP") &&
+                              std::atoi(std::getenv("HTR_FULLBOX_ATTN_LITE_QUP")) != 0);
+  has_qup_ = (!lite_mode || want_lite_qup);
   std::string p_gpu   = kernel_dir + "/ernie_ops_fullbox_attn.hsaco";
   std::string p_8192  = kernel_dir + "/i8_pf512_128_8192x1024.xdna";
   std::string p_16384 = kernel_dir + "/i8_pf512_128_16384x1024.xdna";
@@ -100,7 +103,8 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
   std::string p_wob   = kernel_dir + "/i8_pf512_128_4096x8192.xdna";
   if (!std::filesystem::exists(p_gpu) || !std::filesystem::exists(p_8192) ||
       !std::filesystem::exists(p_16384) || !std::filesystem::exists(p_1024) ||
-      (!lite_mode && (!std::filesystem::exists(p_32768) || !std::filesystem::exists(p_wob)))) {
+      (has_qup_ && !std::filesystem::exists(p_32768)) ||
+      (!lite_mode && !std::filesystem::exists(p_wob))) {
     std::printf("[FullBox AttnOffload] Missing Phase 2A kernels in %s\n", kernel_dir.c_str());
     return false;
   }
@@ -111,10 +115,8 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
   mod_8192x1024_  = ctx.load_xdna(p_8192);
   mod_16384x1024_ = ctx.load_xdna(p_16384);
   mod_1024x4096_  = ctx.load_xdna(p_1024);
-  if (!lite_mode) {
-    mod_32768x1024_ = ctx.load_xdna(p_32768);
-    mod_4096x8192_  = ctx.load_xdna(p_wob);
-  }
+  if (has_qup_) mod_32768x1024_ = ctx.load_xdna(p_32768);
+  if (!lite_mode) mod_4096x8192_ = ctx.load_xdna(p_wob);
 
   layers_.assign(static_cast<size_t>(num_layers), LayerMeta{});
   size_t total_w_bytes = 0;
@@ -127,7 +129,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
       lm.is_dsa = true;
       lm.ogate_off = total_w_bytes;     total_w_bytes += 16384ULL * 1024ULL;
       lm.ogate_sc_off = total_sc_bytes; total_sc_bytes += 16384ULL * 4ULL;
-      if (!lite_mode) {
+      if (has_qup_) {
         lm.qup_off    = total_w_bytes;  total_w_bytes += 16384ULL * 1024ULL;
         lm.qup_sc_off = total_sc_bytes; total_sc_bytes += 16384ULL * 4ULL;
       }
@@ -138,13 +140,15 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
       lm.ogate_off    = total_w_bytes;  total_w_bytes += 8192ULL * 1024ULL;
       lm.comp_sc_off  = total_sc_bytes; total_sc_bytes += 1024ULL * 4ULL;
       lm.ogate_sc_off = total_sc_bytes; total_sc_bytes += 8192ULL * 4ULL;
+      if (has_qup_) {
+        lm.qup_off    = total_w_bytes;  total_w_bytes += 32768ULL * 1024ULL;
+        lm.qup_sc_off = total_sc_bytes; total_sc_bytes += 32768ULL * 4ULL;
+      }
       if (!lite_mode) {
-        lm.qup_off = total_w_bytes;     total_w_bytes += 32768ULL * 1024ULL;
         for (int gi = 0; gi < 3; ++gi) {
           lm.woa_off[gi] = total_w_bytes; total_w_bytes += 1024ULL * 4096ULL;
         }
         lm.wob_off = total_w_bytes;     total_w_bytes += 4096ULL * 8192ULL;
-        lm.qup_sc_off = total_sc_bytes; total_sc_bytes += 32768ULL * 4ULL;
         for (int gi = 0; gi < 3; ++gi) {
           lm.woa_sc_off[gi] = total_sc_bytes; total_sc_bytes += 1024ULL * 4ULL;
         }
@@ -163,7 +167,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
   HrxBuffer d_I4096 = ctx.alloc_buffer(4096ULL * 4096ULL * 2ULL, true, false);
   HrxBuffer d_I8192_half = lite_mode ? HrxBuffer{} : ctx.alloc_buffer(4096ULL * 8192ULL * 2ULL, true, false);
   HrxBuffer d_Iwoa_f16   = lite_mode ? HrxBuffer{} : ctx.alloc_buffer(512ULL * 8ULL * 4096ULL * 2ULL, true, false);
-  HrxBuffer d_tmp_out    = ctx.alloc_buffer(lite_mode ? (1024ULL * 16384ULL * 2ULL) : (1024ULL * 32768ULL * 2ULL), true, false);
+  HrxBuffer d_tmp_out    = ctx.alloc_buffer(has_qup_ ? (1024ULL * 32768ULL * 2ULL) : (1024ULL * 16384ULL * 2ULL), true, false);
   {
     std::vector<uint16_t> eye1(1024ULL * 1024ULL, 0);
     for (int i = 0; i < 1024; ++i) eye1[size_t(i) * 1024ULL + i] = 0x3F80U;
@@ -174,7 +178,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
     ctx.copy_h2d(eye4.data(), d_I4096, 0, eye4.size() * 2ULL);
   }
 
-  std::vector<uint16_t> h_bf16(lite_mode ? (1024ULL * 16384ULL) : (4096ULL * 8192ULL));
+  std::vector<uint16_t> h_bf16(has_qup_ ? (4096ULL * 8192ULL) : (1024ULL * 16384ULL));
   std::vector<uint16_t> h_woa_g[3];
   std::vector<uint16_t> h_iwoa_chunk;
   std::vector<uint16_t> h_eye8;
@@ -185,7 +189,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
     h_eye8.resize(4096ULL * 8192ULL);
     h_wob_full.resize(8192ULL * 4096ULL);
   }
-  std::vector<int8_t> h_pack(lite_mode ? (16384ULL * 1024ULL) : (32768ULL * 1024ULL));
+  std::vector<int8_t> h_pack(has_qup_ ? (32768ULL * 1024ULL) : (16384ULL * 1024ULL));
 
   for (int l = 0; l < num_layers; ++l) {
     const auto& lm = layers_[l];
@@ -198,7 +202,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
                           h_sc_all.data() + lm.ogate_sc_off / 4ULL);
       ctx.copy_h2d(h_pack.data(), w_slab_, lm.ogate_off, 16384ULL * 1024ULL);
 
-      if (!lite_mode) {
+      if (has_qup_) {
         // DSA q_b: 1024 -> 16384
         eval_fn(l, 11, d_I1024, d_tmp_out, 1024);
         ctx.sync();
@@ -230,7 +234,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
                           h_sc_all.data() + lm.ogate_sc_off / 4ULL);
       ctx.copy_h2d(h_pack.data(), w_slab_, lm.ogate_off, 8192ULL * 1024ULL);
 
-      if (lite_mode) continue;
+      if (!has_qup_) continue;
       // 3) HCA q_up (1024->32768)
       eval_fn(l, 3, d_I1024, d_tmp_out, 1024);
       ctx.sync();
@@ -238,6 +242,7 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
       quant_pack_k128_vsw(h_bf16.data(), 1024, 32768, 32768, 0, h_pack.data(),
                           h_sc_all.data() + lm.qup_sc_off / 4ULL);
       ctx.copy_h2d(h_pack.data(), w_slab_, lm.qup_off, 32768ULL * 1024ULL);
+      if (lite_mode) continue;
 
       // 4) HCA wo_a groups 5, 6, 7 in rotated FP16 vha_out basis! (8 chunks of 512 rows of I_4096)
       for (int kc = 0; kc < 8; ++kc) {
@@ -295,19 +300,21 @@ bool FullBoxAttnOffload::init(const HrxContext& ctx, const std::string& kernel_d
   d_xsc_4096_    = ctx.alloc_shared_buffer((lite_mode ? 1ULL : 3ULL) * size_t(max_T_pad_) * 4ULL);
   d_y_comp_      = ctx.alloc_shared_buffer(max_mblks * 1048576ULL);
   d_y_ogate_     = ctx.alloc_shared_buffer(max_mblks * 16777216ULL);
+  if (has_qup_) {
+    d_y_qup_     = ctx.alloc_shared_buffer(4ULL * 33554432ULL);  // up to T_npu=2048 x 32768
+  }
   if (!lite_mode) {
     d_lhs_8192_  = ctx.alloc_shared_buffer(4ULL * 33554432ULL);  // up to T_npu=2048
     d_xsc_8192_  = ctx.alloc_shared_buffer(2048ULL * 4ULL);
-    d_y_qup_     = ctx.alloc_shared_buffer(4ULL * 33554432ULL);  // up to T_npu=2048 x 32768
     d_y_woa_     = ctx.alloc_shared_buffer(std::max(3ULL * max_mblks * 1048576ULL, 4ULL * 4194304ULL));
   }
 
   ready_ = true;
   double init_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("[FullBox AttnOffload] Phase 2A %s READY: %d HCA + %d DSA (%.2f GiB INT8 + %s UMA) in %.2f s\n",
-              lite_mode ? "LITE (comp+ogate)" : "FULL",
+              lite_mode ? (has_qup_ ? "LITE+ (comp+ogate+qup/qb)" : "LITE (comp+ogate)") : "FULL",
               n_hca, n_dsa, double(total_w_bytes) / (1024.0 * 1024.0 * 1024.0),
-              lite_mode ? "156 MiB" : "460 MiB", init_s);
+              lite_mode ? (has_qup_ ? "284 MiB" : "156 MiB") : "460 MiB", init_s);
   return true;
 }
 

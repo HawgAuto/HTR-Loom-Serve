@@ -39,6 +39,7 @@ class FullBoxAttnOffload {
 
   bool ready() const { return ready_; }
   bool is_lite() const { return lite_mode_; }
+  bool has_qup() const { return has_qup_; }
   bool has_hca(int layer_idx) const {
     return ready_ && layer_idx >= 0 && layer_idx < static_cast<int>(layers_.size()) &&
            layers_[layer_idx].is_hca;
@@ -124,6 +125,7 @@ class FullBoxAttnOffload {
   std::vector<LayerMeta> layers_;
   int max_T_pad_ = 0;
   bool lite_mode_ = false;
+  bool has_qup_ = false;
   bool ready_ = false;
 };
 
