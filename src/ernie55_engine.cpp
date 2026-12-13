@@ -172,6 +172,7 @@ bool Ernie55Engine::init() {
   has_bf16_mt_    = try_load_module("ernie_ops_bf16_mt.hsaco", mod_bf16_mt_);
   has_moe_dedup_  = try_load_module("ernie_ops_moe_dedup.hsaco", mod_moe_dedup_);
   has_moe_dedup8_ = try_load_module("ernie_ops_moe_dedup8.hsaco", mod_moe_dedup8_);
+  has_moe_dedup16_ = try_load_module("ernie_ops_moe_dedup16.hsaco", mod_moe_dedup16_);
   has_c128_idx_   = try_load_module("ernie_ops_c128_indexer.hsaco", mod_c128_idx_);
   has_bf16_wmma_  = try_load_module("ernie_ops_bf16_wmma.hsaco", mod_bf16_wmma_);
   has_vha_wmma_    = try_load_module("ernie_ops_vha_wmma.hsaco", mod_vha_wmma_);
@@ -1373,10 +1374,75 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
           scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(),
           scratch_.moe_num_grp.ref()};
       static const bool use_dedup8_env = (!std::getenv("HTR_MOE_DEDUP8") || std::atoi(std::getenv("HTR_MOE_DEDUP8")) != 0);
+      static const bool use_dedup16_env = (!std::getenv("HTR_MOE_DEDUP16") || std::atoi(std::getenv("HTR_MOE_DEDUP16")) != 0);
       static const bool use_p9_dedup = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
       const uint32_t max_g = static_cast<uint32_t>(T * TOPK);
-      const bool use_dedup8 = (has_moe_dedup8_ && use_dedup8_env && use_p9_dedup && moe.expert_K == 3 && T >= 8);
-      if (use_dedup8) {
+      const bool use_dedup16 = (has_moe_dedup16_ && has_moe_dedup8_ && use_dedup16_env && use_dedup8_env && use_p9_dedup && moe.expert_K == 3 && T >= 16);
+      const bool use_dedup8 = (!use_dedup16 && has_moe_dedup8_ && use_dedup8_env && use_p9_dedup && moe.expert_K == 3 && T >= 8);
+      if (use_dedup16) {
+        const int32_t sm_base = T * TOPK;
+        const size_t sm_boff1 = static_cast<size_t>(sm_base) * 4ULL;
+        const size_t sm_boff2 = static_cast<size_t>(sm_base) * 8ULL;
+        const uint32_t max_g8  = static_cast<uint32_t>((T * TOPK) / 5 + 1);
+        const uint32_t max_g16 = static_cast<uint32_t>((T * TOPK) / 9 + 1);
+        struct { int32_t T_d, topk, sm; } p4816{T, TOPK, sm_base};
+        ctx_->dispatch(mod_moe_dedup16_, "moe_plan_split4816_gpu", 1, 1, 1, prefs, 7, &p4816, sizeof(p4816));
+        struct { int32_t M, N, ips; } da0{H_MOE, H_MOE, 0};
+        hrx_buffer_ref_t d_w13_4[15] = {
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            scratch_.moe_lat.ref(), moe.w1_su.ref(),
+            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+            scratch_.attn_out.ref()};
+        hrx_buffer_ref_t d_w13_8[15] = {
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            scratch_.moe_lat.ref(), moe.w1_su.ref(),
+            scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
+            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+            scratch_.attn_out.ref()};
+        hrx_buffer_ref_t d_w13_16[15] = {
+            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+            scratch_.moe_lat.ref(), moe.w1_su.ref(),
+            scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
+            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
+            scratch_.attn_out.ref()};
+        if (use_dag) ctx_->graph_fork_begin();
+        ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                       H_MOE / 128, max_g, 1, d_w13_4, 15, &da0, sizeof(da0));
+        if (use_dag) ctx_->graph_fork_branch();
+        ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w1w3_situ_w32soa4_bf16",
+                       H_MOE / 128, max_g8, 1, d_w13_8, 15, &da0, sizeof(da0));
+        if (use_dag) ctx_->graph_fork_branch();
+        ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w1w3_situ_w32soa4_bf16",
+                       H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
+        if (use_dag) ctx_->graph_fork_join();
+        struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
+        hrx_buffer_ref_t d_w2_4[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                       scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                       scratch_.vha_out.ref()};
+        hrx_buffer_ref_t d_w2_8[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                       scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
+                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+                                       scratch_.vha_out.ref()};
+        hrx_buffer_ref_t d_w2_16[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                        scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
+                                        scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
+                                        scratch_.vha_out.ref()};
+        if (use_dag) ctx_->graph_fork_begin();
+        ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
+                       H_MOE / 128, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
+        if (use_dag) ctx_->graph_fork_branch();
+        ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
+                       H_MOE / 128, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
+        if (use_dag) ctx_->graph_fork_branch();
+        ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
+                       H_MOE / 128, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+        if (use_dag) ctx_->graph_fork_join();
+      } else if (use_dedup8) {
         const int32_t sm_base = T * TOPK;
         const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
         const uint32_t max_g8 = static_cast<uint32_t>((T * TOPK) / 5 + 1);
