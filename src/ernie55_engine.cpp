@@ -707,8 +707,10 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     // Queue 1: fc1_latent (K=5) runs concurrently!
     run_htr_k5_linear(moe.fc1_latent, x_bf16, scratch_.moe_lat, T, false, 0, 0);
     ctx_->q2_to_gpu_handoff();
+    if (use_fullbox_sh) fullbox_sh_->enqueue_situ_and_w2(fullbox_layer, T);
     plan_done_on_q2 = true;
   } else {
+    if (use_fullbox_sh) fullbox_sh_->enqueue_situ_and_w2(fullbox_layer, T);
     if (use_dag) ctx_->graph_fork_begin();
     sp_mark(sp_shl);
     run_router_w(moe, x_bf16, T);

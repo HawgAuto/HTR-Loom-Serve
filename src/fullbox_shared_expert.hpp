@@ -30,6 +30,7 @@ class FullBoxSharedExpert {
   bool ready() const { return ready_; }
 
   void launch_async(int layer_idx, const HrxBuffer& x_bf16, int T);
+  void enqueue_situ_and_w2(int layer_idx, int T);
   void wait_npu_done();
   void wait_and_add(int layer_idx, const HrxBuffer& out_bf16, int T);
 
@@ -52,6 +53,7 @@ class FullBoxSharedExpert {
     bool active = false;
     size_t w13_off = 0;
     size_t w2_off = 0;
+    size_t w13_sc_off = 0;
     size_t w2_sc_off = 0;
     std::vector<float> w1_sc;
     std::vector<float> w3_sc;
@@ -68,6 +70,7 @@ class FullBoxSharedExpert {
   HrxModule mod_w2_;
 
   HrxBuffer w_slab_;
+  HrxBuffer d_w13_sc_;
   HrxBuffer d_w2_sc_;
   HrxBuffer d_lhs_4096_;
   HrxBuffer d_x_sc_;
@@ -79,6 +82,10 @@ class FullBoxSharedExpert {
   std::vector<LayerMeta> layers_;
   int max_T_pad_ = 0;
   bool ready_ = false;
+  bool use_gpu_situ_ = false;
+  bool gpu_situ_enqueued_ = false;
+  int gpu_situ_layer_ = -1;
+  int gpu_situ_T_ = 0;
 
   static constexpr int CPU_POOL_N = 16;
   std::vector<std::thread> cpu_pool_;

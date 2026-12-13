@@ -576,6 +576,22 @@ void HrxContext::q2_to_gpu_handoff() const {
   HRX_CHECK(hrx_stream_wait_on(stream_, pos));
 }
 
+void HrxContext::npu_to_q2_handoff() const {
+  if (!npu_stream_ || !stream2_) return;
+  HRX_CHECK(hrx_stream_flush(npu_stream_));
+  hrx_timeline_point_t pos{};
+  HRX_CHECK(hrx_stream_get_timeline_position(npu_stream_, &pos));
+  HRX_CHECK(hrx_stream_wait_on(stream2_, pos));
+}
+
+void HrxContext::q2_to_npu_handoff() const {
+  if (!npu_stream_ || !stream2_) return;
+  HRX_CHECK(hrx_stream_flush(stream2_));
+  hrx_timeline_point_t pos{};
+  HRX_CHECK(hrx_stream_get_timeline_position(stream2_, &pos));
+  HRX_CHECK(hrx_stream_wait_on(npu_stream_, pos));
+}
+
 void HrxContext::flush_q2() const {
   if (stream2_) HRX_CHECK(hrx_stream_flush(stream2_));
 }

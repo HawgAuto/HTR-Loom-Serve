@@ -217,6 +217,7 @@ bool FullBoxSharedExpert::init(const HrxContext& ctx, const std::string& kernel_
   constexpr size_t W2_BYTES  = 4096ULL * 2048ULL;
   constexpr size_t LAYER_BYTES = W13_BYTES + W2_BYTES;
   w_slab_ = ctx.alloc_shared_buffer(size_t(n_active) * LAYER_BYTES);
+  d_w13_sc_ = ctx.alloc_buffer(size_t(n_active) * 4096ULL * 4ULL, true, false);
   d_w2_sc_ = ctx.alloc_buffer(size_t(n_active) * 4096ULL * 4ULL, true, false);
 
   HrxBuffer d_I4096 = ctx.alloc_buffer(4096ULL * 4096ULL * 2ULL, true, false);
@@ -242,6 +243,7 @@ bool FullBoxSharedExpert::init(const HrxContext& ctx, const std::string& kernel_
     auto& lm = layers_[l];
     lm.w13_off = slab_off;
     lm.w2_off = slab_off + W13_BYTES;
+    lm.w13_sc_off = sc_off;
     lm.w2_sc_off = sc_off;
 
     eval_k5(l, 0, d_I4096, d_tmp_bf16, 4096);
@@ -255,6 +257,8 @@ bool FullBoxSharedExpert::init(const HrxContext& ctx, const std::string& kernel_
     quant_pack_k128_vsw(h_bf16.data(), 4096, 2048, 4096, 2048, h_w13.data(), lm.w3_sc);
 
     ctx.copy_h2d(h_w13.data(), w_slab_, lm.w13_off, W13_BYTES);
+    ctx.copy_h2d(lm.w1_sc.data(), d_w13_sc_, lm.w13_sc_off, 2048ULL * 4ULL);
+    ctx.copy_h2d(lm.w3_sc.data(), d_w13_sc_, lm.w13_sc_off + 2048ULL * 4ULL, 2048ULL * 4ULL);
 
     eval_k5(l, 2, d_I2048, d_tmp_bf16, 2048);
     ctx.sync();
@@ -283,15 +287,22 @@ bool FullBoxSharedExpert::init(const HrxContext& ctx, const std::string& kernel_
     return false;
   }
 
-  cpu_pool_.reserve(CPU_POOL_N);
-  for (int ti = 0; ti < CPU_POOL_N; ++ti) {
-    cpu_pool_.emplace_back(&FullBoxSharedExpert::cpu_worker_loop, this, ti);
+  const bool gpu_situ_env = (!std::getenv("HTR_FB_GPU_SITU") || std::atoi(std::getenv("HTR_FB_GPU_SITU")) != 0);
+  bool has_situ_exp = false;
+  try { (void)mod_gpu_.get_export("fullbox_situ_pack_k128_2048_i16_to_i8"); has_situ_exp = true; } catch (...) {}
+  use_gpu_situ_ = (gpu_situ_env && ctx.has_q2() && has_situ_exp);
+  if (!use_gpu_situ_) {
+    cpu_pool_.reserve(CPU_POOL_N);
+    for (int ti = 0; ti < CPU_POOL_N; ++ti) {
+      cpu_pool_.emplace_back(&FullBoxSharedExpert::cpu_worker_loop, this, ti);
+    }
+    worker_ = std::thread(&FullBoxSharedExpert::worker_loop, this);
   }
-  worker_ = std::thread(&FullBoxSharedExpert::worker_loop, this);
   ready_ = true;
 
   double init_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::printf("[FullBox SharedExpert] v3 K128_VSW READY: %d layers (%.1f MiB INT8 + 136 MiB UMA) in %.2f s\n",
+  std::printf("[FullBox SharedExpert] v3 K128_VSW READY (%s SiTU): %d layers (%.1f MiB INT8 + 136 MiB UMA) in %.2f s\n",
+              use_gpu_situ_ ? "GPU-stream2 async" : "CPU-16T",
               n_active, double(slab_off) / (1024.0 * 1024.0), init_s);
   return true;
 }
@@ -329,6 +340,13 @@ void FullBoxSharedExpert::launch_async(int layer_idx, const HrxBuffer& x_bf16, i
   auto ts1 = std::chrono::steady_clock::now();
   total_xq_ms_ += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
 
+  if (use_gpu_situ_) {
+    gpu_situ_layer_ = layer_idx;
+    gpu_situ_T_ = T;
+    gpu_situ_enqueued_ = false;
+    return;
+  }
+
   {
     std::lock_guard<std::mutex> lk(mu_);
     job_layer_ = layer_idx;
@@ -339,15 +357,58 @@ void FullBoxSharedExpert::launch_async(int layer_idx, const HrxBuffer& x_bf16, i
   cv_req_.notify_one();
 }
 
+void FullBoxSharedExpert::enqueue_situ_and_w2(int layer_idx, int T) {
+  if (!ready_ || !use_gpu_situ_ || gpu_situ_enqueued_) return;
+  if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size()) || !layers_[layer_idx].active) return;
+  const int m_blks = (T + 511) / 512;
+  const auto& lm = layers_[layer_idx];
+
+  // Zero-CPU-sync hardware semaphore chain: NPU W13 -> GPU stream2 SiTU+pack -> NPU W2!
+  ctx_->npu_to_q2_handoff();
+  hrx_buffer_ref_t w13sc_ref{d_w13_sc_.handle(), lm.w13_sc_off, 4096ULL * 4ULL};
+  hrx_buffer_ref_t srefs[5] = {d_out_13_.ref(), d_x_sc_.ref(), w13sc_ref,
+                               d_lhs_2048_.ref(), d_act_sc_.ref()};
+  uint32_t T_u32 = static_cast<uint32_t>(T);
+  ctx_->dispatch_q2(mod_gpu_, "fullbox_situ_pack_k128_2048_i16_to_i8",
+                    static_cast<uint32_t>(m_blks * 64), 1, 1,
+                    srefs, 5, &T_u32, 4, 256, 1, 1);
+  ctx_->q2_to_npu_handoff();
+
+  constexpr size_t LHS2_BLK = 1048576ULL;
+  constexpr size_t W2_BYTES = 8388608ULL;
+  constexpr size_t OUT_BLK = 4194304ULL;
+  for (int mb = 0; mb < m_blks; ++mb) {
+    hrx_buffer_ref_t refs2[3] = {
+        {d_lhs_2048_.handle(), size_t(mb) * LHS2_BLK, LHS2_BLK},
+        {w_slab_.handle(), lm.w2_off, W2_BYTES},
+        {d_out_y_.handle(), size_t(mb) * OUT_BLK, OUT_BLK},
+    };
+    ctx_->dispatch_npu(mod_w2_, "i8_pf512_128_4096x2048", 1, 1, 1, refs2, 3, nullptr, 0);
+  }
+  ctx_->flush_npu();
+  gpu_situ_enqueued_ = true;
+  ++total_calls_;
+}
+
 void FullBoxSharedExpert::wait_npu_done() {
   if (!ready_) return;
+  if (use_gpu_situ_) {
+    if (!gpu_situ_enqueued_ && gpu_situ_layer_ >= 0) {
+      enqueue_situ_and_w2(gpu_situ_layer_, gpu_situ_T_);
+    }
+    ctx_->sync_npu();
+    return;
+  }
   std::unique_lock<std::mutex> lk(mu_);
   cv_done_.wait(lk, [&]() { return !job_inflight_; });
 }
 
 void FullBoxSharedExpert::wait_and_add(int layer_idx, const HrxBuffer& out_bf16, int T) {
   auto tw0 = std::chrono::steady_clock::now();
-  {
+  if (use_gpu_situ_) {
+    if (!gpu_situ_enqueued_) enqueue_situ_and_w2(layer_idx, T);
+    ctx_->npu_to_gpu_handoff();
+  } else {
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [&]() { return !job_inflight_; });
   }

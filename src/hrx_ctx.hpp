@@ -183,6 +183,8 @@ class HrxContext {
                    uint32_t wx = 0, uint32_t wy = 0, uint32_t wz = 0) const;
   void gpu_to_q2_handoff() const;
   void q2_to_gpu_handoff() const;
+  void npu_to_q2_handoff() const;
+  void q2_to_npu_handoff() const;
   void flush_q2() const;
 
   // Dispatch a Loom kernel export on the default stream.
