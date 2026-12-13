@@ -232,6 +232,10 @@ bool Ernie55Engine::init() {
     pcache_mb = (v > 0) ? static_cast<size_t>(v) : 0;
   }
   prefix_cache_.set_max_bytes(pcache_mb * 1024ULL * 1024ULL);
+  if (const char* ev = std::getenv("HTR_MAX_BATCH_GRAPHS")) {
+    int cap = std::atoi(ev);
+    if (cap > 0) max_batch_graphs_ = static_cast<size_t>(cap);
+  }
   if (cfg_.mode == "strix-fullbox" && ctx_->has_npu() && has_k5_prod_ && cfg_.max_batch_tokens >= 512) {
     auto eval_k5_chunked = [this](const HtrLinearWeight& w, const HrxBuffer& I_buf,
                                   const HrxBuffer& out_buf, int T_rows) {
@@ -4670,6 +4674,7 @@ void Ernie55Engine::forward_batch_step(std::vector<BatchSeqSpec>& batch, bool ca
           batch_verify_cache_.push_back(std::move(ent));
         }
         g_hit = batch_verify_cache_.back().graph.get();
+        ++batch_verify_hits_;
         break;
       }
     }
@@ -4682,8 +4687,10 @@ void Ernie55Engine::forward_batch_step(std::vector<BatchSeqSpec>& batch, bool ca
       ctx_->set_capture_graph(nullptr);
       g->instantiate(ctx_->compute_queue());
       g_hit = g.get();
-      if (batch_verify_cache_.size() >= MAX_CACHED_BATCH_GRAPHS) {
+      ++batch_verify_misses_;
+      if (batch_verify_cache_.size() >= max_batch_graphs_) {
         batch_verify_cache_.erase(batch_verify_cache_.begin());
+        ++batch_verify_evicts_;
       }
       batch_verify_cache_.push_back({std::move(key), std::move(g)});
       double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
@@ -4872,6 +4879,7 @@ void Ernie55Engine::run_dspark_draft_batch(const std::vector<int>& seq_ids,
           batch_draft_cache_.push_back(std::move(ent));
         }
         g_hit = batch_draft_cache_.back().graph.get();
+        ++batch_draft_hits_;
         break;
       }
     }
@@ -4884,8 +4892,10 @@ void Ernie55Engine::run_dspark_draft_batch(const std::vector<int>& seq_ids,
       ctx_->set_capture_graph(nullptr);
       g->instantiate(ctx_->compute_queue());
       g_hit = g.get();
-      if (batch_draft_cache_.size() >= MAX_CACHED_BATCH_GRAPHS) {
+      ++batch_draft_misses_;
+      if (batch_draft_cache_.size() >= max_batch_graphs_) {
         batch_draft_cache_.erase(batch_draft_cache_.begin());
+        ++batch_draft_evicts_;
       }
       batch_draft_cache_.push_back({std::move(key), std::move(g)});
       double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
@@ -4904,6 +4914,21 @@ void Ernie55Engine::run_dspark_draft_batch(const std::vector<int>& seq_ids,
     out_drafts[b].resize(K);
     for (int i = 0; i < K; ++i) out_drafts[b][i] = dtok_p[b * 16 + i + 1];
   }
+}
+
+void Ernie55Engine::print_and_reset_graph_stats(const char* tag) {
+  std::printf("  [%s-GRAPH] verify: hits=%llu misses=%llu evicts=%llu live=%zu/%zu | draft: hits=%llu misses=%llu evicts=%llu live=%zu/%zu\n",
+              tag ? tag : "E4",
+              static_cast<unsigned long long>(batch_verify_hits_),
+              static_cast<unsigned long long>(batch_verify_misses_),
+              static_cast<unsigned long long>(batch_verify_evicts_),
+              batch_verify_cache_.size(), max_batch_graphs_,
+              static_cast<unsigned long long>(batch_draft_hits_),
+              static_cast<unsigned long long>(batch_draft_misses_),
+              static_cast<unsigned long long>(batch_draft_evicts_),
+              batch_draft_cache_.size(), max_batch_graphs_);
+  batch_verify_hits_ = batch_verify_misses_ = batch_verify_evicts_ = 0;
+  batch_draft_hits_ = batch_draft_misses_ = batch_draft_evicts_ = 0;
 }
 
 }  // namespace htr

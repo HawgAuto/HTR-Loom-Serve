@@ -237,6 +237,8 @@ class Ernie55Engine {
   // Block-128 Prefix-Cached prompt prefill (100% bit-exact!). Returns first predicted token & populates draft SWA KV if use_dspark.
   int32_t prefill_prompt(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark, int* out_prefix_hit = nullptr);
   Ernie55PrefixCache& prefix_cache() { return prefix_cache_; }
+  void set_max_batch_graphs(size_t cap) { max_batch_graphs_ = std::max<size_t>(1, cap); }
+  void print_and_reset_graph_stats(const char* tag = "E4");
   int32_t forward_step_ex(int seq_id, const std::vector<int32_t>& token_ids, int start_pos,
                           bool capture_aux, bool all_logits, std::vector<int32_t>* out_all_toks = nullptr);
   void precompute_draft_context_kv(int seq_id, int start_pos, int num_ctx, int aux_src_offset = 0);
@@ -400,7 +402,7 @@ class Ernie55Engine {
     VerifyGraphKey key;
     std::unique_ptr<HrxGraph> graph;
   };
-  static constexpr size_t MAX_CACHED_VERIFY_GRAPHS = 12;
+  static constexpr size_t MAX_CACHED_VERIFY_GRAPHS = 24;
   std::vector<VerifyGraphEntry> verify_graph_cache_;
   struct DraftGraphSlot {
     HrxGraph graph;
@@ -416,7 +418,10 @@ class Ernie55Engine {
     BatchGraphKey key;
     std::unique_ptr<HrxGraph> graph;
   };
-  static constexpr size_t MAX_CACHED_BATCH_GRAPHS = 16;
+  static constexpr size_t MAX_CACHED_BATCH_GRAPHS = 64;
+  size_t max_batch_graphs_ = MAX_CACHED_BATCH_GRAPHS;
+  uint64_t batch_verify_hits_ = 0, batch_verify_misses_ = 0, batch_verify_evicts_ = 0;
+  uint64_t batch_draft_hits_ = 0, batch_draft_misses_ = 0, batch_draft_evicts_ = 0;
   std::vector<BatchGraphEntry> batch_verify_cache_;
   std::vector<BatchGraphEntry> batch_draft_cache_;
   std::unique_ptr<FullBoxSharedExpert> fullbox_sh_;

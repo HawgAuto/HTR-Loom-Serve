@@ -25,6 +25,12 @@ class Ernie55Scheduler {
 
   void start();
   void stop();
+  void set_k_tiers(int k_b2, int k_b4, int k_b8) {
+    k_b2_.store(k_b2, std::memory_order_relaxed);
+    k_b4_.store(k_b4, std::memory_order_relaxed);
+    k_b8_.store(k_b8, std::memory_order_relaxed);
+  }
+  void set_conf_head_tau(float tau) { conf_head_tau_.store(tau, std::memory_order_relaxed); }
 
   // Thread-safe GenerationFn target for OpenAiHttpServer (blocks caller until completion, streaming via emit).
   GenerationStats generate(const GenerationRequest& req, const TokenEmitFn& emit);
@@ -61,6 +67,10 @@ class Ernie55Scheduler {
   std::mutex q_mu_;
   std::condition_variable q_cv_;
   std::queue<std::shared_ptr<Job>> pending_;
+  std::atomic<int> k_b2_{3};
+  std::atomic<int> k_b4_{3};
+  std::atomic<int> k_b8_{2};
+  std::atomic<float> conf_head_tau_{0.35f};
 };
 
 }  // namespace htr

@@ -8,7 +8,12 @@
 namespace htr {
 
 Ernie55Scheduler::Ernie55Scheduler(Ernie55Engine& engine, int max_seqs)
-    : eng_(engine), max_seqs_(std::max(1, max_seqs)) {}
+    : eng_(engine), max_seqs_(std::max(1, max_seqs)) {
+  if (const char* ev = std::getenv("HTR_K_B2")) k_b2_.store(std::atoi(ev), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_K_B4")) k_b4_.store(std::atoi(ev), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_K_B8")) k_b8_.store(std::atoi(ev), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU")) conf_head_tau_.store(std::strtof(ev, nullptr), std::memory_order_relaxed);
+}
 
 Ernie55Scheduler::~Ernie55Scheduler() { stop(); }
 
@@ -128,8 +133,9 @@ void Ernie55Scheduler::worker_loop() {
       while (!pending_.empty() && !free_seqs.empty()) {
         auto job = pending_.front();
         pending_.pop();
-        job->seq_id = free_seqs.back();
-        free_seqs.pop_back();
+        auto min_it = std::min_element(free_seqs.begin(), free_seqs.end());
+        job->seq_id = *min_it;
+        free_seqs.erase(min_it);
         lk.unlock();
         ServeMetrics::get().queued.fetch_sub(1, std::memory_order_relaxed);
         ServeMetrics::get().active.fetch_add(1, std::memory_order_relaxed);
@@ -183,6 +189,10 @@ void Ernie55Scheduler::worker_loop() {
 
         if (emit_token(job, first_tok)) {
           active.push_back(job);
+          std::sort(active.begin(), active.end(),
+                    [](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
+                      return a->seq_id < b->seq_id;
+                    });
         } else {
           free_seqs.push_back(job->seq_id);
         }
@@ -197,13 +207,10 @@ void Ernie55Scheduler::worker_loop() {
     const bool use_ds = eng_.dspark_enabled();
     int K = 0;
     if (use_ds) {
-      static const int k_b2 = std::getenv("HTR_K_B2") ? std::atoi(std::getenv("HTR_K_B2")) : 3;
-      static const int k_b4 = std::getenv("HTR_K_B4") ? std::atoi(std::getenv("HTR_K_B4")) : 2;
-      static const int k_b8 = std::getenv("HTR_K_B8") ? std::atoi(std::getenv("HTR_K_B8")) : 2;
       if (B == 1) K = 5;
-      else if (B <= 2) K = k_b2;
-      else if (B <= 4) K = k_b4;
-      else K = k_b8;
+      else if (B <= 2) K = k_b2_.load(std::memory_order_relaxed);
+      else if (B <= 4) K = k_b4_.load(std::memory_order_relaxed);
+      else K = k_b8_.load(std::memory_order_relaxed);
     }
 
     // 2) Single-sequence fast path (uses HrxGraph when seq_id == 0!)
@@ -479,10 +486,7 @@ void Ernie55Scheduler::worker_loop() {
         }
       }
       // Trained DSparkConfidenceHead per-sequence truncation (works on BOTH T=0 greedy AND T>0 prob!)
-      const float conf_head_tau = []() {
-        const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU");
-        return ev ? std::strtof(ev, nullptr) : 0.35f;
-      }();
+      const float conf_head_tau = conf_head_tau_.load(std::memory_order_relaxed);
       const int conf_min_k = []() {
         const char* ev = std::getenv("HTR_DSPARK_CONF_MIN_K");
         return ev ? std::max(0, std::atoi(ev)) : 0;
