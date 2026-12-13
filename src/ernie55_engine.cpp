@@ -620,7 +620,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
   if (use_dag) ctx_->graph_fork_begin();
 
   // Branch A: Routed MoE - overlap (Router + TopK + GPU Plan) on stream2_ || fc1_latent on stream_!
-  static const bool use_p25_mq_rt = (std::getenv("HTR_P25_MQ") && std::atoi(std::getenv("HTR_P25_MQ")) != 0);
+  static const bool use_p25_mq_rt = (!std::getenv("HTR_P25_MQ") || std::atoi(std::getenv("HTR_P25_MQ")) != 0);
   static const bool use_p9_moe_gpu_rt = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
   static const bool use_p8_env_rt = (!std::getenv("HTR_MOE_P8") || std::atoi(std::getenv("HTR_MOE_P8")) != 0);
   static const int p21_thresh_rt = []() {
@@ -3106,8 +3106,14 @@ void Ernie55Engine::run_dspark_draft(int seq_id, int32_t anchor_tok, int cur_pos
           draft_.markov_w2_q4.ref(), draft_.markov_w2_sc.ref(),
           base_row, weights_.multimax_ranges.ref(), weights_.multimax_ts.ref(),
           scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref()};
-      ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_argmax_s1", GX, 1, 1,
-                     mrefs, 9, &tok_slot, 4);
+      static const bool use_p29_dspark_rt = (!std::getenv("HTR_DSPARK_P29") || std::atoi(std::getenv("HTR_DSPARK_P29")) != 0);
+      if (has_p29_dspark_ && use_p29_dspark_rt) {
+        ctx_->dispatch(mod_p29_dspark_, "dspark_markov_q4_multimax_argmax_s1_v2", GX, 1, 1,
+                       mrefs, 9, &tok_slot, 4);
+      } else {
+        ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_argmax_s1", GX, 1, 1,
+                       mrefs, 9, &tok_slot, 4);
+      }
       int32_t gx = GX;
       hrx_buffer_ref_t out_slot{scratch_.dspark_tok_buf.handle(), size_t(step + 1) * 4ULL, 4ULL};
       hrx_buffer_ref_t s2[3] = {scratch_.argmax_pv.ref(), scratch_.argmax_pi.ref(), out_slot};
@@ -3197,16 +3203,25 @@ void Ernie55Engine::run_dspark_draft_step_logits_gpu(const std::vector<int32_t>&
   for (int b = 0; b < B; ++b) {
     dtok_p[b * 16 + step] = prev_toks[b];
   }
-  struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, out_stride_b; } margs{
-      step, 16, step * V * 2, K * V * 2, V * 4};
   hrx_buffer_ref_t mrefs[8] = {
       scratch_.dspark_tok_buf.ref(), draft_.markov_w1_t.ref(),
       draft_.markov_w2_q4.ref(), draft_.markov_w2_sc.ref(),
       scratch_.logits_bf16.ref(), weights_.multimax_ranges.ref(), weights_.multimax_ts.ref(),
       scratch_.logits_f32.ref()};
-  ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_logits_f32_batch",
-                 static_cast<uint32_t>(GX), static_cast<uint32_t>(B), 1,
-                 mrefs, 8, &margs, sizeof(margs));
+  static const bool use_p29_dspark_rt = (!std::getenv("HTR_DSPARK_P29") || std::atoi(std::getenv("HTR_DSPARK_P29")) != 0);
+  if (has_p29_dspark_ && use_p29_dspark_rt && B >= 2 && B <= 8) {
+    struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, out_stride_b, b_dim; } mbargs{
+        step, 16, step * V * 2, K * V * 2, V * 4, B};
+    ctx_->dispatch(mod_p29_dspark_, "dspark_markov_q4_multimax_logits_f32_mb",
+                   static_cast<uint32_t>(GX), 1, 1,
+                   mrefs, 8, &mbargs, sizeof(mbargs));
+  } else {
+    struct { int32_t tok_base, tok_stride, row_base_b, row_stride_b, out_stride_b; } margs{
+        step, 16, step * V * 2, K * V * 2, V * 4};
+    ctx_->dispatch(mod_dspark_ops_, "dspark_markov_q4_multimax_logits_f32_batch",
+                   static_cast<uint32_t>(GX), static_cast<uint32_t>(B), 1,
+                   mrefs, 8, &margs, sizeof(margs));
+  }
   ctx_->sync();
   auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   copy_target_logits_f32(B, out_logits_f32);
