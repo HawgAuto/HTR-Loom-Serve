@@ -400,11 +400,17 @@ void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBu
     return;
   }
   int32_t t_arg = T;
-  uint32_t gy = static_cast<uint32_t>((T + 3) / 4);
+  static const bool use_mhc_bt16 = (!std::getenv("HTR_MHC_BT16") || std::atoi(std::getenv("HTR_MHC_BT16")) != 0);
   hrx_buffer_ref_t r_pp[7] = {
       sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
       hc.fn_bf16.ref(), res_out.ref(), scratch_.mhc_part.ref()};
-  ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16", 32, gy, 1, r_pp, 7, &t_arg, 4);
+  if (use_mhc_bt16 && T >= 17) {
+    uint32_t gy16 = static_cast<uint32_t>((T + 15) / 16);
+    ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16_bt16", 32, gy16, 1, r_pp, 7, &t_arg, 4);
+  } else {
+    uint32_t gy = static_cast<uint32_t>((T + 3) / 4);
+    ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16", 32, gy, 1, r_pp, 7, &t_arg, 4);
+  }
 
   hrx_buffer_ref_t r_pre[8] = {
       scratch_.mhc_part.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
