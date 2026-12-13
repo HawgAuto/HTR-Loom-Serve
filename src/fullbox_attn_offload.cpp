@@ -615,8 +615,16 @@ void FullBoxAttnOffload::finish_hca_ogate_sigmul_fwht_i8_lite(
   hrx_buffer_ref_t refs[8] = {
       d_y_ogate_.ref(), d_xsc_1024_.ref(), wsc, wo_a_bf16.ref(),
       su.ref(), xt_i8.ref(), ascale.ref(), abias.ref()};
-  ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_sigmul_fwht128_su_to_i8_k8192",
-                 1, static_cast<uint32_t>(T), 1, refs, 8, nullptr, 0, 512, 1, 1);
+  static const bool use_unpack_8t =
+      (!std::getenv("HTR_FB_UNPACK_8T") || std::atoi(std::getenv("HTR_FB_UNPACK_8T")) != 0);
+  if (use_unpack_8t) {
+    int32_t T_arg = T;
+    ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_sigmul_fwht128_su_to_i8_8t_k8192",
+                   1, static_cast<uint32_t>((T + 7) / 8), 1, refs, 8, &T_arg, sizeof(T_arg), 512, 1, 1);
+  } else {
+    ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_sigmul_fwht128_su_to_i8_k8192",
+                   1, static_cast<uint32_t>(T), 1, refs, 8, nullptr, 0, 512, 1, 1);
+  }
 }
 
 void FullBoxAttnOffload::finish_dsa_sigmul_ogate_fwht_i8(
@@ -628,8 +636,16 @@ void FullBoxAttnOffload::finish_dsa_sigmul_ogate_fwht_i8(
   hrx_buffer_ref_t refs[8] = {
       d_y_ogate_.ref(), d_xsc_1024_.ref(), wsc, vha_out_bf16.ref(),
       su.ref(), xt_i8.ref(), ascale.ref(), abias.ref()};
-  ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_sigmul_fwht128_su_to_i8_k16384",
-                 1, static_cast<uint32_t>(T), 1, refs, 8, nullptr, 0, 512, 1, 1);
+  static const bool use_unpack_8t =
+      (!std::getenv("HTR_FB_UNPACK_8T") || std::atoi(std::getenv("HTR_FB_UNPACK_8T")) != 0);
+  if (use_unpack_8t) {
+    int32_t T_arg = T;
+    ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_sigmul_fwht128_su_to_i8_8t_k16384",
+                   1, static_cast<uint32_t>((T + 7) / 8), 1, refs, 8, &T_arg, sizeof(T_arg), 1024, 1, 1);
+  } else {
+    ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_sigmul_fwht128_su_to_i8_k16384",
+                   1, static_cast<uint32_t>(T), 1, refs, 8, nullptr, 0, 512, 1, 1);
+  }
 }
 
 void FullBoxAttnOffload::launch_dsa_ogate_lite(int layer_idx, const HrxBuffer& q_c_bf16, int T) {

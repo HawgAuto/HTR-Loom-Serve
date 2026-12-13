@@ -419,8 +419,16 @@ void FullBoxSharedExpert::wait_and_add(int layer_idx, const HrxBuffer& out_bf16,
   const auto& lm = layers_[layer_idx];
   hrx_buffer_ref_t w2sc_ref{d_w2_sc_.handle(), lm.w2_sc_off, 4096ULL * 4ULL};
   hrx_buffer_ref_t urefs[4] = {d_out_y_.ref(), d_act_sc_.ref(), w2sc_ref, out_bf16.ref()};
-  ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_add_bf16",
-                 static_cast<uint32_t>(T), 1, 1, urefs, 4, nullptr, 0, 128, 1, 1);
+  static const bool use_unpack_8t =
+      (!std::getenv("HTR_FB_UNPACK_8T") || std::atoi(std::getenv("HTR_FB_UNPACK_8T")) != 0);
+  if (use_unpack_8t) {
+    int32_t T_arg = T;
+    ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_add_8t_bf16",
+                   static_cast<uint32_t>((T + 7) / 8), 4, 1, urefs, 4, &T_arg, sizeof(T_arg), 256, 1, 1);
+  } else {
+    ctx_->dispatch(mod_gpu_, "fullbox_unpack_y_k128_add_bf16",
+                   static_cast<uint32_t>(T), 1, 1, urefs, 4, nullptr, 0, 128, 1, 1);
+  }
   auto td1 = std::chrono::steady_clock::now();
   total_ydq_ms_ += std::chrono::duration<double, std::milli>(td1 - td0).count();
 }

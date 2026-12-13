@@ -604,6 +604,13 @@ void HrxContext::flush_q2() const {
   if (stream2_) HRX_CHECK(hrx_stream_flush(stream2_));
 }
 
+void HrxContext::sync_q2() const {
+  if (stream2_) {
+    HRX_CHECK(hrx_stream_flush(stream2_));
+    HRX_CHECK(hrx_stream_synchronize(stream2_, HRX_WAIT_FLAG_NONE));
+  }
+}
+
 void HrxContext::dispatch_q2(const HrxModule& mod, const std::string& kernel_name,
                              uint32_t gx, uint32_t gy, uint32_t gz,
                              const hrx_buffer_ref_t* bindings,

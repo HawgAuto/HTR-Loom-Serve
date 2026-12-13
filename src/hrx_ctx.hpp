@@ -188,6 +188,7 @@ class HrxContext {
   void npu_to_q2_handoff() const;
   void q2_to_npu_handoff() const;
   void flush_q2() const;
+  void sync_q2() const;
 
   // Dispatch a Loom kernel export on the default stream.
   void dispatch(const HrxModule& mod, const std::string& kernel_name,

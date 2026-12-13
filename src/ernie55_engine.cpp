@@ -1,5 +1,6 @@
 #include "ernie55_engine.hpp"
 #include "dual_sam.hpp"
+#include "fullbox_routed_partition.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -275,7 +276,7 @@ bool Ernie55Engine::init() {
         });
     if (!ok) fullbox_sh_.reset();
     const char* fb_moe_ev = std::getenv("HTR_FB_MOE_CHUNKS");
-    const bool want_fb_routed = fb_moe_ev ? (std::atoi(fb_moe_ev) > 0) : true;
+    const bool want_fb_routed = fb_moe_ev ? (std::atoi(fb_moe_ev) > 0) : false;
     if (want_fb_routed && cfg_.repack_b128) {
       fullbox_routed_ = std::make_unique<FullBoxRoutedMoE>();
       if (!fullbox_routed_->init(*ctx_, cfg_.kernel_dir)) {
@@ -675,15 +676,21 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     const char* ev = std::getenv("HTR_P21_THRESH");
     return ev ? std::max(0, std::min(64, std::atoi(ev))) : 64;
   }();
-  static const int cfg_fb_moe_rt = [&]() {
+  static const int cfg_fb_moe_chunks = []() {
     const char* ev = std::getenv("HTR_FB_MOE_CHUNKS");
-    return ev ? std::max(0, std::min(FullBoxRoutedMoE::MAX_CHUNKS, std::atoi(ev)))
-              : (fullbox_routed_ && fullbox_routed_->ready() ? 6 : 0);
+    return ev ? std::max(0, std::min(FullBoxRoutedMoE::MAX_CHUNKS, std::atoi(ev))) : 0;
   }();
+  static const int cfg_fb_moe_min_t = []() {
+    const char* ev = std::getenv("HTR_FB_MOE_MIN_T");
+    return ev ? std::max(512, std::atoi(ev)) : 2560;
+  }();
+  const bool want_fb_routed = (fullbox_layer >= 0 && fullbox_routed_ && fullbox_routed_->ready() &&
+                               cfg_.repack_b128 && T >= cfg_fb_moe_min_t && moe.expert_K == 3 &&
+                               cfg_fb_moe_chunks > 0 && !ctx_->capturing_graph());
   const bool do_p25_rt_plan = (use_p25_mq_rt && ctx_->has_q2() && !ctx_->capturing_graph() && !sp_on &&
                                cfg_.repack_b128 && T >= 512 && moe.expert_K == 3 &&
                                has_bf16_wmma_ && has_p15a_ && use_p8_env_rt && use_p9_moe_gpu_rt &&
-                               cfg_fb_moe_rt == 0);
+                               !want_fb_routed);
   bool plan_done_on_q2 = false;
   if (do_p25_rt_plan) {
     const int nslots_rt = T * TOPK;
@@ -699,7 +706,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     const bool do_split3_rt = (use_p21_rt && use_split3_rt && p21_th_sm_rt > 0 && p21_thresh_rt > 32 &&
                                has_p28_moe_ && use_p28_env_rt && has_p30_moe_ && use_p30_env_rt);
     ctx_->gpu_to_q2_handoff();
-    // Queue 2: router GEMM -> topk10 -> single-WG GPU bucketer (runs in parallel with fc1_latent on Queue 1!)
+    // Queue 2: router GEMM -> topk10 (+ GPU bucketer when not FullBox-routed) runs in parallel with fc1_latent on Q1!
     hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
     struct { int32_t T_d, M, K; } wargs_rt{T, 1024, 4096};
     ctx_->dispatch_q2(mod_bf16_wmma_, "bf16_wmma_gemm_f32", (1024 + 63) / 64,
@@ -725,8 +732,8 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     // Queue 1: fc1_latent (K=5) runs concurrently!
     run_htr_k5_linear(moe.fc1_latent, x_bf16, scratch_.moe_lat, T, false, 0, 0);
     ctx_->q2_to_gpu_handoff();
-    if (use_fullbox_sh) fullbox_sh_->enqueue_situ_and_w2(fullbox_layer, T);
     plan_done_on_q2 = true;
+    if (use_fullbox_sh) fullbox_sh_->enqueue_situ_and_w2(fullbox_layer, T);
   } else {
     if (use_fullbox_sh) fullbox_sh_->enqueue_situ_and_w2(fullbox_layer, T);
     if (use_dag) ctx_->graph_fork_begin();
@@ -742,77 +749,29 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
   if (T >= 51 && moe.expert_K == 3) {
     static const bool use_p9_moe_gpu = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
     const bool use_p8_env = (!std::getenv("HTR_MOE_P8") || std::atoi(std::getenv("HTR_MOE_P8")) != 0);
-    static const int cfg_fb_moe_chunks = []() {
-      const char* ev = std::getenv("HTR_FB_MOE_CHUNKS");
-      return ev ? std::max(0, std::min(FullBoxRoutedMoE::MAX_CHUNKS, std::atoi(ev))) : 6;
-    }();
-    const bool use_fb_routed = (fullbox_layer >= 0 && fullbox_routed_ && fullbox_routed_->ready() &&
-                                cfg_.repack_b128 && T >= 1024 && cfg_fb_moe_chunks > 0 && !ctx_->capturing_graph());
+    const bool use_fb_routed = want_fb_routed;
     if (use_fb_routed) {
-      // Bundle P34 (Full-Box Phase 2B x P33 IU8): Zero-FP16 Hybrid GPU (P33 IU8) + 32-core XDNA2 Routed MoE!
-      // 1) Sync router + fc1_latent so CPU reads topk_ids (~0.15 ms) and partitions NPU M=256 vs GPU (>64 / <=64)
+      // Bundle P34 + Spec v9.0 S9.1 (F2a/F3): Zero-alloc O(N) counting-sort partitioner!
       ctx_->sync();
 
       const int nslots = T * TOPK;
       const int max_g = std::min(512 + nslots / 128, nslots);
       const int sm_base = max_g;
       const auto* eids = static_cast<const int32_t*>(scratch_.topk_ids.host_ptr());
-      static thread_local std::vector<int32_t> buckets[Ernie55Config::NUM_ROUTED_EXPERTS];
-      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) buckets[e].clear();
-      for (int s = 0; s < nslots; ++s) {
-        int e = eids[s];
-        if (e >= 0 && e < Ernie55Config::NUM_ROUTED_EXPERTS) buckets[e].push_back(s);
-      }
-      static thread_local std::vector<int> hot_e;
-      hot_e.clear();
-      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) {
-        if (buckets[e].size() >= 256) hot_e.push_back(e);
-      }
-      std::sort(hot_e.begin(), hot_e.end(), [&](int a, int b) { return buckets[a].size() > buckets[b].size(); });
-
-      static thread_local std::vector<int> npu_eids;
-      static thread_local std::vector<int32_t> npu_slots;
-      static thread_local std::vector<size_t> stolen_off(Ernie55Config::NUM_ROUTED_EXPERTS, 0);
-      npu_eids.clear();
-      npu_slots.clear();
-      std::fill(stolen_off.begin(), stolen_off.end(), 0);
-      for (int e : hot_e) {
-        size_t sz = buckets[e].size();
-        size_t off = 0;
-        while (off + 256 <= sz && static_cast<int>(npu_eids.size()) < cfg_fb_moe_chunks) {
-          npu_eids.push_back(e);
-          npu_slots.insert(npu_slots.end(), buckets[e].begin() + off, buckets[e].begin() + off + 256);
-          off += 256;
-        }
-        stolen_off[e] = off;
-        if (static_cast<int>(npu_eids.size()) >= cfg_fb_moe_chunks) break;
-      }
-
       auto* grp_e   = static_cast<int32_t*>(scratch_.moe_grp_e.host_ptr());
       auto* grp_off = static_cast<int32_t*>(scratch_.moe_grp_off.host_ptr());
       auto* grp_cnt = static_cast<int32_t*>(scratch_.moe_grp_cnt.host_ptr());
       auto* sorted  = static_cast<int32_t*>(scratch_.moe_sorted.host_ptr());
       auto* num_grp = static_cast<int32_t*>(scratch_.moe_num_grp.host_ptr());
-      int G_lg = 0, G_sm = 0, cur_off = 0;
-      for (int e = 0; e < Ernie55Config::NUM_ROUTED_EXPERTS; ++e) {
-        const auto& b = buckets[e];
-        for (size_t i = stolen_off[e]; i < b.size(); i += 128) {
-          int cnt = static_cast<int>(std::min<size_t>(128, b.size() - i));
-          for (int c = 0; c < cnt; ++c) sorted[cur_off + c] = b[i + c];
-          if (cnt > 64) {
-            grp_e[G_lg] = e; grp_off[G_lg] = cur_off; grp_cnt[G_lg] = cnt;
-            ++G_lg;
-          } else {
-            grp_e[sm_base + G_sm] = e; grp_off[sm_base + G_sm] = cur_off; grp_cnt[sm_base + G_sm] = cnt;
-            ++G_sm;
-          }
-          cur_off += cnt;
-        }
-      }
-      const int gpu_slots = cur_off;
-      for (size_t i = 0; i < npu_slots.size(); ++i) sorted[cur_off + static_cast<int>(i)] = npu_slots[i];
-      num_grp[0] = G_lg;
-      num_grp[1] = G_sm;
+      static thread_local FullBoxRoutedPartitionScratch fb_part_sc;
+      const auto part = plan_fullbox_routed_partition(
+          eids, nslots, Ernie55Config::NUM_ROUTED_EXPERTS, cfg_fb_moe_chunks, sm_base,
+          grp_e, grp_off, grp_cnt, sorted, num_grp, fb_part_sc);
+      const int G_lg = part.G_lg;
+      const int G_sm = part.G_sm;
+      const int gpu_slots = part.gpu_slots;
+      const auto& npu_eids = fb_part_sc.npu_eids;
+      const auto& npu_slots = fb_part_sc.npu_slots;
       sp_mark(sp_plan);
 
       // 2) Single symmetric INT8 FWHT-128 prologue for all nslots (sorted[0..gpu_slots-1] GPU, [gpu_slots..nslots-1] NPU)
