@@ -2583,7 +2583,11 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
                    static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
 
     d_mark(d_idxk);
-    if (use_indexer && idx_max_keys > 2048) {
+    static const bool use_dsa_skip2k = (!std::getenv("HTR_DSA_IDX_SKIP2K") || std::atoi(std::getenv("HTR_DSA_IDX_SKIP2K")) != 0);
+    const int t_idx_skip = (use_dsa_skip2k && T >= 128 && !ctx_->capturing_graph() && start_pos < 2048)
+        ? std::min(T, 2048 - start_pos) : 0;
+    const int T_idx = T - t_idx_skip;
+    if (use_indexer && idx_max_keys > 2048 && T_idx > 0) {
       double di_wqb=0, di_qrf=0, di_top8=0, di_sc=0, di_tk=0;
       auto di_t0 = std::chrono::steady_clock::now();
       auto di_mark = [&](double& acc) {
@@ -2595,59 +2599,66 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
       };
       if (sp_dsa) { ctx_->sync(); di_t0 = std::chrono::steady_clock::now(); }
       constexpr uint32_t WSCALE_U32 = 0x3C3504F3U;  // 128^-0.5 * 64^-0.5
-      hrx_buffer_ref_t iqr[3] = {scratch_.q_c.ref(), dsa.idx_wq_b.ref(), scratch_.idx_q.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
-    struct { int32_t T_d, M, K; } wargs{T, 8192, 1024};
+      const size_t sk = static_cast<size_t>(t_idx_skip);
+      hrx_buffer_ref_t qc_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.q_c.handle(), sk * 1024ULL * 2ULL, size_t(T_idx) * 1024ULL * 2ULL} : scratch_.q_c.ref();
+      hrx_buffer_ref_t xb_idx = t_idx_skip ? hrx_buffer_ref_t{x_bf16.handle(), sk * 4096ULL * 2ULL, size_t(T_idx) * 4096ULL * 2ULL} : x_bf16.ref();
+      hrx_buffer_ref_t iq_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.idx_q.handle(), sk * 64ULL * 128ULL * 2ULL, size_t(T_idx) * 64ULL * 128ULL * 2ULL} : scratch_.idx_q.ref();
+      hrx_buffer_ref_t iw_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.idx_w.handle(), sk * 64ULL * 2ULL, size_t(T_idx) * 64ULL * 2ULL} : scratch_.idx_w.ref();
+      hrx_buffer_ref_t fg_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.idx_fi_gates.handle(), sk * 64ULL * 2ULL, size_t(T_idx) * 64ULL * 2ULL} : scratch_.idx_fi_gates.ref();
+      hrx_buffer_ref_t hi_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.idx_head_ids.handle(), sk * 8ULL * 4ULL, size_t(T_idx) * 8ULL * 4ULL} : scratch_.idx_head_ids.ref();
+      hrx_buffer_ref_t ws_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.idx_w_sel.handle(), sk * 8ULL * 4ULL, size_t(T_idx) * 8ULL * 4ULL} : scratch_.idx_w_sel.ref();
+      hrx_buffer_ref_t ps_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.positions.handle(), sk * 4ULL, size_t(T_idx) * 4ULL} : scratch_.positions.ref();
+      hrx_buffer_ref_t iqr[3] = {qc_idx, dsa.idx_wq_b.ref(), iq_idx};
+  if (T_idx >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T_idx, 8192, 1024};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (8192 + 63) / 64,
-                   static_cast<uint32_t>((T + 127) / 128), 1, iqr, 3, &wargs, sizeof(wargs));
-  } else if (T >= 2 && has_bf16_mt_) {
-        struct { int32_t T_d, m_dim, k_bytes; } iqa{T, 8192, 1024 * 2};
-        ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                   static_cast<uint32_t>((T_idx + 127) / 128), 1, iqr, 3, &wargs, sizeof(wargs));
+  } else if (T_idx >= 2 && has_bf16_mt_) {
+        struct { int32_t T_d, m_dim, k_bytes; } iqa{T_idx, 8192, 1024 * 2};
+        ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T_idx + 7) / 8), 1,
                        iqr, 3, &iqa, sizeof(iqa));
       } else {
         struct { int32_t m_dim, k_bytes; } iqa{8192, 1024 * 2};
-        ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 8192 / 8, static_cast<uint32_t>(T), 1,
+        ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 8192 / 8, static_cast<uint32_t>(T_idx), 1,
                        iqr, 3, &iqa, sizeof(iqa));
       }
       di_mark(di_wqb);
-      hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(),
-                                 kv_.rope_dsa().ref(), scratch_.idx_q.ref()};
-      ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T), 1, qfr, 4);
+      hrx_buffer_ref_t qfr[4] = {iq_idx, ps_idx, kv_.rope_dsa().ref(), iq_idx};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T_idx), 1, qfr, 4);
       di_mark(di_qrf);
 
-      hrx_buffer_ref_t iwr[3] = {x_bf16.ref(), dsa.idx_weights_proj.ref(), scratch_.idx_w.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
-    struct { int32_t T_d, M, K; } wargs{T, 64, 4096};
+      hrx_buffer_ref_t iwr[3] = {xb_idx, dsa.idx_weights_proj.ref(), iw_idx};
+  if (T_idx >= 32 && has_bf16_wmma_) {
+    struct { int32_t T_d, M, K; } wargs{T_idx, 64, 4096};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (64 + 63) / 64,
-                   static_cast<uint32_t>((T + 127) / 128), 1, iwr, 3, &wargs, sizeof(wargs));
-  } else if (T >= 2 && has_bf16_mt_) {
-        struct { int32_t T_d, m_dim, k_bytes; } iwa{T, 64, 4096 * 2};
-        ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+                   static_cast<uint32_t>((T_idx + 127) / 128), 1, iwr, 3, &wargs, sizeof(wargs));
+  } else if (T_idx >= 2 && has_bf16_mt_) {
+        struct { int32_t T_d, m_dim, k_bytes; } iwa{T_idx, 64, 4096 * 2};
+        ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T_idx + 7) / 8), 1,
                        iwr, 3, &iwa, sizeof(iwa));
       } else {
         struct { int32_t m_dim, k_bytes; } iwa{64, 4096 * 2};
-        ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 64 / 8, static_cast<uint32_t>(T), 1,
+        ctx_->dispatch(mod_attn_moe_, "bf16_gemv_bf16", 64 / 8, static_cast<uint32_t>(T_idx), 1,
                        iwr, 3, &iwa, sizeof(iwa));
       }
 
       const int n_tiles = (idx_max_keys + 15) / 16;
-      const bool use_top8 = (T >= 16 && dsa.fi_gate_bf16.handle() != nullptr && dsa.fi_bias_bf16.handle() != nullptr);
+      const bool use_top8 = (T_idx >= 16 && dsa.fi_gate_bf16.handle() != nullptr && dsa.fi_bias_bf16.handle() != nullptr);
       if (use_top8) {
-        hrx_buffer_ref_t fgr[3] = {x_bf16.ref(), dsa.fi_gate_bf16.ref(), scratch_.idx_fi_gates.ref()};
-        if (T >= 32 && has_bf16_wmma_) {
-          struct { int32_t T_d, M, K; } wargs{T, 64, 4096};
-          ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 1, static_cast<uint32_t>((T + 127) / 128), 1,
+        hrx_buffer_ref_t fgr[3] = {xb_idx, dsa.fi_gate_bf16.ref(), fg_idx};
+        if (T_idx >= 32 && has_bf16_wmma_) {
+          struct { int32_t T_d, M, K; } wargs{T_idx, 64, 4096};
+          ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", 1, static_cast<uint32_t>((T_idx + 127) / 128), 1,
                          fgr, 3, &wargs, sizeof(wargs));
         } else {
-          struct { int32_t T_d, m_dim, k_bytes; } fga{T, 64, 4096 * 2};
-          ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
+          struct { int32_t T_d, m_dim, k_bytes; } fga{T_idx, 64, 4096 * 2};
+          ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 64 / 8, static_cast<uint32_t>((T_idx + 7) / 8), 1,
                          fgr, 3, &fga, sizeof(fga));
         }
         uint32_t ws_arg = WSCALE_U32;
-        hrx_buffer_ref_t fsr[5] = {scratch_.idx_fi_gates.ref(), dsa.fi_bias_bf16.ref(), scratch_.idx_w.ref(),
-                                   scratch_.idx_head_ids.ref(), scratch_.idx_w_sel.ref()};
+        hrx_buffer_ref_t fsr[5] = {fg_idx, dsa.fi_bias_bf16.ref(), iw_idx, hi_idx, ws_idx};
         ctx_->dispatch(mod_c128_idx_, "dsa_flashindexer_select_top8_heads",
-                       static_cast<uint32_t>(T), 1, 1, fsr, 5, &ws_arg, 4);
+                       static_cast<uint32_t>(T_idx), 1, 1, fsr, 5, &ws_arg, 4);
       }
       // Bundle P13B: pre-dequant idx_k FP8 -> BF16 + f32 scales ONCE into scratch_.vha_out (0 extra RAM, 0-ULP!)
       static const bool use_p13_idx = (!std::getenv("HTR_P13") || std::atoi(std::getenv("HTR_P13")) != 0);
@@ -2678,7 +2689,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
         const size_t fit = scratch_.idx_scores.size() / (size_t(std::max(idx_max_keys, 1)) * 4ULL);
         score_tile = static_cast<int>(std::max<size_t>(1, std::min<size_t>(score_tile, fit)));
       }
-      for (int t0 = 0; t0 < T; t0 += score_tile) {
+      for (int t0 = t_idx_skip; t0 < T; t0 += score_tile) {
         const int tb = std::min(score_tile, T - t0);
         const size_t toff = static_cast<size_t>(t0);
         hrx_buffer_ref_t q_sl{scratch_.idx_q.handle(), toff * 64ULL * 128ULL * 2ULL, size_t(tb) * 64ULL * 128ULL * 2ULL};
@@ -2924,7 +2935,7 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
     cp_len[i] = has_c128_idx_ ? (p >> 7) : 0;
     ds_sl[i] = p;
     ix_kl[i] = p + 1;
-    if (!use_indexer) {
+    if (!use_indexer || (p + 1 <= 2048)) {
       int dlen = std::min(idx_stride, p + 1);
       ds_len[i] = dlen;
       int32_t* row = ds_idx + size_t(i) * idx_stride;
