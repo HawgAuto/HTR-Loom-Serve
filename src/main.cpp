@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
   std::string host = "0.0.0.0";
   int port = 8000;
   int think_budget = 0;
+  bool has_mbt_flag = false;
   if (const char* e = std::getenv("HTR_THINK_BUDGET"); e && *e) think_budget = std::atoi(e);
 
   for (int i = 1; i < argc; ++i) {
@@ -31,7 +32,7 @@ int main(int argc, char** argv) {
     else if (arg("--port")) port = std::atoi(argv[++i]);
     else if (arg("--max-seqs")) cfg.max_seqs = std::atoi(argv[++i]);
     else if (arg("--max-seq-len")) cfg.max_seq_len = std::atoi(argv[++i]);
-    else if (arg("--max-batch-tokens")) cfg.max_batch_tokens = std::atoi(argv[++i]);
+    else if (arg("--max-batch-tokens")) { cfg.max_batch_tokens = std::atoi(argv[++i]); has_mbt_flag = true; }
     else if (arg("--max-layers")) cfg.max_layers = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--no-experts") == 0) cfg.load_experts = false;
     else if (arg("--draft-dir")) cfg.draft_dir = argv[++i];
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
     else if (arg("--think-budget")) think_budget = std::atoi(argv[++i]);
   }
 
+  if (!has_mbt_flag && cfg.mode == "strix-fullbox") cfg.max_batch_tokens = 4096;
   std::printf("=== htr-loom-serve (bare-host libhrx + native .loom gfx1151) ===\n");
   htr::Ernie55Engine engine(cfg);
   if (!engine.init()) {

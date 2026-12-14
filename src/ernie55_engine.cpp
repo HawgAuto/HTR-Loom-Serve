@@ -615,10 +615,14 @@ void Ernie55Engine::run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16,
     struct { int32_t T_d, M, K; } wargs{T, 1024, 4096};
     ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_f32", (1024 + 255) / 256, static_cast<uint32_t>((T + 63) / 64), 1,
                    grefs, 3, &wargs, sizeof(wargs));
-  } else if (T >= 32 && has_bf16_wmma_) {
+  } else if (T >= 17 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{T, 1024, 4096};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_f32", (1024 + 63) / 64, static_cast<uint32_t>((T + 127) / 128), 1,
                    grefs, 3, &wargs, sizeof(wargs));
+  } else if (T >= 9 && T <= 16 && has_bf16_mt_) {
+    struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t16_r2_f32", 1024 / 16, 1, 1,
+                   grefs, 3, &gargs, sizeof(gargs));
   } else if (T >= 2 && has_bf16_mt_) {
     struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
     ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_f32", 1024 / 8, static_cast<uint32_t>((T + 7) / 8), 1,
@@ -1983,7 +1987,7 @@ void Ernie55Engine::run_dsa_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int
   hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
   ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T * 64), 1, 1, sr, 3);
   hrx_buffer_ref_t dm_r[3] = {scratch_.dsa_q_nope.ref(), dsa.w_uk_bf16.ref(), scratch_.attn_out.ref()};
-  if (T >= 32 && has_bf16_wmma_) {
+  if (T >= 16 && has_bf16_wmma_) {
     struct { int32_t T_d, H, M, K; } wargs{T, 64, 512, 192};
     ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (512 + 63) / 64,
                    static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
@@ -2024,7 +2028,7 @@ void Ernie55Engine::run_dsa_post_proj(int layer_idx, const HrxBuffer& attn_abs_b
     struct { int32_t T_d, H, M, K; } wargs{T, 64, 256, 512};
     ctx_->dispatch(mod_bf16_wmma_v2_, "dsa_batched_bf16_wmma_bm256", (256 + 255) / 256,
                    static_cast<uint32_t>((T + 63) / 64), 64, dm_r, 3, &wargs, sizeof(wargs));
-  } else if (T >= 32 && has_bf16_wmma_) {
+  } else if (T >= 16 && has_bf16_wmma_) {
     struct { int32_t T_d, H, M, K; } wargs{T, 64, 256, 512};
     ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (256 + 63) / 64,
                    static_cast<uint32_t>((T + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
@@ -2616,7 +2620,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   }
   d_mark(d_qb);
   static const bool use_p19_dsa = (!std::getenv("HTR_P19_DSA") || std::atoi(std::getenv("HTR_P19_DSA")) != 0);
-  if (T >= 32 && has_p19_dsa_ && use_p19_dsa) {
+  if (T >= 16 && has_p19_dsa_ && use_p19_dsa) {
     // Bundle P19: Fused Q_nope @ W_UK -> dsa_q_abs_f16[0..511] + Q_pe RoPE -> dsa_q_abs_f16[512..575] (0-ULP, -5 GiB DRAM!)
     hrx_buffer_ref_t dm_r[3] = {scratch_.q_full.ref(), dsa.w_uk_bf16.ref(), scratch_.dsa_q_abs_f16.ref()};
     static const bool use_bf16_v2_wuk = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
@@ -4770,7 +4774,7 @@ GenerationStats Ernie55Engine::generate(const GenerationRequest& req, const Toke
     }
     if (!used_sam && k_cap > 0) {
       if (prob_mode) {
-        run_dspark_draft_prob_sparse(0, next_tok, cur_pos, k_cap, sp, rng, draft_toks, draft_probs, k_eff);
+        run_dspark_draft_prob_sparse(0, next_tok, cur_pos, k_cap, sp, rng, draft_toks, draft_probs, k_eff, allow_sl);
       } else {
         run_dspark_draft(0, next_tok, cur_pos, k_cap, draft_toks, allow_sl);
       }
@@ -4992,7 +4996,7 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
   hrx_buffer_ref_t sr[3] = {scratch_.q_full.ref(), scratch_.dsa_q_nope.ref(), scratch_.dsa_q_pe.ref()};
   ctx_->dispatch(mod_attn_helpers_, "dsa_split_q_bf16", static_cast<uint32_t>(T_total * 64), 1, 1, sr, 3);
   hrx_buffer_ref_t dm_r[3] = {scratch_.dsa_q_nope.ref(), dsa.w_uk_bf16.ref(), scratch_.attn_out.ref()};
-  if (T_total >= 32 && has_bf16_wmma_) {
+  if (T_total >= 16 && has_bf16_wmma_) {
     struct { int32_t T_d, H, M, K; } wargs{T_total, 64, 512, 192};
     ctx_->dispatch(mod_bf16_wmma_, "dsa_batched_bf16_wmma", (512 + 63) / 64,
                    static_cast<uint32_t>((T_total + 127) / 128), 64, dm_r, 3, &wargs, sizeof(wargs));
