@@ -1,0 +1,291 @@
+// ERNIE-5.5 Spec v21.0 E21.2: Register-Cached 4-Wave Top-10 Router (gfx1151, Wave32)
+// Grid: (T, 1, 1), Block: (128, 1, 1) -> 4 waves x 4 experts/thread = 512 experts
+// All 4 (sc, ky) held in 8 VGPRs; zero LDS for sc/ky; double-buffered 256 B LDS wave merge (1 barrier/pick).
+amdgpu.target<gfx1151> @htr_gfx1151 {subgroup_size = 32}
+
+low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_router_split_sigmoid_topk10_v2(
+    %tid: reg<amdgpu.vgpr>,
+    %t_bid: reg<amdgpu.sgpr>,
+    %logits_base: reg<amdgpu.sgpr x2>,
+    %bias_base: reg<amdgpu.sgpr x2>,
+    %scale_base: reg<amdgpu.sgpr x2>,
+    %ids_base: reg<amdgpu.sgpr x2>,
+    %w_base: reg<amdgpu.sgpr x2>) asm {
+  // LDS layout (256 B):
+  //   [0..47]    : ping bank (val[4], id[4], sc[4])
+  //   [64..111]  : pong bank (val[4], id[4], sc[4])
+  //   [128..167] : sel_id[10]
+  //   [168..207] : sel_sc[10]
+  %lds = storage {byte_alignment = 16, byte_length = 256} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  // Move constants up front
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_2_init = s_mov_b32 2
+  %w_x4_s = s_lshl_b32 %w_s, %s_2_init
+  %s_6 = s_mov_b32 6
+  %s_10 = s_mov_b32 10
+  %s_40 = s_mov_b32 40
+  %s_4096 = s_mov_b32 4096
+
+  %row_s = s_mul_i32 %t_bid, %s_4096
+  %row_v = v_mov_b32_copy %row_s
+  %tid_x16 = v_lshlrev_b32_src0_inline %tid, 4
+  %lp_lo = v_add_u32 %row_v, %tid_x16
+  %v_2048 = v_mov_b32 2048
+  %lp_hi = v_add_u32 %lp_lo, %v_2048
+
+  // Up-front vectorized loads: 3 x b128 in flight simultaneously!
+  %l0_q = global_load_b128_saddr %lp_lo, %logits_base
+  %l1_q = global_load_b128_saddr %lp_hi, %logits_base
+  %bi_q = global_load_b128_saddr %tid_x16, %bias_base
+  low.schedule.phase
+
+  %c_nlog2e = v_mov_b32 3216550459
+  %c_one = v_mov_b32 1065353216
+  %c_ninf = v_mov_b32 4048155338
+  %c_maxu = v_mov_b32 2147483647
+  %v_zero = v_mov_b32 0
+  %v_1 = v_mov_b32 1
+  %v_2 = v_mov_b32 2
+  %v_3 = v_mov_b32 3
+
+  %l0_0 = slice %l0_q[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l0_1 = slice %l0_q[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l0_2 = slice %l0_q[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l0_3 = slice %l0_q[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l1_0 = slice %l1_q[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l1_1 = slice %l1_q[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l1_2 = slice %l1_q[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %l1_3 = slice %l1_q[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %bi_0 = slice %bi_q[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %bi_1 = slice %bi_q[1] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %bi_2 = slice %bi_q[2] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %bi_3 = slice %bi_q[3] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+
+  // Split-sigmoid scores + bias-shifted keys (exact instruction sequence as baseline)
+  %n0_0 = v_mul_f32 %l0_0, %c_nlog2e
+  %e0_0 = v_exp_f32 %n0_0
+  %d0_0 = v_add_f32 %c_one, %e0_0
+  %sg0_0 = v_rcp_f32 %d0_0
+  %n1_0 = v_mul_f32 %l1_0, %c_nlog2e
+  %e1_0 = v_exp_f32 %n1_0
+  %d1_0 = v_add_f32 %c_one, %e1_0
+  %sg1_0 = v_rcp_f32 %d1_0
+  %sc_0 = v_add_f32 %sg0_0, %sg1_0
+  %ky_0 = v_add_f32 %sc_0, %bi_0
+
+  %n0_1 = v_mul_f32 %l0_1, %c_nlog2e
+  %e0_1 = v_exp_f32 %n0_1
+  %d0_1 = v_add_f32 %c_one, %e0_1
+  %sg0_1 = v_rcp_f32 %d0_1
+  %n1_1 = v_mul_f32 %l1_1, %c_nlog2e
+  %e1_1 = v_exp_f32 %n1_1
+  %d1_1 = v_add_f32 %c_one, %e1_1
+  %sg1_1 = v_rcp_f32 %d1_1
+  %sc_1 = v_add_f32 %sg0_1, %sg1_1
+  %ky_1 = v_add_f32 %sc_1, %bi_1
+
+  %n0_2 = v_mul_f32 %l0_2, %c_nlog2e
+  %e0_2 = v_exp_f32 %n0_2
+  %d0_2 = v_add_f32 %c_one, %e0_2
+  %sg0_2 = v_rcp_f32 %d0_2
+  %n1_2 = v_mul_f32 %l1_2, %c_nlog2e
+  %e1_2 = v_exp_f32 %n1_2
+  %d1_2 = v_add_f32 %c_one, %e1_2
+  %sg1_2 = v_rcp_f32 %d1_2
+  %sc_2 = v_add_f32 %sg0_2, %sg1_2
+  %ky_2 = v_add_f32 %sc_2, %bi_2
+
+  %n0_3 = v_mul_f32 %l0_3, %c_nlog2e
+  %e0_3 = v_exp_f32 %n0_3
+  %d0_3 = v_add_f32 %c_one, %e0_3
+  %sg0_3 = v_rcp_f32 %d0_3
+  %n1_3 = v_mul_f32 %l1_3, %c_nlog2e
+  %e1_3 = v_exp_f32 %n1_3
+  %d1_3 = v_add_f32 %c_one, %e1_3
+  %sg1_3 = v_rcp_f32 %d1_3
+  %sc_3 = v_add_f32 %sg0_3, %sg1_3
+  %ky_3 = v_add_f32 %sc_3, %bi_3
+
+  %eid_0 = v_lshlrev_b32_src0_inline %tid, 2
+  %eid_1 = v_add_u32 %eid_0, %v_1
+  %eid_2 = v_add_u32 %eid_0, %v_2
+  %eid_3 = v_add_u32 %eid_0, %v_3
+
+  %w_x4_v = v_mov_b32_copy %w_x4_s
+  %v_128 = v_mov_b32 128
+  %v_168 = v_mov_b32 168
+  %sel_id_base = v_add_u32 %lds_base, %v_128
+  %sel_sc_base = v_add_u32 %lds_base, %v_168
+
+  low.br ^pick(%s_0: reg<amdgpu.sgpr>, %v_zero: reg<amdgpu.vgpr>, %ky_0: reg<amdgpu.vgpr>, %ky_1: reg<amdgpu.vgpr>, %ky_2: reg<amdgpu.vgpr>, %ky_3: reg<amdgpu.vgpr>)
+^pick(%r: reg<amdgpu.sgpr>, %sum_s: reg<amdgpu.vgpr>, %k0: reg<amdgpu.vgpr>, %k1: reg<amdgpu.vgpr>, %k2: reg<amdgpu.vgpr>, %k3: reg<amdgpu.vgpr>):
+  %more_p = s_cmp_lt_u32 %r, %s_10
+  low.cond_br %more_p, ^pbody, ^pdone : reg<amdgpu.scc>
+^pbody:
+  // 1) Local 4-element argmax (strict > breaks ties by smaller eid)
+  %gt1 = v_cmp_gt_f32 %k1, %k0
+  %bv1 = v_cndmask_b32 %k0, %k1, %gt1
+  %bi1 = v_cndmask_b32 %eid_0, %eid_1, %gt1
+  %bs1 = v_cndmask_b32 %sc_0, %sc_1, %gt1
+
+  %gt2 = v_cmp_gt_f32 %k2, %bv1
+  %bv2 = v_cndmask_b32 %bv1, %k2, %gt2
+  %bi2 = v_cndmask_b32 %bi1, %eid_2, %gt2
+  %bs2 = v_cndmask_b32 %bs1, %sc_2, %gt2
+
+  %gt3 = v_cmp_gt_f32 %k3, %bv2
+  %bv = v_cndmask_b32 %bv2, %k3, %gt3
+  %bi = v_cndmask_b32 %bi2, %eid_3, %gt3
+  %bs = v_cndmask_b32 %bs2, %sc_3, %gt3
+
+  // 2) Wave32 max(bv)
+  %mx1_p = v_mov_b32_dpp16 %bv {dpp_ctrl = 353}
+  %mx1 = v_max_f32 %bv, %mx1_p
+  %mx2_p = v_mov_b32_dpp16 %mx1 {dpp_ctrl = 354}
+  %mx2 = v_max_f32 %mx1, %mx2_p
+  %mx4_p = v_mov_b32_dpp16 %mx2 {dpp_ctrl = 356}
+  %mx4 = v_max_f32 %mx2, %mx4_p
+  %mx8_p = v_mov_b32_dpp16 %mx4 {dpp_ctrl = 360}
+  %mx8 = v_max_f32 %mx4, %mx8_p
+  %mx16_p = v_permlanex16_b32_src12_inline %mx8, 0, 0
+  %wmax = v_max_f32 %mx8, %mx16_p
+
+  // 3) Wave32 smallest-ID tie-break
+  %eq = v_cmp_eq_f32 %bv, %wmax
+  %cidx = v_cndmask_b32 %c_maxu, %bi, %eq
+  %mn1_p = v_mov_b32_dpp16 %cidx {dpp_ctrl = 353}
+  %mn1 = v_min_u32 %cidx, %mn1_p
+  %mn2_p = v_mov_b32_dpp16 %mn1 {dpp_ctrl = 354}
+  %mn2 = v_min_u32 %mn1, %mn2_p
+  %mn4_p = v_mov_b32_dpp16 %mn2 {dpp_ctrl = 356}
+  %mn4 = v_min_u32 %mn2, %mn4_p
+  %mn8_p = v_mov_b32_dpp16 %mn4 {dpp_ctrl = 360}
+  %mn8 = v_min_u32 %mn4, %mn8_p
+  %mn16_p = v_permlanex16_b32_src12_inline %mn8, 0, 0
+  %wid = v_min_u32 %mn8, %mn16_p
+
+  // 4) Extract exact winning sc via wave OR (unique lane has bi == wid!)
+  %is_w = v_cmp_eq_i32 %bi, %wid
+  %wsc0 = v_cndmask_b32 %v_zero, %bs, %is_w
+  %or1_p = v_mov_b32_dpp16 %wsc0 {dpp_ctrl = 353}
+  %or1 = v_or_b32 %wsc0, %or1_p
+  %or2_p = v_mov_b32_dpp16 %or1 {dpp_ctrl = 354}
+  %or2 = v_or_b32 %or1, %or2_p
+  %or4_p = v_mov_b32_dpp16 %or2 {dpp_ctrl = 356}
+  %or4 = v_or_b32 %or2, %or4_p
+  %or8_p = v_mov_b32_dpp16 %or4 {dpp_ctrl = 360}
+  %or8 = v_or_b32 %or4, %or8_p
+  %or16_p = v_permlanex16_b32_src12_inline %or8, 0, 0
+  %wsc = v_or_b32 %or8, %or16_p
+
+  // 5) Write wave winner to double-buffered LDS bank ((r & 1) * 64)
+  %rb = s_and_b32 %r, %s_1
+  %boff_s = s_lshl_b32 %rb, %s_6
+  %boff_v = v_mov_b32_copy %boff_s
+  %bank_base = v_add_u32 %lds_base, %boff_v
+  %wr_ad = v_add_u32 %bank_base, %w_x4_v
+  ds_write_b32 %wr_ad, %wmax {offset = 0}
+  ds_write_b32 %wr_ad, %wid {offset = 16}
+  ds_write_b32 %wr_ad, %wsc {offset = 32}
+  s_barrier
+
+  // 6) Merge 4 wave winners (wave 0..3 in ascending ID order -> strict > breaks ties by smaller ID!)
+  %wv0 = ds_read_b32 %bank_base {offset = 0}
+  %wv1 = ds_read_b32 %bank_base {offset = 4}
+  %wv2 = ds_read_b32 %bank_base {offset = 8}
+  %wv3 = ds_read_b32 %bank_base {offset = 12}
+  %wi0 = ds_read_b32 %bank_base {offset = 16}
+  %wi1 = ds_read_b32 %bank_base {offset = 20}
+  %wi2 = ds_read_b32 %bank_base {offset = 24}
+  %wi3 = ds_read_b32 %bank_base {offset = 28}
+  %ws0 = ds_read_b32 %bank_base {offset = 32}
+  %ws1 = ds_read_b32 %bank_base {offset = 36}
+  %ws2 = ds_read_b32 %bank_base {offset = 40}
+  %ws3 = ds_read_b32 %bank_base {offset = 44}
+  low.schedule.phase
+
+  %m1 = v_cmp_gt_f32 %wv1, %wv0
+  %gv1 = v_cndmask_b32 %wv0, %wv1, %m1
+  %gi1 = v_cndmask_b32 %wi0, %wi1, %m1
+  %gs1 = v_cndmask_b32 %ws0, %ws1, %m1
+
+  %m2 = v_cmp_gt_f32 %wv2, %gv1
+  %gv2 = v_cndmask_b32 %gv1, %wv2, %m2
+  %gi2 = v_cndmask_b32 %gi1, %wi2, %m2
+  %gs2 = v_cndmask_b32 %gs1, %ws2, %m2
+
+  %m3 = v_cmp_gt_f32 %wv3, %gv2
+  %gid = v_cndmask_b32 %gi2, %wi3, %m3
+  %gsc = v_cndmask_b32 %gs2, %ws3, %m3
+
+  // Record winner in LDS[128..207] (all lanes write same value -> wait: only wave 0 writes!)
+  %r_v = v_mov_b32_copy %r
+  %r_x4 = v_lshlrev_b32_src0_inline %r_v, 2
+  %sid_p = v_add_u32 %sel_id_base, %r_x4
+  %ssc_p = v_add_u32 %sel_sc_base, %r_x4
+  ds_write_b32 %sid_p, %gid
+  ds_write_b32 %ssc_p, %gsc
+
+  // Mask winning expert purely in registers!
+  %mk0 = v_cmp_eq_i32 %eid_0, %gid
+  %k0_n = v_cndmask_b32 %k0, %c_ninf, %mk0
+  %mk1 = v_cmp_eq_i32 %eid_1, %gid
+  %k1_n = v_cndmask_b32 %k1, %c_ninf, %mk1
+  %mk2 = v_cmp_eq_i32 %eid_2, %gid
+  %k2_n = v_cndmask_b32 %k2, %c_ninf, %mk2
+  %mk3 = v_cmp_eq_i32 %eid_3, %gid
+  %k3_n = v_cndmask_b32 %k3, %c_ninf, %mk3
+
+  %sum_n = v_add_f32 %sum_s, %gsc
+  %r_n = s_add_u32 %r, %s_1
+  low.br ^pick(%r_n: reg<amdgpu.sgpr>, %sum_n: reg<amdgpu.vgpr>, %k0_n: reg<amdgpu.vgpr>, %k1_n: reg<amdgpu.vgpr>, %k2_n: reg<amdgpu.vgpr>, %k3_n: reg<amdgpu.vgpr>)
+^pdone:
+  %is_w0 = s_cmp_eq_i32 %w_s, %s_0
+  low.cond_br %is_w0, ^ep_w0, ^ep_done : reg<amdgpu.scc>
+^ep_w0:
+  %c_eps = v_mov_b32 507307272
+  %denom = v_max_f32 %sum_s, %c_eps
+  %inv_sum = v_rcp_f32 %denom
+  %v_9 = v_mov_b32 9
+  %l9 = v_min_u32 %lane, %v_9
+  %l9_x4 = v_lshlrev_b32_src0_inline %l9, 2
+  %id_lds = v_add_u32 %sel_id_base, %l9_x4
+  %sc_lds = v_add_u32 %sel_sc_base, %l9_x4
+  %out_id = ds_read_b32 %id_lds
+  %out_sc = ds_read_b32 %sc_lds
+  low.schedule.phase
+  %oid_x4 = v_lshlrev_b32_src0_inline %out_id, 2
+  %g_scale = global_load_b32_saddr %oid_x4, %scale_base
+  low.schedule.phase
+  %w_norm = v_mul_f32 %out_sc, %inv_sum
+  %w_fin = v_mul_f32 %w_norm, %g_scale
+  %out_row_s = s_mul_i32 %t_bid, %s_40
+  %out_row_v = v_mov_b32_copy %out_row_s
+  %out_addr = v_add_u32 %out_row_v, %l9_x4
+  global_store_b32_saddr %out_addr, %out_id, %ids_base
+  global_store_b32_saddr %out_addr, %w_fin, %w_base
+  low.br ^ep_done
+^ep_done:
+  return
+}
+
+kernel.def export("router_split_sigmoid_topk10_v2") @router_split_sigmoid_topk10_v2(%T: index) {
+  %one = index.constant 1 : index
+  %b128 = index.constant 128 : index
+  kernel.launch.config workgroups(%T, %one, %one) workgroup_size(%b128, %one, %one) : index
+} launch(%logits: buffer, %bias: buffer, %scale: buffer, %ids: buffer, %w: buffer) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_router_split_sigmoid_topk10_v2(%tv, %bx32, %logits, %bias, %scale, %ids, %w)
+      : (vector<1xi32>, i32, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

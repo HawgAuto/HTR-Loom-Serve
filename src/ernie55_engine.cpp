@@ -179,6 +179,9 @@ bool Ernie55Engine::init() {
   has_moe_dedup8_ = try_load_module("ernie_ops_moe_dedup8.hsaco", mod_moe_dedup8_);
   has_moe_dedup16_ = try_load_module("ernie_ops_moe_dedup16.hsaco", mod_moe_dedup16_);
   has_moe_wmma16_  = try_load_module("ernie_ops_moe_wmma16.hsaco", mod_moe_wmma16_);
+  has_router_v21_  = try_load_module("ernie_ops_router_v21.hsaco", mod_router_v21_);
+  has_mhc_v21_     = try_load_module("ernie_mhc_v21.hsaco", mod_mhc_v21_);
+  has_hca_s1_v21_  = try_load_module("ernie_hca_s1_v21.hsaco", mod_hca_s1_v21_);
   has_sparse_filter_ = try_load_module("ernie_ops_sparse_filter.hsaco", mod_sparse_filter_);
   has_c128_idx_   = try_load_module("ernie_ops_c128_indexer.hsaco", mod_c128_idx_);
   has_bf16_wmma_  = try_load_module("ernie_ops_bf16_wmma.hsaco", mod_bf16_wmma_);
@@ -363,8 +366,14 @@ void Ernie55Engine::run_mhc_proj_and_pre(const MhcWeights& hc, const HrxBuffer& 
   hrx_buffer_ref_t r_pre[8] = {
       scratch_.mhc_part.ref(), res_in.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
       norm_w.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), scratch_.layer_in.ref()};
-  ctx_->dispatch(mod_mhc_prod_, "mhc_sinkhorn_pre_bf16", static_cast<uint32_t>(T), 1, 1,
-                 r_pre, 8, &sk_iters, 4);
+  static const bool use_e21_mhc0 = (!std::getenv("HTR_E21_MHC") || std::atoi(std::getenv("HTR_E21_MHC")) != 0);
+  if (has_mhc_v21_ && use_e21_mhc0) {
+    ctx_->dispatch(mod_mhc_v21_, "mhc_sinkhorn_pre_v21_bf16", static_cast<uint32_t>(T), 1, 1,
+                   r_pre, 8, &sk_iters, 4);
+  } else {
+    ctx_->dispatch(mod_mhc_prod_, "mhc_sinkhorn_pre_bf16", static_cast<uint32_t>(T), 1, 1,
+                   r_pre, 8, &sk_iters, 4);
+  }
 }
 
 void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBuffer& res_in,
@@ -417,19 +426,33 @@ void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBu
     const char* ev = std::getenv("HTR_MHC_BT16_MIN_T");
     return ev ? std::max(1, std::atoi(ev)) : 5;
   }();
+  static const bool use_e21_mhc = (!std::getenv("HTR_E21_MHC") || std::atoi(std::getenv("HTR_E21_MHC")) != 0);
   if (use_mhc_bt16 && T >= cfg_mhc_bt16_min_t) {
     uint32_t gy16 = static_cast<uint32_t>((T + 15) / 16);
-    ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16_bt16", 32, gy16, 1, r_pp, 7, &t_arg, 4);
+    if (has_mhc_v21_ && use_e21_mhc) {
+      ctx_->dispatch(mod_mhc_v21_, "mhc_post_proj_v21_bt16", 32, gy16, 1, r_pp, 7, &t_arg, 4);
+    } else {
+      ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16_bt16", 32, gy16, 1, r_pp, 7, &t_arg, 4);
+    }
   } else {
     uint32_t gy = static_cast<uint32_t>((T + 3) / 4);
-    ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16", 32, gy, 1, r_pp, 7, &t_arg, 4);
+    if (has_mhc_v21_ && use_e21_mhc) {
+      ctx_->dispatch(mod_mhc_v21_, "mhc_post_proj_v21_bf16", 32, gy, 1, r_pp, 7, &t_arg, 4);
+    } else {
+      ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16", 32, gy, 1, r_pp, 7, &t_arg, 4);
+    }
   }
 
   hrx_buffer_ref_t r_pre[8] = {
       scratch_.mhc_part.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
       norm_w.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(), scratch_.layer_in.ref()};
-  ctx_->dispatch(mod_mhc_prod_, "mhc_sinkhorn_pre_bf16", static_cast<uint32_t>(T), 1, 1,
-                 r_pre, 8, &sk_iters, 4);
+  if (has_mhc_v21_ && use_e21_mhc) {
+    ctx_->dispatch(mod_mhc_v21_, "mhc_sinkhorn_pre_v21_bf16", static_cast<uint32_t>(T), 1, 1,
+                   r_pre, 8, &sk_iters, 4);
+  } else {
+    ctx_->dispatch(mod_mhc_prod_, "mhc_sinkhorn_pre_bf16", static_cast<uint32_t>(T), 1, 1,
+                   r_pre, 8, &sk_iters, 4);
+  }
 }
 
 void Ernie55Engine::run_mhc_post_only(const HrxBuffer& sub_out, const HrxBuffer& res_in,
@@ -687,7 +710,12 @@ void Ernie55Engine::run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16,
   }
   hrx_buffer_ref_t rrefs[5] = {scratch_.router_logits.ref(), moe.e_bias_f32.ref(),
                                moe.routed_scale_f32.ref(), scratch_.topk_ids.ref(), scratch_.topk_w.ref()};
-  ctx_->dispatch(mod_attn_moe_, "router_split_sigmoid_topk10", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+  static const bool use_e21_router = (!std::getenv("HTR_E21_ROUTER") || std::atoi(std::getenv("HTR_E21_ROUTER")) != 0);
+  if (has_router_v21_ && use_e21_router) {
+    ctx_->dispatch(mod_router_v21_, "router_split_sigmoid_topk10_v2", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+  } else {
+    ctx_->dispatch(mod_attn_moe_, "router_split_sigmoid_topk10", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+  }
 }
 
 void Ernie55Engine::run_moe_block(int layer_idx, const HrxBuffer& x_bf16,
@@ -780,7 +808,12 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
                       static_cast<uint32_t>((T + 127) / 128), 1, grefs, 3, &wargs_rt, sizeof(wargs_rt));
     hrx_buffer_ref_t rrefs[5] = {scratch_.router_logits.ref(), moe.e_bias_f32.ref(),
                                  moe.routed_scale_f32.ref(), scratch_.topk_ids.ref(), scratch_.topk_w.ref()};
-    ctx_->dispatch_q2(mod_attn_moe_, "router_split_sigmoid_topk10", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+    static const bool use_e21_router_q2 = (!std::getenv("HTR_E21_ROUTER") || std::atoi(std::getenv("HTR_E21_ROUTER")) != 0);
+    if (has_router_v21_ && use_e21_router_q2) {
+      ctx_->dispatch_q2(mod_router_v21_, "router_split_sigmoid_topk10_v2", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+    } else {
+      ctx_->dispatch_q2(mod_attn_moe_, "router_split_sigmoid_topk10", static_cast<uint32_t>(T), 1, 1, rrefs, 5);
+    }
     hrx_buffer_ref_t brefs_rt[6] = {
         scratch_.topk_ids.ref(), scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(),
         scratch_.moe_grp_cnt.ref(), scratch_.moe_sorted.ref(), scratch_.moe_num_grp.ref()};
@@ -2463,20 +2496,36 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
                      prefs, 7, &pargs, sizeof(pargs));
     }
   } else {
-    const int32_t S_SHIFT = (T == 1) ? 3 : 2;  // S = 8 splits for T=1 (1.45x faster!), S = 4 for T>=2
-    const int32_t S_VAL = 1 << S_SHIFT;
-    struct { int32_t swa_mask, s_shift; uint32_t scale_u32; } dargs{swa_mask, S_SHIFT, hca_scale_u32};
-    hrx_buffer_ref_t drefs[9] = {scratch_.q_full.ref(), swa_ref, cmp_ref,
-                                 scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
-                                 scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
-    ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial", static_cast<uint32_t>(T), 4, S_VAL,
-                   drefs, 9, &dargs, sizeof(dargs));
-    struct { int32_t S, do_inv_rope; } rargs{S_VAL, 1};
-    hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
-                                 hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
-                                 scratch_.attn_out.ref()};
-    ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T), 64, 1,
-                   rrefs, 7, &rargs, sizeof(rargs));
+    static const bool use_e21_hca = (!std::getenv("HTR_E21_HCA_S1") || std::atoi(std::getenv("HTR_E21_HCA_S1")) != 0);
+    if (has_hca_s1_v21_ && use_e21_hca && T >= 12 && T <= 30) {
+      struct { int32_t swa_mask; uint32_t scale_u32; int32_t do_inv_rope; } s1a{swa_mask, hca_scale_u32, 1};
+      hrx_buffer_ref_t s1refs[10] = {scratch_.q_full.ref(), swa_ref, cmp_ref,
+                                     scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
+                                     hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
+                                     scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_hca_s1_v21_, "hca_decode_fp8_s1_bf16", static_cast<uint32_t>(T), 4, 1,
+                     s1refs, 10, &s1a, sizeof(s1a));
+    } else {
+      const int32_t S_SHIFT = (T == 1) ? 3 : ((has_hca_s1_v21_ && use_e21_hca && T >= 6) ? 1 : 2);
+      const int32_t S_VAL = 1 << S_SHIFT;
+      struct { int32_t swa_mask, s_shift; uint32_t scale_u32; } dargs{swa_mask, S_SHIFT, hca_scale_u32};
+      hrx_buffer_ref_t drefs[9] = {scratch_.q_full.ref(), swa_ref, cmp_ref,
+                                   scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
+                                   scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+      if (has_hca_s1_v21_ && use_e21_hca) {
+        ctx_->dispatch(mod_hca_s1_v21_, "hca_decode_fp8_partial_v21", static_cast<uint32_t>(T), 4, S_VAL,
+                       drefs, 9, &dargs, sizeof(dargs));
+      } else {
+        ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial", static_cast<uint32_t>(T), 4, S_VAL,
+                       drefs, 9, &dargs, sizeof(dargs));
+      }
+      struct { int32_t S, do_inv_rope; } rargs{S_VAL, 1};
+      hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                                   hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
+                                   scratch_.attn_out.ref()};
+      ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T), 64, 1,
+                     rrefs, 7, &rargs, sizeof(rargs));
+    }
   }
 
   h_mark(h_attn);
@@ -5012,8 +5061,9 @@ void Ernie55Engine::run_hca_layer_batch(const HcaAttnWeights& hca, const HcaLaye
   const int32_t cmp_seq_stride = kv_.max_comp * 584;
   const uint32_t hca_scale_u32 = f32_bits(1.0f / 22.627416997969522f);
   const int32_t swa_mask = kv_.swa_cap - 1;
-  constexpr int32_t S_SHIFT = 2;
-  constexpr int32_t S_VAL = 1 << S_SHIFT;
+  static const bool use_e21_hca_b = (!std::getenv("HTR_E21_HCA_S1") || std::atoi(std::getenv("HTR_E21_HCA_S1")) != 0);
+  const int32_t S_SHIFT = (has_hca_s1_v21_ && use_e21_hca_b && T_total >= 6) ? 1 : 2;
+  const int32_t S_VAL = 1 << S_SHIFT;
   uint32_t eps_u32 = f32_bits(1e-6f);
   const bool use_dag = (ctx_->capturing_graph() && T_total <= 64);
 
@@ -5072,21 +5122,37 @@ void Ernie55Engine::run_hca_layer_batch(const HcaAttnWeights& hca, const HcaLaye
   }
   if (use_dag) ctx_->graph_fork_join();
 
-  struct { int32_t swa_mask, s_shift; uint32_t scale_u32; int32_t swa_stride, cmp_stride; } bdargs{
-      swa_mask, S_SHIFT, hca_scale_u32, swa_seq_stride, cmp_seq_stride};
-  hrx_buffer_ref_t bdrefs[10] = {scratch_.q_full.ref(), lkv.swa_kv.ref(), lkv.comp_kv.ref(),
-                                 scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
-                                 scratch_.seq_ids.ref(), scratch_.attn_part_o.ref(),
-                                 scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
-  ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial_batch", static_cast<uint32_t>(T_total), 4, S_VAL,
-                 bdrefs, 10, &bdargs, sizeof(bdargs));
+  if (has_hca_s1_v21_ && use_e21_hca_b && T_total >= 12 && T_total <= 30) {
+    struct { int32_t swa_mask; uint32_t scale_u32; int32_t swa_stride, cmp_stride, do_inv_rope; } s1a{
+        swa_mask, hca_scale_u32, swa_seq_stride, cmp_seq_stride, 1};
+    hrx_buffer_ref_t s1refs[11] = {scratch_.q_full.ref(), lkv.swa_kv.ref(), lkv.comp_kv.ref(),
+                                   scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
+                                   scratch_.seq_ids.ref(), hca.attn_sink.ref(), scratch_.positions.ref(),
+                                   kv_.rope_hca_cs.ref(), scratch_.attn_out.ref()};
+    ctx_->dispatch(mod_hca_s1_v21_, "hca_decode_fp8_s1_batch_bf16", static_cast<uint32_t>(T_total), 4, 1,
+                   s1refs, 11, &s1a, sizeof(s1a));
+  } else {
+    struct { int32_t swa_mask, s_shift; uint32_t scale_u32; int32_t swa_stride, cmp_stride; } bdargs{
+        swa_mask, S_SHIFT, hca_scale_u32, swa_seq_stride, cmp_seq_stride};
+    hrx_buffer_ref_t bdrefs[10] = {scratch_.q_full.ref(), lkv.swa_kv.ref(), lkv.comp_kv.ref(),
+                                   scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
+                                   scratch_.seq_ids.ref(), scratch_.attn_part_o.ref(),
+                                   scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref()};
+    if (has_hca_s1_v21_ && use_e21_hca_b) {
+      ctx_->dispatch(mod_hca_s1_v21_, "hca_decode_fp8_partial_v21_batch", static_cast<uint32_t>(T_total), 4, S_VAL,
+                     bdrefs, 10, &bdargs, sizeof(bdargs));
+    } else {
+      ctx_->dispatch(mod_hca_prod_, "hca_decode_fp8_partial_batch", static_cast<uint32_t>(T_total), 4, S_VAL,
+                     bdrefs, 10, &bdargs, sizeof(bdargs));
+    }
 
-  struct { int32_t S, do_inv_rope; } rargs{S_VAL, 1};
-  hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
-                               hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
-                               scratch_.attn_out.ref()};
-  ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T_total), 64, 1,
-                 rrefs, 7, &rargs, sizeof(rargs));
+    struct { int32_t S, do_inv_rope; } rargs{S_VAL, 1};
+    hrx_buffer_ref_t rrefs[7] = {scratch_.attn_part_o.ref(), scratch_.attn_part_m.ref(), scratch_.attn_part_l.ref(),
+                                 hca.attn_sink.ref(), scratch_.positions.ref(), kv_.rope_hca_cs.ref(),
+                                 scratch_.attn_out.ref()};
+    ctx_->dispatch(mod_hca_prod_, "hca_decode_split_reduce_bf16", static_cast<uint32_t>(T_total), 64, 1,
+                   rrefs, 7, &rargs, sizeof(rargs));
+  }
 
   // 3) Batched post-projections (VHA + 8-group wo_a + sigmoid_mul + wo_b) across ALL T_total tokens!
   run_hca_post_proj_w(hca, scratch_.attn_out, out_bf16, T_total);

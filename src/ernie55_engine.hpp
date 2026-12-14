@@ -395,6 +395,9 @@ class Ernie55Engine {
   HrxModule mod_moe_dedup8_;
   HrxModule mod_moe_dedup16_;
   HrxModule mod_moe_wmma16_;
+  HrxModule mod_router_v21_;
+  HrxModule mod_mhc_v21_;
+  HrxModule mod_hca_s1_v21_;
   HrxModule mod_sparse_filter_;
   HrxModule mod_c128_idx_;
   HrxModule mod_bf16_wmma_;
@@ -433,6 +436,9 @@ class Ernie55Engine {
   bool has_moe_dedup8_ = false;
   bool has_moe_dedup16_ = false;
   bool has_moe_wmma16_ = false;
+  bool has_router_v21_ = false;
+  bool has_mhc_v21_ = false;
+  bool has_hca_s1_v21_ = false;
   bool has_sparse_filter_ = false;
   int sf_override_ = -1;
   mutable uint64_t sf_hits_ = 0, sf_ovfs_ = 0, sf_cand_sum_ = 0;
