@@ -209,6 +209,12 @@ bool Ernie55Engine::init() {
   has_p29_dspark_  = try_load_module("ernie_ops_p29_dspark.hsaco", mod_p29_dspark_);
   has_p30_moe_     = try_load_module("ernie_ops_p30_moe_v2.hsaco", mod_p30_moe_);
   has_hca_p31_     = try_load_module("ernie_hca_p31.hsaco", mod_hca_p31_);
+  has_mhc_v24_     = try_load_module("ernie_mhc_fused_v24.hsaco", mod_mhc_v24_);
+  has_hca_v24_     = try_load_module("ernie_hca_v24.hsaco", mod_hca_v24_);
+  has_dsa_v24_     = try_load_module("ernie_dsa_f16_v24.hsaco", mod_dsa_v24_);
+  use_e24_mhc_     = (!std::getenv("HTR_E24_MHC") || std::atoi(std::getenv("HTR_E24_MHC")) != 0);
+  use_e24_hca_     = (!std::getenv("HTR_E24_HCA") || std::atoi(std::getenv("HTR_E24_HCA")) != 0);
+  use_e24_dsa_     = (!std::getenv("HTR_E24_DSA") || std::atoi(std::getenv("HTR_E24_DSA")) != 0);
   has_p33_moe_     = try_load_module("ernie_ops_p33_moe.hsaco", mod_p33_moe_);
   has_p35_idx_     = try_load_module("ernie_dsa_idx_p35.hsaco", mod_p35_idx_);
   hca_layer_ids_.clear();
@@ -390,8 +396,13 @@ void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBu
         sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
         hc.fn_bf16.ref(), res_out.ref(), hc.scale_f32.ref(), hc.base_f32.ref(),
         norm_w.ref(), scratch_.layer_in.ref()};
-    ctx_->dispatch(mod_mhc_p14_, "mhc_fused_post_sinkhorn_pre_dot2_bf16",
-                   static_cast<uint32_t>((T + 1) / 2), 1, 1, r_fus, 10, &fargs, sizeof(fargs));
+    if (has_mhc_v24_ && use_e24_mhc_) {
+      ctx_->dispatch(mod_mhc_v24_, "mhc_fused_v24_nt2_bf16",
+                     static_cast<uint32_t>((T + 1) / 2), 1, 1, r_fus, 10, &fargs, sizeof(fargs));
+    } else {
+      ctx_->dispatch(mod_mhc_p14_, "mhc_fused_post_sinkhorn_pre_dot2_bf16",
+                     static_cast<uint32_t>((T + 1) / 2), 1, 1, r_fus, 10, &fargs, sizeof(fargs));
+    }
     return;
   }
   if (T >= 128 && has_mhc_prefill_ && has_bf16_wmma_) {
@@ -2629,7 +2640,10 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
         static const bool use_p31_hca = (!std::getenv("HTR_P31_HCA") || std::atoi(std::getenv("HTR_P31_HCA")) != 0);
         struct { int32_t T_dim, pos_start, swa_mask; uint32_t scale_u32; int32_t do_inv_rope, do_qnorm_rope; } p17a{
             T, start_pos, swa_mask, hca_scale_u32, 1, 1};
-        if (has_hca_p31_ && use_p31_hca) {
+        if (has_hca_v24_ && use_e24_hca_ && use_p31_hca) {
+          ctx_->dispatch(mod_hca_v24_, "hca_prefill_v24_c2_bf16", static_cast<uint32_t>(T), 1, 1,
+                         prefs, 7, &p17a, sizeof(p17a));
+        } else if (has_hca_p31_ && use_p31_hca) {
           ctx_->dispatch(mod_hca_p31_, "hca_prefill_64h_1t_bk32_bf16", static_cast<uint32_t>(T), 1, 1,
                          prefs, 7, &p17a, sizeof(p17a));
         } else {
@@ -3245,7 +3259,10 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
       hrx_buffer_ref_t frefs[6] = {scratch_.dsa_q_abs_f16.ref(), scratch_.attn_out.ref(), scratch_.dsa_idx.ref(),
                                    scratch_.dsa_lens.ref(), dsa.softmax_offset.ref(), scratch_.vha_out.ref()};
       static const bool use_p23_dsa = (!std::getenv("HTR_P23_DSA") || std::atoi(std::getenv("HTR_P23_DSA")) != 0);
-      if (has_p23_dsa_ && use_p23_dsa) {
+      if (has_dsa_v24_ && use_e24_dsa_ && use_p23_dsa) {
+        ctx_->dispatch(mod_dsa_v24_, "dsa_prefill_v24_c1a_bf16", static_cast<uint32_t>(T), 1, 1,
+                       frefs, 6, &fargs, sizeof(fargs));
+      } else if (has_p23_dsa_ && use_p23_dsa) {
         ctx_->dispatch(mod_p23_dsa_, "dsa_prefill_f16_bk32_wmma_bf16", static_cast<uint32_t>(T), 1, 1,
                        frefs, 6, &fargs, sizeof(fargs));
       } else {
