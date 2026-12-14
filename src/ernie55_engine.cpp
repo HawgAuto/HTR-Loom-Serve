@@ -412,7 +412,11 @@ void Ernie55Engine::run_mhc_fused_post_pre(const HrxBuffer& sub_out, const HrxBu
   hrx_buffer_ref_t r_pp[7] = {
       sub_out.ref(), res_in.ref(), scratch_.post_mix.ref(), scratch_.comb_mix.ref(),
       hc.fn_bf16.ref(), res_out.ref(), scratch_.mhc_part.ref()};
-  if (use_mhc_bt16 && T >= 17) {
+  static const int cfg_mhc_bt16_min_t = []() {
+    const char* ev = std::getenv("HTR_MHC_BT16_MIN_T");
+    return ev ? std::max(1, std::atoi(ev)) : 5;
+  }();
+  if (use_mhc_bt16 && T >= cfg_mhc_bt16_min_t) {
     uint32_t gy16 = static_cast<uint32_t>((T + 15) / 16);
     ctx_->dispatch(mod_mhc_prod_, "mhc_post_proj_bf16_bt16", 32, gy16, 1, r_pp, 7, &t_arg, 4);
   } else {
@@ -595,11 +599,54 @@ void Ernie55Engine::run_htr_k5_linear(const HtrLinearWeight& w, const HrxBuffer&
   run_htr_k5_linear_ref(w, x_bf16.ref(), out_bf16.ref(), T, add_out, m_override, xt_slot, pre_rotated, pre_rotated_i8);
 }
 
+void Ernie55Engine::run_fwht128_su2(const HrxBuffer& x_bf16, const HrxBuffer& su0, const HrxBuffer& su1,
+                                    int slot0, int slot1, int T, int N_in) {
+  auto slot_ref = [&](int s) -> hrx_buffer_ref_t {
+    return (s >= 1 && s <= 3) ? scratch_.xt_f16_dec[s - 1].ref() : scratch_.xt_f16.ref();
+  };
+  int32_t n_arg = N_in;
+  hrx_buffer_ref_t refs[5] = {x_bf16.ref(), su0.ref(), su1.ref(), slot_ref(slot0), slot_ref(slot1)};
+  ctx_->dispatch(mod_bf16_mt_, "htr_fwht128_su2_bf16_to_f16",
+                 static_cast<uint32_t>(N_in / 128), static_cast<uint32_t>(T), 1, refs, 5, &n_arg, 4);
+}
+
+void Ernie55Engine::run_fwht128_su3(const HrxBuffer& x_bf16, const HrxBuffer& su0, const HrxBuffer& su1,
+                                    const HrxBuffer& su2, int slot0, int slot1, int slot2, int T, int N_in) {
+  auto slot_ref = [&](int s) -> hrx_buffer_ref_t {
+    return (s >= 1 && s <= 3) ? scratch_.xt_f16_dec[s - 1].ref() : scratch_.xt_f16.ref();
+  };
+  int32_t n_arg = N_in;
+  hrx_buffer_ref_t refs[7] = {x_bf16.ref(), su0.ref(), su1.ref(), su2.ref(),
+                              slot_ref(slot0), slot_ref(slot1), slot_ref(slot2)};
+  ctx_->dispatch(mod_bf16_mt_, "htr_fwht128_su3_bf16_to_f16",
+                 static_cast<uint32_t>(N_in / 128), static_cast<uint32_t>(T), 1, refs, 7, &n_arg, 4);
+}
+
+void Ernie55Engine::run_fwht128_su4(const HrxBuffer& x_bf16, const HrxBuffer& su0, const HrxBuffer& su1,
+                                    const HrxBuffer& su2, const HrxBuffer& su3,
+                                    int slot0, int slot1, int slot2, int slot3, int T, int N_in) {
+  auto slot_ref = [&](int s) -> hrx_buffer_ref_t {
+    return (s >= 1 && s <= 3) ? scratch_.xt_f16_dec[s - 1].ref() : scratch_.xt_f16.ref();
+  };
+  int32_t n_arg = N_in;
+  hrx_buffer_ref_t refs[9] = {x_bf16.ref(), su0.ref(), su1.ref(), su2.ref(), su3.ref(),
+                              slot_ref(slot0), slot_ref(slot1), slot_ref(slot2), slot_ref(slot3)};
+  ctx_->dispatch(mod_bf16_mt_, "htr_fwht128_su4_bf16_to_f16",
+                 static_cast<uint32_t>(N_in / 128), static_cast<uint32_t>(T), 1, refs, 9, &n_arg, 4);
+}
+
 void Ernie55Engine::run_dense_mlp(int layer_idx, const HrxBuffer& x_bf16,
                                   const HrxBuffer& out_bf16, int T) {
   const auto& mlp = weights_.layers[layer_idx].dense_mlp;
-  run_htr_k5_linear(mlp.gate_proj, x_bf16, scratch_.mlp_g, T, false);
-  run_htr_k5_linear(mlp.up_proj, x_bf16, scratch_.mlp_u, T, false);
+  static const bool use_e19_fwht = (!std::getenv("HTR_E19_FWHT") || std::atoi(std::getenv("HTR_E19_FWHT")) != 0);
+  if (use_e19_fwht && has_bf16_mt_ && T <= 32) {
+    run_fwht128_su2(x_bf16, mlp.gate_proj.su, mlp.up_proj.su, 0, 1, T, mlp.gate_proj.N_in);
+    run_htr_k5_linear(mlp.gate_proj, x_bf16, scratch_.mlp_g, T, false, 0, 0, true);
+    run_htr_k5_linear(mlp.up_proj, x_bf16, scratch_.mlp_u, T, false, 0, 1, true);
+  } else {
+    run_htr_k5_linear(mlp.gate_proj, x_bf16, scratch_.mlp_g, T, false);
+    run_htr_k5_linear(mlp.up_proj, x_bf16, scratch_.mlp_u, T, false);
+  }
   run_situ_and_mul(scratch_.mlp_g, scratch_.mlp_u, scratch_.mlp_act, T * 14336);
   run_htr_k5_linear(mlp.down_proj, scratch_.mlp_act, out_bf16, T, false);
 }
@@ -611,7 +658,12 @@ void Ernie55Engine::run_router(int layer_idx, const HrxBuffer& x_bf16, int T) {
 void Ernie55Engine::run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16, int T) {
   hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
   static const bool use_bf16_v2_rt = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
-  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_rt) {
+  static const bool use_e19_wmma_rt = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (T <= 32 && has_bf16_mt_ && use_e19_wmma_rt) {
+    struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_f32", 1024 / 16, 1, 1,
+                   grefs, 3, &gargs, sizeof(gargs));
+  } else if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_rt) {
     struct { int32_t T_d, M, K; } wargs{T, 1024, 4096};
     ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_f32", (1024 + 255) / 256, static_cast<uint32_t>((T + 63) / 64), 1,
                    grefs, 3, &wargs, sizeof(wargs));
@@ -671,9 +723,11 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     fullbox_sh_->launch_async(fullbox_layer, x_bf16, T);
   }
 
-  // When capturing a decode/verify HrxGraph, fork Shared Expert MLP (Branch B) in parallel with Routed MoE (Branch A)!
-  // Zero buffer overlap: Branch A uses xt_slot=0 + moe_lat/attn_out/vha_out/moe_red/moe_normed;
-  //                      Branch B uses xt_slot=1,2 + moe_sh_g/u/act + out_bf16.
+  static const bool use_e19_fwht_moe = (!std::getenv("HTR_E19_FWHT") || std::atoi(std::getenv("HTR_E19_FWHT")) != 0);
+  const bool did_moe_su3 = (use_e19_fwht_moe && has_bf16_mt_ && T <= 32 && !use_fullbox_sh);
+  if (did_moe_su3) {
+    run_fwht128_su3(x_bf16, moe.fc1_latent.su, moe.sh_w1.su, moe.sh_w3.su, 0, 1, 2, T, moe.fc1_latent.N_in);
+  }
   if (use_dag) ctx_->graph_fork_begin();
 
   // Branch A: Routed MoE - overlap (Router + TopK + GPU Plan) on stream2_ || fc1_latent on stream_!
@@ -753,7 +807,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     run_router_w(moe, x_bf16, T);
     sp_mark(sp_rt);
     if (use_dag) ctx_->graph_fork_branch();
-    run_htr_k5_linear(moe.fc1_latent, x_bf16, scratch_.moe_lat, T, false, 0, 0);
+    run_htr_k5_linear(moe.fc1_latent, x_bf16, scratch_.moe_lat, T, false, 0, 0, did_moe_su3);
     sp_mark(sp_fc1);
     if (use_dag) ctx_->graph_fork_join();
   }
@@ -1561,9 +1615,9 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
   if (use_dag) {
     ctx_->graph_fork_branch();
     ctx_->graph_fork_begin();
-    run_htr_k5_linear(moe.sh_w1, x_bf16, scratch_.moe_sh_g, T, false, 0, 1);
+    run_htr_k5_linear(moe.sh_w1, x_bf16, scratch_.moe_sh_g, T, false, 0, 1, did_moe_su3);
     ctx_->graph_fork_branch();
-    run_htr_k5_linear(moe.sh_w3, x_bf16, scratch_.moe_sh_u, T, false, 0, 2);
+    run_htr_k5_linear(moe.sh_w3, x_bf16, scratch_.moe_sh_u, T, false, 0, 2, did_moe_su3);
     ctx_->graph_fork_join();
     run_situ_and_mul(scratch_.moe_sh_g, scratch_.moe_sh_u, scratch_.moe_sh_act, T * H_MOE);
     run_htr_k5_linear(moe.sh_w2, scratch_.moe_sh_act, out_bf16, T, false, 0, 1);
@@ -1595,8 +1649,8 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
     }
     return;
   } else {
-    run_htr_k5_linear(moe.sh_w1, x_bf16, scratch_.moe_sh_g, T, false);
-    run_htr_k5_linear(moe.sh_w3, x_bf16, scratch_.moe_sh_u, T, false);
+    run_htr_k5_linear(moe.sh_w1, x_bf16, scratch_.moe_sh_g, T, false, 0, did_moe_su3 ? 1 : 0, did_moe_su3);
+    run_htr_k5_linear(moe.sh_w3, x_bf16, scratch_.moe_sh_u, T, false, 0, did_moe_su3 ? 2 : 0, did_moe_su3);
     run_situ_and_mul(scratch_.moe_sh_g, scratch_.moe_sh_u, scratch_.moe_sh_act, T * H_MOE);
     run_htr_k5_linear(moe.sh_w2, scratch_.moe_sh_act, out_bf16, T, false);
   }
@@ -1956,7 +2010,12 @@ void Ernie55Engine::run_dsa_pre_proj(int layer_idx, const HrxBuffer& x_bf16, int
   run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T, 1024);
   hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
   static const bool use_bf16_v2_kv = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
-  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_kv) {
+  static const bool use_e19_wmma_kv = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (T <= 32 && has_bf16_mt_ && use_e19_wmma_kv) {
+    struct { int32_t T_d, m_dim, k_bytes; } kva{T, 576, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 576 / 16, 1, 1,
+                   kvr, 3, &kva, sizeof(kva));
+  } else if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_kv) {
     struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
     ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_bf16", (576 + 255) / 256,
                    static_cast<uint32_t>((T + 63) / 64), 1, kvr, 3, &wargs, sizeof(wargs));
@@ -2135,19 +2194,22 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
     ctx_->sync();
     h_t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
+  static const bool use_e19_fwht_hca = (!std::getenv("HTR_E19_FWHT") || std::atoi(std::getenv("HTR_E19_FWHT")) != 0);
   if (use_dag) {
-    // 3-way parallel DAG fork (0 buffer overlap, slots 0..3):
-    //   Branch 0: q_down(xt=0) -> norm -> (o_gate(xt=0) || q_up(xt=3) -> rmsnorm_noweight -> rope)
-    //   Branch 1: kv_proj(xt=1) -> norm -> hca_kv_insert
-    //   Branch 2: deferred c128 comp_wkv(xt=2) -> comp_wgate(xt=2)
+    const bool hca_dag_c128 = (hca_idx >= 0 && has_c128_idx_ && defer_c128 && T <= Ernie55Scratchpad::C128_MAX_SAVE_T);
+    const bool did_hca_dag_su = (use_e19_fwht_hca && has_bf16_mt_ && T <= 32);
+    if (did_hca_dag_su) {
+      if (hca_dag_c128) run_fwht128_su3(x_bf16, hca.q_down.su, hca.kv_proj.su, hca.comp_wkv.su, 0, 1, 2, T, hca.q_down.N_in);
+      else              run_fwht128_su2(x_bf16, hca.q_down.su, hca.kv_proj.su, 0, 1, T, hca.q_down.N_in);
+    }
     ctx_->graph_fork_begin();
-    // Branch 0
-    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false, 0, 0);
+    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false, 0, 0, did_hca_dag_su);
     run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+    if (did_hca_dag_su) run_fwht128_su2(scratch_.q_c, hca.o_gate.su, hca.q_up.su, 0, 3, T, hca.o_gate.N_in);
     ctx_->graph_fork_begin();
-    run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0);
+    run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0, did_hca_dag_su);
     ctx_->graph_fork_branch();
-    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false, 0, 3);
+    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false, 0, 3, did_hca_dag_su);
   {
     static const bool use_p9_qnr = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
     if (use_p9_qnr) {
@@ -2166,21 +2228,19 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
     }
   }
     ctx_->graph_fork_join();
-    // Branch 1
     ctx_->graph_fork_branch();
-    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false, 0, 1);
+    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false, 0, 1, did_hca_dag_su);
     run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
     hrx_buffer_ref_t irefs[5] = {scratch_.kv_c.ref(), scratch_.swa_slots.ref(), scratch_.positions.ref(),
                                  kv_.rope_hca_cs.ref(), swa_ref};
     ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0", static_cast<uint32_t>(T), 1, 1,
                    irefs, 5, &do_rope, 4);
-    // Branch 2 (deferred c128)
-    if (hca_idx >= 0 && has_c128_idx_ && defer_c128 && T <= Ernie55Scratchpad::C128_MAX_SAVE_T) {
+    if (hca_dag_c128) {
       ctx_->graph_fork_branch();
       const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
       hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),   size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
       hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
-      run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T, false, 0, 2);
+      run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T, false, 0, 2, did_hca_dag_su);
       run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T, false, 0, 2);
     }
     ctx_->graph_fork_join();
@@ -2242,12 +2302,27 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
         fullbox_layer, scratch_.q_full, scratch_.comp_kv_in, scratch_.comp_gate_in, T, T_qup_npu, fb_do_comp);
   } else {
   // 1) Pre-projections: q_c, kv_c, o_gate, q_full + per-head Q-RMSNorm + forward GPT-J RoPE on Q
-  run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false);
-  run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
-  run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false);
-  run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
-  run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
-  run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+  const bool did_hca_su = (use_e19_fwht_hca && has_bf16_mt_ && T <= 32);
+  if (did_hca_su) {
+    if (hca_idx >= 0 && has_c128_idx_)
+      run_fwht128_su4(x_bf16, hca.q_down.su, hca.kv_proj.su, hca.comp_wkv.su, hca.comp_wgate.su, 0, 1, 2, 3, T, hca.q_down.N_in);
+    else
+      run_fwht128_su2(x_bf16, hca.q_down.su, hca.kv_proj.su, 0, 1, T, hca.q_down.N_in);
+    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false, 0, 0, true);
+    run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false, 0, 1, true);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+    run_fwht128_su2(scratch_.q_c, hca.o_gate.su, hca.q_up.su, 0, 1, T, hca.o_gate.N_in);
+    run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0, true);
+    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false, 0, 1, true);
+  } else {
+    run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T, false);
+    run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T, Ernie55Config::HCA_Q_LORA_RANK);
+    run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T, false);
+    run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T, Ernie55Config::HCA_KV_LORA_RANK);
+    run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T, false);
+    run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T, false);
+  }
   }
 
   if (!will_p17_hca) {
@@ -2280,16 +2355,17 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
     hrx_buffer_ref_t num_ref{lkv.comp_accum.handle(), size_t(seq_id) * st_seq_bytes, st_seq_bytes};
     hrx_buffer_ref_t den_ref{lkv.comp_gate.handle(),  size_t(seq_id) * st_seq_bytes, st_seq_bytes};
     hrx_buffer_ref_t max_ref{lkv.comp_max.handle(),   size_t(seq_id) * st_seq_bytes, st_seq_bytes};
+    const bool did_c128_pre = (!use_fb_hca && use_e19_fwht_hca && has_bf16_mt_ && T <= 32);
     if (defer_c128 && T <= Ernie55Scratchpad::C128_MAX_SAVE_T) {
       const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
       hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),   size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
       hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, size_t(T) * 512ULL * 2ULL};
-      run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T, false);
-      run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T, false);
+      run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T, false, 0, did_c128_pre ? 2 : 0, did_c128_pre);
+      run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T, false, 0, did_c128_pre ? 3 : 0, did_c128_pre);
     } else {
       if (!fb_do_comp) {
-        run_htr_k5_linear(hca.comp_wkv, x_bf16, scratch_.comp_kv_in, T, false);
-        run_htr_k5_linear(hca.comp_wgate, x_bf16, scratch_.comp_gate_in, T, false);
+        run_htr_k5_linear(hca.comp_wkv, x_bf16, scratch_.comp_kv_in, T, false, 0, did_c128_pre ? 2 : 0, did_c128_pre);
+        run_htr_k5_linear(hca.comp_wgate, x_bf16, scratch_.comp_gate_in, T, false, 0, did_c128_pre ? 3 : 0, did_c128_pre);
       }
       if (!force_decode_path && (start_pos & 127) == 0 && T >= 128) {
         const int num_chunks = T / 128;
@@ -2613,10 +2689,14 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
     ctx_->flush();  // Submit GPU DSA q_b immediately so GPU & NPU q_b run in parallel!
     fullbox_attn_->finish_dsa_qb_launch_ogate(layer_idx, scratch_.q_full, T, T_qb_npu);
   } else {
+    static const bool use_e19_fwht_dsa = (!std::getenv("HTR_E19_FWHT") || std::atoi(std::getenv("HTR_E19_FWHT")) != 0);
+    const bool did_dsa_su2 = (use_e19_fwht_dsa && has_bf16_mt_ && T <= 32);
+    const int qb_slot = (did_dsa_su2 || use_dag) ? 3 : 0;
+    if (did_dsa_su2) run_fwht128_su2(scratch_.q_c, dsa.o_gate.su, dsa.q_b.su, 0, qb_slot, T, dsa.o_gate.N_in);
     if (use_dag) ctx_->graph_fork_begin();
-    run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0);
+    run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T, false, 0, 0, did_dsa_su2);
     if (use_dag) ctx_->graph_fork_branch();
-    run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false, 0, use_dag ? 3 : 0);
+    run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T, false, 0, qb_slot, did_dsa_su2);
   }
   d_mark(d_qb);
   static const bool use_p19_dsa = (!std::getenv("HTR_P19_DSA") || std::atoi(std::getenv("HTR_P19_DSA")) != 0);
@@ -2666,7 +2746,12 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   if (use_dag) ctx_->graph_fork_branch();
   hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
   static const bool use_bf16_v2_kv = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
-  if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_kv) {
+  static const bool use_e19_wmma_kv = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (T <= 32 && has_bf16_mt_ && use_e19_wmma_kv) {
+    struct { int32_t T_d, m_dim, k_bytes; } kva{T, 576, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 576 / 16, 1, 1,
+                   kvr, 3, &kva, sizeof(kva));
+  } else if (T >= 64 && has_bf16_wmma_v2_ && use_bf16_v2_kv) {
     struct { int32_t T_d, M, K; } wargs{T, 576, 4096};
     ctx_->dispatch(mod_bf16_wmma_v2_, "bf16_wmma_gemm_bm256_bf16", (576 + 255) / 256,
                    static_cast<uint32_t>((T + 63) / 64), 1, kvr, 3, &wargs, sizeof(wargs));
@@ -2753,7 +2838,12 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
       hrx_buffer_ref_t ws_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.idx_w_sel.handle(), sk * 8ULL * 4ULL, size_t(T_idx) * 8ULL * 4ULL} : scratch_.idx_w_sel.ref();
       hrx_buffer_ref_t ps_idx = t_idx_skip ? hrx_buffer_ref_t{scratch_.positions.handle(), sk * 4ULL, size_t(T_idx) * 4ULL} : scratch_.positions.ref();
       hrx_buffer_ref_t iqr[3] = {qc_idx, dsa.idx_wq_b.ref(), iq_idx};
-  if (T_idx >= 32 && has_bf16_wmma_) {
+  static const bool use_e19_wmma_iq1 = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (T_idx <= 32 && has_bf16_mt_ && use_e19_wmma_iq1) {
+    struct { int32_t T_d, m_dim, k_bytes; } iqa{T_idx, 8192, 1024 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 8192 / 16, 1, 1,
+                   iqr, 3, &iqa, sizeof(iqa));
+  } else if (T_idx >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{T_idx, 8192, 1024};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (8192 + 63) / 64,
                    static_cast<uint32_t>((T_idx + 127) / 128), 1, iqr, 3, &wargs, sizeof(wargs));
@@ -3302,7 +3392,12 @@ void Ernie55Engine::precompute_draft_context_kv(int seq_id, int start_pos, int n
                           size_t(aux_src_offset) * aux_row_bytes,
                           size_t(num_ctx) * aux_row_bytes};
   hrx_buffer_ref_t frefs[3] = {aux_sl, draft_.feature_proj.ref(), scratch_.dspark_main_x.ref()};
-  if (num_ctx >= 32 && has_bf16_wmma_) {
+  static const bool use_e19_wmma_ds = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (num_ctx <= 32 && has_bf16_mt_ && use_e19_wmma_ds) {
+    struct { int32_t T_d, m_dim, k_bytes; } fargs{num_ctx, 4096, 12288 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 4096 / 16, 1, 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  } else if (num_ctx >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{num_ctx, 4096, 12288};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (4096 + 63) / 64,
                    static_cast<uint32_t>((num_ctx + 127) / 128), 1, frefs, 3, &wargs, sizeof(wargs));
@@ -3338,7 +3433,12 @@ void Ernie55Engine::precompute_draft_anchor_kv(int seq_id, int n_anc) {
   const size_t aux_row_bytes = 3ULL * 4096ULL * 2ULL;
   hrx_buffer_ref_t aux_sl{scratch_.dspark_aux_cat.handle(), 0, size_t(n_anc) * aux_row_bytes};
   hrx_buffer_ref_t frefs[3] = {aux_sl, draft_.feature_proj.ref(), scratch_.dspark_main_x.ref()};
-  if (n_anc >= 32 && has_bf16_wmma_) {
+  static const bool use_e19_wmma_da = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (n_anc <= 32 && has_bf16_mt_ && use_e19_wmma_da) {
+    struct { int32_t T_d, m_dim, k_bytes; } fargs{n_anc, 4096, 12288 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 4096 / 16, 1, 1,
+                   frefs, 3, &fargs, sizeof(fargs));
+  } else if (n_anc >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{n_anc, 4096, 12288};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (4096 + 63) / 64,
                    static_cast<uint32_t>((n_anc + 127) / 128), 1, frefs, 3, &wargs, sizeof(wargs));
@@ -4905,14 +5005,24 @@ void Ernie55Engine::run_hca_layer_batch(const HcaAttnWeights& hca, const HcaLaye
   uint32_t eps_u32 = f32_bits(1e-6f);
   const bool use_dag = (ctx_->capturing_graph() && T_total <= 64);
 
+  static const bool use_e19_fwht_hb = (!std::getenv("HTR_E19_FWHT") || std::atoi(std::getenv("HTR_E19_FWHT")) != 0);
+  const bool hb_c128 = (hca_idx >= 0 && has_c128_idx_ && T_total <= Ernie55Scratchpad::C128_MAX_SAVE_T);
+  const bool did_hb_su = (use_e19_fwht_hb && has_bf16_mt_ && T_total <= 32);
+  const bool did_hb_su4 = (did_hb_su && hb_c128 && !use_dag);
+  if (did_hb_su) {
+    if (did_hb_su4)   run_fwht128_su4(x_bf16, hca.q_down.su, hca.kv_proj.su, hca.comp_wkv.su, hca.comp_wgate.su, 0, 1, 2, 3, T_total, hca.q_down.N_in);
+    else if (hb_c128) run_fwht128_su3(x_bf16, hca.q_down.su, hca.kv_proj.su, hca.comp_wkv.su, 0, 1, 2, T_total, hca.q_down.N_in);
+    else              run_fwht128_su2(x_bf16, hca.q_down.su, hca.kv_proj.su, 0, 1, T_total, hca.q_down.N_in);
+  }
   if (use_dag) ctx_->graph_fork_begin();
-  // Branch 0: q_down(xt=0) -> norm -> (o_gate(xt=0) || q_up(xt=3) -> rmsnorm_noweight -> rope)
-  run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T_total, false, 0, 0);
+  run_htr_k5_linear(hca.q_down, x_bf16, scratch_.q_c, T_total, false, 0, 0, did_hb_su);
   run_rmsnorm(scratch_.q_c, hca.q_norm, scratch_.q_c, T_total, Ernie55Config::HCA_Q_LORA_RANK);
+  const bool did_hb_qsu2 = (did_hb_su && !did_hb_su4);
+  if (did_hb_qsu2) run_fwht128_su2(scratch_.q_c, hca.o_gate.su, hca.q_up.su, 0, 3, T_total, hca.o_gate.N_in);
   if (use_dag) ctx_->graph_fork_begin();
-  run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T_total, false, 0, 0);
+  run_htr_k5_linear(hca.o_gate, scratch_.q_c, scratch_.o_gate, T_total, false, 0, 0, did_hb_qsu2);
   if (use_dag) ctx_->graph_fork_branch();
-  run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T_total, false, 0, use_dag ? 3 : 0);
+  run_htr_k5_linear(hca.q_up, scratch_.q_c, scratch_.q_full, T_total, false, 0, (use_dag || did_hb_qsu2) ? 3 : 0, did_hb_qsu2);
   {
     static const bool use_p9_qnr = (!std::getenv("HTR_P9") || std::atoi(std::getenv("HTR_P9")) != 0);
     if (use_p9_qnr) {
@@ -4932,24 +5042,21 @@ void Ernie55Engine::run_hca_layer_batch(const HcaAttnWeights& hca, const HcaLaye
   }
   if (use_dag) ctx_->graph_fork_join();
 
-  // Branch 1: kv_proj(xt=1) -> norm -> batched SWA KV insert
   if (use_dag) ctx_->graph_fork_branch();
-  run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T_total, false, 0, use_dag ? 1 : 0);
+  run_htr_k5_linear(hca.kv_proj, x_bf16, scratch_.kv_c, T_total, false, 0, (use_dag || did_hb_su) ? 1 : 0, did_hb_su);
   run_rmsnorm(scratch_.kv_c, hca.kv_norm, scratch_.kv_c, T_total, Ernie55Config::HCA_KV_LORA_RANK);
   struct { int32_t do_rope, seq_stride; } biargs{1, swa_seq_stride};
   hrx_buffer_ref_t birefs[6] = {scratch_.kv_c.ref(), scratch_.swa_slots.ref(), scratch_.positions.ref(),
                                 kv_.rope_hca_cs.ref(), lkv.swa_kv.ref(), scratch_.seq_ids.ref()};
   ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0_batch", static_cast<uint32_t>(T_total), 1, 1,
                  birefs, 6, &biargs, sizeof(biargs));
-
-  // Branch 2: deferred c128 comp_wkv(xt=2) -> comp_wgate(xt=2)
-  if (hca_idx >= 0 && has_c128_idx_ && T_total <= Ernie55Scratchpad::C128_MAX_SAVE_T) {
+  if (hb_c128) {
     if (use_dag) ctx_->graph_fork_branch();
     const size_t layer_save_bytes = size_t(Ernie55Scratchpad::C128_MAX_SAVE_T) * 512ULL * 2ULL;
     hrx_buffer_ref_t kv_sv{scratch_.c128_kv_save.handle(),   size_t(hca_idx) * layer_save_bytes, size_t(T_total) * 512ULL * 2ULL};
     hrx_buffer_ref_t gt_sv{scratch_.c128_gate_save.handle(), size_t(hca_idx) * layer_save_bytes, size_t(T_total) * 512ULL * 2ULL};
-    run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T_total, false, 0, use_dag ? 2 : 0);
-    run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T_total, false, 0, use_dag ? 2 : 0);
+    run_htr_k5_linear_ref(hca.comp_wkv, x_bf16.ref(), kv_sv, T_total, false, 0, (use_dag || did_hb_su) ? 2 : 0, did_hb_su);
+    run_htr_k5_linear_ref(hca.comp_wgate, x_bf16.ref(), gt_sv, T_total, false, 0, did_hb_su4 ? 3 : (use_dag ? 2 : 0), did_hb_su4);
   }
   if (use_dag) ctx_->graph_fork_join();
 
@@ -4986,10 +5093,13 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
   // Branch 0: Q path (q_a -> norm -> [o_gate || q_b -> rope -> split_q -> w_uk -> concat_q_abs])
   run_htr_k5_linear(dsa.q_a, x_bf16, scratch_.q_c, T_total, false, 0, 0);
   run_rmsnorm(scratch_.q_c, dsa.q_a_norm, scratch_.q_c, T_total, 1024);
+  static const bool use_e19_fwht_db = (!std::getenv("HTR_E19_FWHT") || std::atoi(std::getenv("HTR_E19_FWHT")) != 0);
+  const bool did_db_su2 = (use_e19_fwht_db && has_bf16_mt_ && T_total <= 32);
+  if (did_db_su2) run_fwht128_su2(scratch_.q_c, dsa.o_gate.su, dsa.q_b.su, 1, 2, T_total, dsa.o_gate.N_in);
   if (use_dag) ctx_->graph_fork_begin();
-  run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T_total, false, 0, 1);
+  run_htr_k5_linear(dsa.o_gate, scratch_.q_c, scratch_.o_gate, T_total, false, 0, 1, did_db_su2);
   if (use_dag) ctx_->graph_fork_branch();
-  run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T_total, false, 0, 2);
+  run_htr_k5_linear(dsa.q_b, scratch_.q_c, scratch_.q_full, T_total, false, 0, 2, did_db_su2);
   struct { int32_t tok_s, head_s, roff, sm; } qra{64 * 256 * 2, 256 * 2, 192 * 2, 0};
   hrx_buffer_ref_t qr[3] = {scratch_.q_full.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
   ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 64, static_cast<uint32_t>(T_total), 1, qr, 3, &qra, sizeof(qra));
@@ -5016,7 +5126,12 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
   // Branch 1: KV insert path (BF16 GEMM, disjoint buffers)
   if (use_dag) ctx_->graph_fork_branch();
   hrx_buffer_ref_t kvr[3] = {x_bf16.ref(), dsa.kv_a_mqa.ref(), scratch_.kv_c.ref()};
-  if (T_total >= 32 && has_bf16_wmma_) {
+  static const bool use_e19_wmma_kvb = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
+  if (T_total <= 32 && has_bf16_mt_ && use_e19_wmma_kvb) {
+    struct { int32_t T_d, m_dim, k_bytes; } kva{T_total, 576, 4096 * 2};
+    ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 576 / 16, 1, 1,
+                   kvr, 3, &kva, sizeof(kva));
+  } else if (T_total >= 32 && has_bf16_wmma_) {
     struct { int32_t T_d, M, K; } wargs{T_total, 576, 4096};
     ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16", (576 + 63) / 64,
                    static_cast<uint32_t>((T_total + 127) / 128), 1, kvr, 3, &wargs, sizeof(wargs));
@@ -5066,10 +5181,16 @@ void Ernie55Engine::run_dsa_full_batch(int layer_idx, const std::vector<BatchSeq
   const uint32_t dsa_scale_u32 = f32_bits(1.0f / 16.0f);
   if (use_indexer && has_c128_idx_ && idx_max_keys > 2048) {
     constexpr uint32_t WSCALE_U32 = 0x3C3504F3U;
+    static const bool use_e19_wmma_iq = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
     hrx_buffer_ref_t iqr[3] = {scratch_.q_c.ref(), dsa.idx_wq_b.ref(), scratch_.idx_q.ref()};
     struct { int32_t T_d, m_dim, k_bytes; } iqa{T_total, 8192, 1024 * 2};
-    ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
-                   iqr, 3, &iqa, sizeof(iqa));
+    if (T_total <= 32 && use_e19_wmma_iq) {
+      ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_bf16", 8192 / 16, 1, 1,
+                     iqr, 3, &iqa, sizeof(iqa));
+    } else {
+      ctx_->dispatch(mod_bf16_mt_, "bf16_gemm_t8_bf16", 8192 / 8, static_cast<uint32_t>((T_total + 7) / 8), 1,
+                     iqr, 3, &iqa, sizeof(iqa));
+    }
     hrx_buffer_ref_t qfr[4] = {scratch_.idx_q.ref(), scratch_.positions.ref(),
                                kv_.rope_dsa().ref(), scratch_.idx_q.ref()};
     ctx_->dispatch(mod_c128_idx_, "dsa_idx_q_rope_fwht_bf16", 64, static_cast<uint32_t>(T_total), 1, qfr, 4);

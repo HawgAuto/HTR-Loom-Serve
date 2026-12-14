@@ -1626,3 +1626,1998 @@ kernel.def export("bf16_gemm_t16_r2_f32") @bf16_gemm_t16_r2_f32(%gx: index, %gy:
       : (vector<1xi32>, i32, i32, buffer, buffer, buffer, i32, i32, i32)
   kernel.return
 }
+
+// E19.1 Production Split-K8 BF16 WMMA (BM=16, BT=32, BK=256, cyclic K-stagger, f32)
+low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_bf16_wmma_t32_bm16_f32(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>, %by: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>, %w_base: reg<amdgpu.sgpr x2>, %out_base: reg<amdgpu.sgpr x2>,
+    %T_dim: reg<amdgpu.sgpr>, %m_dim: reg<amdgpu.sgpr>, %k_bytes: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 24576} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %l16 = v_and_b32_src0_inline %lane, 15
+  %hrow = v_lshrrev_b32_src0_inline %lane, 4
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_2 = s_mov_b32 2
+  %s_3 = s_mov_b32 3
+  %s_4 = s_mov_b32 4
+  %s_5 = s_mov_b32 5
+  %s_6 = s_mov_b32 6
+  %s_9 = s_mov_b32 9
+  %s_10 = s_mov_b32 10
+  %s_16 = s_mov_b32 16
+  %t_base_s = s_lshl_b32 %by, %s_5
+  %m_base_s = s_lshl_b32 %bx, %s_4
+  %t_m1_s = s_sub_u32 %T_dim, %s_1
+  %m_m1_s = s_sub_u32 %m_dim, %s_1
+  %t_base_v = v_mov_b32_copy %t_base_s
+  %m_base_v = v_mov_b32_copy %m_base_s
+  %t_m1_v = v_mov_b32_copy %t_m1_s
+  %m_m1_v = v_mov_b32_copy %m_m1_s
+  %kb_v = v_mov_b32_copy %k_bytes
+  %r_ld = v_lshrrev_b32_src0_inline %tid, 4
+  %c_ld = v_and_b32_src0_inline %tid, 15
+  %c_ld_b = v_lshlrev_b32_src0_inline %c_ld, 4
+  %c16_v = v_mov_b32 16
+  %t_raw0 = v_add_u32 %t_base_v, %r_ld
+  %t_cl0 = v_min_u32 %t_raw0, %t_m1_v
+  %x_row0 = v_mul_lo_u32 %t_cl0, %kb_v
+  %xa0 = v_add_u32 %x_row0, %c_ld_b
+  %t_raw1 = v_add_u32 %t_raw0, %c16_v
+  %t_cl1 = v_min_u32 %t_raw1, %t_m1_v
+  %x_row1 = v_mul_lo_u32 %t_cl1, %kb_v
+  %xa1 = v_add_u32 %x_row1, %c_ld_b
+  %m_raw0 = v_add_u32 %m_base_v, %r_ld
+  %m_cl0 = v_min_u32 %m_raw0, %m_m1_v
+  %w_row0 = v_mul_lo_u32 %m_cl0, %kb_v
+  %wa0 = v_add_u32 %w_row0, %c_ld_b
+  %r_ld7 = v_and_b32_src0_inline %r_ld, 7
+  %c_sw = v_xor_b32 %c_ld, %r_ld7
+  %r_lds = v_lshlrev_b32_src0_inline %r_ld, 8
+  %c_sw_b = v_lshlrev_b32_src0_inline %c_sw, 4
+  %lwr0 = v_add_u32 %lds_base, %r_lds
+  %lds_wr = v_add_u32 %lwr0, %c_sw_b
+  %l7 = v_and_b32_src0_inline %l16, 7
+  %l16_r = v_lshlrev_b32_src0_inline %l16, 8
+  %lrd_row = v_add_u32 %lds_base, %l16_r
+  %wc0_s = s_lshl_b32 %w_s, %s_1
+  %wc1_s = s_or_b32 %wc0_s, %s_1
+  %wc0_v = v_mov_b32_copy %wc0_s
+  %wc1_v = v_mov_b32_copy %wc1_s
+  %rc0_sw = v_xor_b32 %wc0_v, %l7
+  %rc1_sw = v_xor_b32 %wc1_v, %l7
+  %rc0_b = v_lshlrev_b32_src0_inline %rc0_sw, 4
+  %rc1_b = v_lshlrev_b32_src0_inline %rc1_sw, 4
+  %lds_rd0 = v_add_u32 %lrd_row, %rc0_b
+  %lds_rd1 = v_add_u32 %lrd_row, %rc1_b
+  %n_steps = s_lshr_b32 %k_bytes, %s_9
+  %n_m1 = s_sub_u32 %n_steps, %s_1
+  %p2_chk = s_and_b32 %n_steps, %n_m1
+  %is_p2 = s_cmp_eq_i32 %p2_chk, %s_0
+  %bx3 = s_mul_i32 %bx, %s_3
+  %st_p2 = s_and_b32 %bx3, %n_m1
+  %st0 = s_cselect_b32 %st_p2, %s_0, %is_p2
+  %k0_b = s_lshl_b32 %st0, %s_9
+  %k0_v = v_mov_b32_copy %k0_b
+  %xa0_0 = v_add_u32 %xa0, %k0_v
+  %xa1_0 = v_add_u32 %xa1, %k0_v
+  %wa0_0 = v_add_u32 %wa0, %k0_v
+  %p_b0 = global_load_b128_saddr %wa0_0, %w_base {slc = 1, dlc = 1}
+  %p_b1 = global_load_b128_saddr %wa0_0, %w_base {offset = 256, slc = 1, dlc = 1}
+  %p_a00 = global_load_b128_saddr %xa0_0, %x_base
+  %p_a01 = global_load_b128_saddr %xa0_0, %x_base {offset = 256}
+  %p_a10 = global_load_b128_saddr %xa1_0, %x_base
+  %p_a11 = global_load_b128_saddr %xa1_0, %x_base {offset = 256}
+  ds_write_b128 %lds_wr, %p_a00
+  ds_write_b128 %lds_wr, %p_a10 {offset = 4096}
+  ds_write_b128 %lds_wr, %p_a01 {offset = 8192}
+  ds_write_b128 %lds_wr, %p_a11 {offset = 12288}
+  ds_write_b128 %lds_wr, %p_b0 {offset = 16384}
+  ds_write_b128 %lds_wr, %p_b1 {offset = 20480}
+  s_barrier
+  %zv = v_mov_b32 0
+  %z8 = concat(%zv, %zv, %zv, %zv, %zv, %zv, %zv, %zv) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %st1_raw = s_add_u32 %st0, %s_1
+  %st1_lt = s_cmp_lt_u32 %st1_raw, %n_steps
+  %st1 = s_cselect_b32 %st1_raw, %s_0, %st1_lt
+  low.br ^kl(%s_1: reg<amdgpu.sgpr>, %st1: reg<amdgpu.sgpr>, %z8: reg<amdgpu.vgpr x8>, %z8: reg<amdgpu.vgpr x8>)
+^kl(%iter: reg<amdgpu.sgpr>, %st_cur: reg<amdgpu.sgpr>, %acc0: reg<amdgpu.vgpr x8>, %acc1: reg<amdgpu.vgpr x8>):
+  %more = s_cmp_lt_u32 %iter, %n_steps
+  low.cond_br %more, ^kb, ^ke : reg<amdgpu.scc>
+^kb:
+  %k_off = s_lshl_b32 %st_cur, %s_9
+  %kv = v_mov_b32_copy %k_off
+  %xa0_n = v_add_u32 %xa0, %kv
+  %xa1_n = v_add_u32 %xa1, %kv
+  %wa0_n = v_add_u32 %wa0, %kv
+  low.schedule.phase
+  %n_b0 = global_load_b128_saddr %wa0_n, %w_base {slc = 1, dlc = 1}
+  %n_b1 = global_load_b128_saddr %wa0_n, %w_base {offset = 256, slc = 1, dlc = 1}
+  %n_a00 = global_load_b128_saddr %xa0_n, %x_base
+  %n_a01 = global_load_b128_saddr %xa0_n, %x_base {offset = 256}
+  %n_a10 = global_load_b128_saddr %xa1_n, %x_base
+  %n_a11 = global_load_b128_saddr %xa1_n, %x_base {offset = 256}
+  low.schedule.phase
+  %a00 = ds_read_b128 %lds_rd0
+  %a01 = ds_read_b128 %lds_rd1
+  %b00 = ds_read_b128 %lds_rd0 {offset = 16384}
+  %b01 = ds_read_b128 %lds_rd1 {offset = 16384}
+  %A0 = concat(%a00, %a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %B0 = concat(%b00, %b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_i = copy %acc0 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_m = v_wmma_f32_16x16x16_bf16 %A0, %B0, %acc0_i
+  %a10 = ds_read_b128 %lds_rd0 {offset = 4096}
+  %a11 = ds_read_b128 %lds_rd1 {offset = 4096}
+  %A1 = concat(%a10, %a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_i = copy %acc1 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_m = v_wmma_f32_16x16x16_bf16 %A1, %B0, %acc1_i
+  %ha00 = ds_read_b128 %lds_rd0 {offset = 8192}
+  %ha01 = ds_read_b128 %lds_rd1 {offset = 8192}
+  %hb00 = ds_read_b128 %lds_rd0 {offset = 20480}
+  %hb01 = ds_read_b128 %lds_rd1 {offset = 20480}
+  %hA0 = concat(%ha00, %ha01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %hB0 = concat(%hb00, %hb01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_i2 = copy %acc0_m : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_o = v_wmma_f32_16x16x16_bf16 %hA0, %hB0, %acc0_i2
+  %ha10 = ds_read_b128 %lds_rd0 {offset = 12288}
+  %ha11 = ds_read_b128 %lds_rd1 {offset = 12288}
+  %hA1 = concat(%ha10, %ha11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_i2 = copy %acc1_m : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_o = v_wmma_f32_16x16x16_bf16 %hA1, %hB0, %acc1_i2
+  s_barrier
+  ds_write_b128 %lds_wr, %n_a00
+  ds_write_b128 %lds_wr, %n_a10 {offset = 4096}
+  ds_write_b128 %lds_wr, %n_a01 {offset = 8192}
+  ds_write_b128 %lds_wr, %n_a11 {offset = 12288}
+  ds_write_b128 %lds_wr, %n_b0 {offset = 16384}
+  ds_write_b128 %lds_wr, %n_b1 {offset = 20480}
+  s_barrier
+  %it_n = s_add_u32 %iter, %s_1
+  %st_raw = s_add_u32 %st_cur, %s_1
+  %st_lt = s_cmp_lt_u32 %st_raw, %n_steps
+  %st_n = s_cselect_b32 %st_raw, %s_0, %st_lt
+  low.br ^kl(%it_n: reg<amdgpu.sgpr>, %st_n: reg<amdgpu.sgpr>, %acc0_o: reg<amdgpu.vgpr x8>, %acc1_o: reg<amdgpu.vgpr x8>)
+^ke:
+  %ea00 = ds_read_b128 %lds_rd0
+  %ea01 = ds_read_b128 %lds_rd1
+  %eb00 = ds_read_b128 %lds_rd0 {offset = 16384}
+  %eb01 = ds_read_b128 %lds_rd1 {offset = 16384}
+  %eA0 = concat(%ea00, %ea01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %eB0 = concat(%eb00, %eb01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_ei = copy %acc0 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_em = v_wmma_f32_16x16x16_bf16 %eA0, %eB0, %acc0_ei
+  %ea10 = ds_read_b128 %lds_rd0 {offset = 4096}
+  %ea11 = ds_read_b128 %lds_rd1 {offset = 4096}
+  %eA1 = concat(%ea10, %ea11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_ei = copy %acc1 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_em = v_wmma_f32_16x16x16_bf16 %eA1, %eB0, %acc1_ei
+  %eha00 = ds_read_b128 %lds_rd0 {offset = 8192}
+  %eha01 = ds_read_b128 %lds_rd1 {offset = 8192}
+  %ehb00 = ds_read_b128 %lds_rd0 {offset = 20480}
+  %ehb01 = ds_read_b128 %lds_rd1 {offset = 20480}
+  %ehA0 = concat(%eha00, %eha01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %ehB0 = concat(%ehb00, %ehb01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_ei2 = copy %acc0_em : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_f = v_wmma_f32_16x16x16_bf16 %ehA0, %ehB0, %acc0_ei2
+  %eha10 = ds_read_b128 %lds_rd0 {offset = 12288}
+  %eha11 = ds_read_b128 %lds_rd1 {offset = 12288}
+  %ehA1 = concat(%eha10, %eha11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_ei2 = copy %acc1_em : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_f = v_wmma_f32_16x16x16_bf16 %ehA1, %ehB0, %acc1_ei2
+  s_barrier
+  %w_1024_s = s_lshl_b32 %w_s, %s_10
+  %w_1024_v = v_mov_b32_copy %w_1024_s
+  %hr_64 = v_lshlrev_b32_src0_inline %hrow, 6
+  %l16_4 = v_lshlrev_b32_src0_inline %l16, 2
+  %lw0 = v_add_u32 %lds_base, %w_1024_v
+  %lw1 = v_add_u32 %lw0, %hr_64
+  %lw_ad = v_add_u32 %lw1, %l16_4
+  %af0_0 = slice %acc0_f[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_0
+  %af0_1 = slice %acc0_f[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_1 {offset = 128}
+  %af0_2 = slice %acc0_f[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_2 {offset = 256}
+  %af0_3 = slice %acc0_f[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_3 {offset = 384}
+  %af0_4 = slice %acc0_f[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_4 {offset = 512}
+  %af0_5 = slice %acc0_f[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_5 {offset = 640}
+  %af0_6 = slice %acc0_f[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_6 {offset = 768}
+  %af0_7 = slice %acc0_f[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_7 {offset = 896}
+  %af1_0 = slice %acc1_f[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_0 {offset = 8192}
+  %af1_1 = slice %acc1_f[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_1 {offset = 8320}
+  %af1_2 = slice %acc1_f[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_2 {offset = 8448}
+  %af1_3 = slice %acc1_f[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_3 {offset = 8576}
+  %af1_4 = slice %acc1_f[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_4 {offset = 8704}
+  %af1_5 = slice %acc1_f[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_5 {offset = 8832}
+  %af1_6 = slice %acc1_f[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_6 {offset = 8960}
+  %af1_7 = slice %acc1_f[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_7 {offset = 9088}
+  s_barrier
+  %r_start_s = s_lshl_b32 %w_s, %s_1
+  %m_rem_s = s_sub_u32 %m_dim, %m_base_s
+  %m_cnt_s = s_min_u32 %m_rem_s, %s_16
+  %m_cnt_m1_s = s_sub_u32 %m_cnt_s, %s_1
+  %m_cnt_m1_v = v_mov_b32_copy %m_cnt_m1_s
+  %col_cl = v_min_u32 %l16, %m_cnt_m1_v
+  %col_b = v_lshlrev_b32_src0_inline %col_cl, 2
+  %out_row_b = s_lshl_b32 %m_dim, %s_2
+  %m_base_b = s_lshl_b32 %m_base_s, %s_2
+  %sr_0 = s_mov_b32 0
+  %r_loc_0 = s_add_u32 %r_start_s, %sr_0
+  %t_0 = s_add_u32 %t_base_s, %r_loc_0
+  %tok_0 = s_cmp_lt_u32 %t_0, %T_dim
+  low.cond_br %tok_0, ^r_do_0, ^r_chk_1 : reg<amdgpu.scc>
+^r_do_0:
+  %rl_0_s = s_lshl_b32 %r_loc_0, %s_6
+  %rl_0_v = v_mov_b32_copy %rl_0_s
+  %lb_0 = v_add_u32 %lds_base, %rl_0_v
+  %la_0 = v_add_u32 %lb_0, %col_b
+  %v_0_0 = ds_read_b32 %la_0
+  %v_0_1 = ds_read_b32 %la_0 {offset = 1024}
+  %v_0_2 = ds_read_b32 %la_0 {offset = 2048}
+  %v_0_3 = ds_read_b32 %la_0 {offset = 3072}
+  %v_0_4 = ds_read_b32 %la_0 {offset = 4096}
+  %v_0_5 = ds_read_b32 %la_0 {offset = 5120}
+  %v_0_6 = ds_read_b32 %la_0 {offset = 6144}
+  %v_0_7 = ds_read_b32 %la_0 {offset = 7168}
+  %s01_0 = v_add_f32 %v_0_0, %v_0_1
+  %s23_0 = v_add_f32 %v_0_2, %v_0_3
+  %s45_0 = v_add_f32 %v_0_4, %v_0_5
+  %s67_0 = v_add_f32 %v_0_6, %v_0_7
+  %sa_0 = v_add_f32 %s01_0, %s23_0
+  %sb_0 = v_add_f32 %s45_0, %s67_0
+  %sum_0 = v_add_f32 %sa_0, %sb_0
+  %go0_0_s = s_mul_i32 %t_0, %out_row_b
+  %go_0_s = s_add_u32 %go0_0_s, %m_base_b
+  %go_0_v = v_mov_b32_copy %go_0_s
+  %ga_0 = v_add_u32 %go_0_v, %col_b
+  global_store_b32_saddr %ga_0, %sum_0, %out_base
+  low.br ^r_chk_1
+^r_chk_1:
+  %sr_1 = s_mov_b32 1
+  %r_loc_1 = s_add_u32 %r_start_s, %sr_1
+  %t_1 = s_add_u32 %t_base_s, %r_loc_1
+  %tok_1 = s_cmp_lt_u32 %t_1, %T_dim
+  low.cond_br %tok_1, ^r_do_1, ^r_chk_2 : reg<amdgpu.scc>
+^r_do_1:
+  %rl_1_s = s_lshl_b32 %r_loc_1, %s_6
+  %rl_1_v = v_mov_b32_copy %rl_1_s
+  %lb_1 = v_add_u32 %lds_base, %rl_1_v
+  %la_1 = v_add_u32 %lb_1, %col_b
+  %v_1_0 = ds_read_b32 %la_1
+  %v_1_1 = ds_read_b32 %la_1 {offset = 1024}
+  %v_1_2 = ds_read_b32 %la_1 {offset = 2048}
+  %v_1_3 = ds_read_b32 %la_1 {offset = 3072}
+  %v_1_4 = ds_read_b32 %la_1 {offset = 4096}
+  %v_1_5 = ds_read_b32 %la_1 {offset = 5120}
+  %v_1_6 = ds_read_b32 %la_1 {offset = 6144}
+  %v_1_7 = ds_read_b32 %la_1 {offset = 7168}
+  %s01_1 = v_add_f32 %v_1_0, %v_1_1
+  %s23_1 = v_add_f32 %v_1_2, %v_1_3
+  %s45_1 = v_add_f32 %v_1_4, %v_1_5
+  %s67_1 = v_add_f32 %v_1_6, %v_1_7
+  %sa_1 = v_add_f32 %s01_1, %s23_1
+  %sb_1 = v_add_f32 %s45_1, %s67_1
+  %sum_1 = v_add_f32 %sa_1, %sb_1
+  %go0_1_s = s_mul_i32 %t_1, %out_row_b
+  %go_1_s = s_add_u32 %go0_1_s, %m_base_b
+  %go_1_v = v_mov_b32_copy %go_1_s
+  %ga_1 = v_add_u32 %go_1_v, %col_b
+  global_store_b32_saddr %ga_1, %sum_1, %out_base
+  low.br ^r_chk_2
+^r_chk_2:
+  %sr_2 = s_mov_b32 0
+  %r_loc_2 = s_add_u32 %r_start_s, %sr_2
+  %r_tot_2 = s_add_u32 %r_loc_2, %s_16
+  %t_2 = s_add_u32 %t_base_s, %r_tot_2
+  %tok_2 = s_cmp_lt_u32 %t_2, %T_dim
+  low.cond_br %tok_2, ^r_do_2, ^r_chk_3 : reg<amdgpu.scc>
+^r_do_2:
+  %rl_2_s = s_lshl_b32 %r_loc_2, %s_6
+  %rl_2_v = v_mov_b32_copy %rl_2_s
+  %lb_2 = v_add_u32 %lds_base, %rl_2_v
+  %la_2 = v_add_u32 %lb_2, %col_b
+  %v_2_0 = ds_read_b32 %la_2 {offset = 8192}
+  %v_2_1 = ds_read_b32 %la_2 {offset = 9216}
+  %v_2_2 = ds_read_b32 %la_2 {offset = 10240}
+  %v_2_3 = ds_read_b32 %la_2 {offset = 11264}
+  %v_2_4 = ds_read_b32 %la_2 {offset = 12288}
+  %v_2_5 = ds_read_b32 %la_2 {offset = 13312}
+  %v_2_6 = ds_read_b32 %la_2 {offset = 14336}
+  %v_2_7 = ds_read_b32 %la_2 {offset = 15360}
+  %s01_2 = v_add_f32 %v_2_0, %v_2_1
+  %s23_2 = v_add_f32 %v_2_2, %v_2_3
+  %s45_2 = v_add_f32 %v_2_4, %v_2_5
+  %s67_2 = v_add_f32 %v_2_6, %v_2_7
+  %sa_2 = v_add_f32 %s01_2, %s23_2
+  %sb_2 = v_add_f32 %s45_2, %s67_2
+  %sum_2 = v_add_f32 %sa_2, %sb_2
+  %go0_2_s = s_mul_i32 %t_2, %out_row_b
+  %go_2_s = s_add_u32 %go0_2_s, %m_base_b
+  %go_2_v = v_mov_b32_copy %go_2_s
+  %ga_2 = v_add_u32 %go_2_v, %col_b
+  global_store_b32_saddr %ga_2, %sum_2, %out_base
+  low.br ^r_chk_3
+^r_chk_3:
+  %sr_3 = s_mov_b32 1
+  %r_loc_3 = s_add_u32 %r_start_s, %sr_3
+  %r_tot_3 = s_add_u32 %r_loc_3, %s_16
+  %t_3 = s_add_u32 %t_base_s, %r_tot_3
+  %tok_3 = s_cmp_lt_u32 %t_3, %T_dim
+  low.cond_br %tok_3, ^r_do_3, ^done : reg<amdgpu.scc>
+^r_do_3:
+  %rl_3_s = s_lshl_b32 %r_loc_3, %s_6
+  %rl_3_v = v_mov_b32_copy %rl_3_s
+  %lb_3 = v_add_u32 %lds_base, %rl_3_v
+  %la_3 = v_add_u32 %lb_3, %col_b
+  %v_3_0 = ds_read_b32 %la_3 {offset = 8192}
+  %v_3_1 = ds_read_b32 %la_3 {offset = 9216}
+  %v_3_2 = ds_read_b32 %la_3 {offset = 10240}
+  %v_3_3 = ds_read_b32 %la_3 {offset = 11264}
+  %v_3_4 = ds_read_b32 %la_3 {offset = 12288}
+  %v_3_5 = ds_read_b32 %la_3 {offset = 13312}
+  %v_3_6 = ds_read_b32 %la_3 {offset = 14336}
+  %v_3_7 = ds_read_b32 %la_3 {offset = 15360}
+  %s01_3 = v_add_f32 %v_3_0, %v_3_1
+  %s23_3 = v_add_f32 %v_3_2, %v_3_3
+  %s45_3 = v_add_f32 %v_3_4, %v_3_5
+  %s67_3 = v_add_f32 %v_3_6, %v_3_7
+  %sa_3 = v_add_f32 %s01_3, %s23_3
+  %sb_3 = v_add_f32 %s45_3, %s67_3
+  %sum_3 = v_add_f32 %sa_3, %sb_3
+  %go0_3_s = s_mul_i32 %t_3, %out_row_b
+  %go_3_s = s_add_u32 %go0_3_s, %m_base_b
+  %go_3_v = v_mov_b32_copy %go_3_s
+  %ga_3 = v_add_u32 %go_3_v, %col_b
+  global_store_b32_saddr %ga_3, %sum_3, %out_base
+  low.br ^done
+^done:
+  return
+}
+
+kernel.def export("bf16_wmma_t32_bm16_f32") @bf16_wmma_t32_bm16_f32(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%x: buffer, %w: buffer, %out: buffer, %T_dim: i32, %m_dim: i32, %k_bytes: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_bf16_wmma_t32_bm16_f32(%tv, %bx32, %by32, %x, %w, %out, %T_dim, %m_dim, %k_bytes)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, i32, i32, i32)
+  kernel.return
+}
+
+// E19.1 Production Split-K8 BF16 WMMA (BM=16, BT=32, BK=256, cyclic K-stagger, bf16)
+low.func.def schedule(phased) target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_bf16_wmma_t32_bm16_bf16(
+    %tid: reg<amdgpu.vgpr>, %bx: reg<amdgpu.sgpr>, %by: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>, %w_base: reg<amdgpu.sgpr x2>, %out_base: reg<amdgpu.sgpr x2>,
+    %T_dim: reg<amdgpu.sgpr>, %m_dim: reg<amdgpu.sgpr>, %k_bytes: reg<amdgpu.sgpr>) asm {
+  %lds = storage {byte_alignment = 16, byte_length = 24576} : low.storage<workgroup>
+  %lds_base = storage_address %lds : low.storage<workgroup> -> reg<amdgpu.vgpr>
+  %w_v = v_lshrrev_b32_src0_inline %tid, 5
+  %w_s = v_readfirstlane_b32 %w_v
+  %lane = v_and_b32_src0_inline %tid, 31
+  %l16 = v_and_b32_src0_inline %lane, 15
+  %hrow = v_lshrrev_b32_src0_inline %lane, 4
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_2 = s_mov_b32 2
+  %s_3 = s_mov_b32 3
+  %s_4 = s_mov_b32 4
+  %s_5 = s_mov_b32 5
+  %s_6 = s_mov_b32 6
+  %s_9 = s_mov_b32 9
+  %s_10 = s_mov_b32 10
+  %s_16 = s_mov_b32 16
+  %t_base_s = s_lshl_b32 %by, %s_5
+  %m_base_s = s_lshl_b32 %bx, %s_4
+  %t_m1_s = s_sub_u32 %T_dim, %s_1
+  %m_m1_s = s_sub_u32 %m_dim, %s_1
+  %t_base_v = v_mov_b32_copy %t_base_s
+  %m_base_v = v_mov_b32_copy %m_base_s
+  %t_m1_v = v_mov_b32_copy %t_m1_s
+  %m_m1_v = v_mov_b32_copy %m_m1_s
+  %kb_v = v_mov_b32_copy %k_bytes
+  %r_ld = v_lshrrev_b32_src0_inline %tid, 4
+  %c_ld = v_and_b32_src0_inline %tid, 15
+  %c_ld_b = v_lshlrev_b32_src0_inline %c_ld, 4
+  %c16_v = v_mov_b32 16
+  %t_raw0 = v_add_u32 %t_base_v, %r_ld
+  %t_cl0 = v_min_u32 %t_raw0, %t_m1_v
+  %x_row0 = v_mul_lo_u32 %t_cl0, %kb_v
+  %xa0 = v_add_u32 %x_row0, %c_ld_b
+  %t_raw1 = v_add_u32 %t_raw0, %c16_v
+  %t_cl1 = v_min_u32 %t_raw1, %t_m1_v
+  %x_row1 = v_mul_lo_u32 %t_cl1, %kb_v
+  %xa1 = v_add_u32 %x_row1, %c_ld_b
+  %m_raw0 = v_add_u32 %m_base_v, %r_ld
+  %m_cl0 = v_min_u32 %m_raw0, %m_m1_v
+  %w_row0 = v_mul_lo_u32 %m_cl0, %kb_v
+  %wa0 = v_add_u32 %w_row0, %c_ld_b
+  %r_ld7 = v_and_b32_src0_inline %r_ld, 7
+  %c_sw = v_xor_b32 %c_ld, %r_ld7
+  %r_lds = v_lshlrev_b32_src0_inline %r_ld, 8
+  %c_sw_b = v_lshlrev_b32_src0_inline %c_sw, 4
+  %lwr0 = v_add_u32 %lds_base, %r_lds
+  %lds_wr = v_add_u32 %lwr0, %c_sw_b
+  %l7 = v_and_b32_src0_inline %l16, 7
+  %l16_r = v_lshlrev_b32_src0_inline %l16, 8
+  %lrd_row = v_add_u32 %lds_base, %l16_r
+  %wc0_s = s_lshl_b32 %w_s, %s_1
+  %wc1_s = s_or_b32 %wc0_s, %s_1
+  %wc0_v = v_mov_b32_copy %wc0_s
+  %wc1_v = v_mov_b32_copy %wc1_s
+  %rc0_sw = v_xor_b32 %wc0_v, %l7
+  %rc1_sw = v_xor_b32 %wc1_v, %l7
+  %rc0_b = v_lshlrev_b32_src0_inline %rc0_sw, 4
+  %rc1_b = v_lshlrev_b32_src0_inline %rc1_sw, 4
+  %lds_rd0 = v_add_u32 %lrd_row, %rc0_b
+  %lds_rd1 = v_add_u32 %lrd_row, %rc1_b
+  %n_steps = s_lshr_b32 %k_bytes, %s_9
+  %n_m1 = s_sub_u32 %n_steps, %s_1
+  %p2_chk = s_and_b32 %n_steps, %n_m1
+  %is_p2 = s_cmp_eq_i32 %p2_chk, %s_0
+  %bx3 = s_mul_i32 %bx, %s_3
+  %st_p2 = s_and_b32 %bx3, %n_m1
+  %st0 = s_cselect_b32 %st_p2, %s_0, %is_p2
+  %k0_b = s_lshl_b32 %st0, %s_9
+  %k0_v = v_mov_b32_copy %k0_b
+  %xa0_0 = v_add_u32 %xa0, %k0_v
+  %xa1_0 = v_add_u32 %xa1, %k0_v
+  %wa0_0 = v_add_u32 %wa0, %k0_v
+  %p_b0 = global_load_b128_saddr %wa0_0, %w_base {slc = 1, dlc = 1}
+  %p_b1 = global_load_b128_saddr %wa0_0, %w_base {offset = 256, slc = 1, dlc = 1}
+  %p_a00 = global_load_b128_saddr %xa0_0, %x_base
+  %p_a01 = global_load_b128_saddr %xa0_0, %x_base {offset = 256}
+  %p_a10 = global_load_b128_saddr %xa1_0, %x_base
+  %p_a11 = global_load_b128_saddr %xa1_0, %x_base {offset = 256}
+  ds_write_b128 %lds_wr, %p_a00
+  ds_write_b128 %lds_wr, %p_a10 {offset = 4096}
+  ds_write_b128 %lds_wr, %p_a01 {offset = 8192}
+  ds_write_b128 %lds_wr, %p_a11 {offset = 12288}
+  ds_write_b128 %lds_wr, %p_b0 {offset = 16384}
+  ds_write_b128 %lds_wr, %p_b1 {offset = 20480}
+  s_barrier
+  %zv = v_mov_b32 0
+  %z8 = concat(%zv, %zv, %zv, %zv, %zv, %zv, %zv, %zv) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %st1_raw = s_add_u32 %st0, %s_1
+  %st1_lt = s_cmp_lt_u32 %st1_raw, %n_steps
+  %st1 = s_cselect_b32 %st1_raw, %s_0, %st1_lt
+  low.br ^kl(%s_1: reg<amdgpu.sgpr>, %st1: reg<amdgpu.sgpr>, %z8: reg<amdgpu.vgpr x8>, %z8: reg<amdgpu.vgpr x8>)
+^kl(%iter: reg<amdgpu.sgpr>, %st_cur: reg<amdgpu.sgpr>, %acc0: reg<amdgpu.vgpr x8>, %acc1: reg<amdgpu.vgpr x8>):
+  %more = s_cmp_lt_u32 %iter, %n_steps
+  low.cond_br %more, ^kb, ^ke : reg<amdgpu.scc>
+^kb:
+  %k_off = s_lshl_b32 %st_cur, %s_9
+  %kv = v_mov_b32_copy %k_off
+  %xa0_n = v_add_u32 %xa0, %kv
+  %xa1_n = v_add_u32 %xa1, %kv
+  %wa0_n = v_add_u32 %wa0, %kv
+  low.schedule.phase
+  %n_b0 = global_load_b128_saddr %wa0_n, %w_base {slc = 1, dlc = 1}
+  %n_b1 = global_load_b128_saddr %wa0_n, %w_base {offset = 256, slc = 1, dlc = 1}
+  %n_a00 = global_load_b128_saddr %xa0_n, %x_base
+  %n_a01 = global_load_b128_saddr %xa0_n, %x_base {offset = 256}
+  %n_a10 = global_load_b128_saddr %xa1_n, %x_base
+  %n_a11 = global_load_b128_saddr %xa1_n, %x_base {offset = 256}
+  low.schedule.phase
+  %a00 = ds_read_b128 %lds_rd0
+  %a01 = ds_read_b128 %lds_rd1
+  %b00 = ds_read_b128 %lds_rd0 {offset = 16384}
+  %b01 = ds_read_b128 %lds_rd1 {offset = 16384}
+  %A0 = concat(%a00, %a01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %B0 = concat(%b00, %b01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_i = copy %acc0 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_m = v_wmma_f32_16x16x16_bf16 %A0, %B0, %acc0_i
+  %a10 = ds_read_b128 %lds_rd0 {offset = 4096}
+  %a11 = ds_read_b128 %lds_rd1 {offset = 4096}
+  %A1 = concat(%a10, %a11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_i = copy %acc1 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_m = v_wmma_f32_16x16x16_bf16 %A1, %B0, %acc1_i
+  %ha00 = ds_read_b128 %lds_rd0 {offset = 8192}
+  %ha01 = ds_read_b128 %lds_rd1 {offset = 8192}
+  %hb00 = ds_read_b128 %lds_rd0 {offset = 20480}
+  %hb01 = ds_read_b128 %lds_rd1 {offset = 20480}
+  %hA0 = concat(%ha00, %ha01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %hB0 = concat(%hb00, %hb01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_i2 = copy %acc0_m : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_o = v_wmma_f32_16x16x16_bf16 %hA0, %hB0, %acc0_i2
+  %ha10 = ds_read_b128 %lds_rd0 {offset = 12288}
+  %ha11 = ds_read_b128 %lds_rd1 {offset = 12288}
+  %hA1 = concat(%ha10, %ha11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_i2 = copy %acc1_m : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_o = v_wmma_f32_16x16x16_bf16 %hA1, %hB0, %acc1_i2
+  s_barrier
+  ds_write_b128 %lds_wr, %n_a00
+  ds_write_b128 %lds_wr, %n_a10 {offset = 4096}
+  ds_write_b128 %lds_wr, %n_a01 {offset = 8192}
+  ds_write_b128 %lds_wr, %n_a11 {offset = 12288}
+  ds_write_b128 %lds_wr, %n_b0 {offset = 16384}
+  ds_write_b128 %lds_wr, %n_b1 {offset = 20480}
+  s_barrier
+  %it_n = s_add_u32 %iter, %s_1
+  %st_raw = s_add_u32 %st_cur, %s_1
+  %st_lt = s_cmp_lt_u32 %st_raw, %n_steps
+  %st_n = s_cselect_b32 %st_raw, %s_0, %st_lt
+  low.br ^kl(%it_n: reg<amdgpu.sgpr>, %st_n: reg<amdgpu.sgpr>, %acc0_o: reg<amdgpu.vgpr x8>, %acc1_o: reg<amdgpu.vgpr x8>)
+^ke:
+  %ea00 = ds_read_b128 %lds_rd0
+  %ea01 = ds_read_b128 %lds_rd1
+  %eb00 = ds_read_b128 %lds_rd0 {offset = 16384}
+  %eb01 = ds_read_b128 %lds_rd1 {offset = 16384}
+  %eA0 = concat(%ea00, %ea01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %eB0 = concat(%eb00, %eb01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_ei = copy %acc0 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_em = v_wmma_f32_16x16x16_bf16 %eA0, %eB0, %acc0_ei
+  %ea10 = ds_read_b128 %lds_rd0 {offset = 4096}
+  %ea11 = ds_read_b128 %lds_rd1 {offset = 4096}
+  %eA1 = concat(%ea10, %ea11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_ei = copy %acc1 : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_em = v_wmma_f32_16x16x16_bf16 %eA1, %eB0, %acc1_ei
+  %eha00 = ds_read_b128 %lds_rd0 {offset = 8192}
+  %eha01 = ds_read_b128 %lds_rd1 {offset = 8192}
+  %ehb00 = ds_read_b128 %lds_rd0 {offset = 20480}
+  %ehb01 = ds_read_b128 %lds_rd1 {offset = 20480}
+  %ehA0 = concat(%eha00, %eha01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %ehB0 = concat(%ehb00, %ehb01) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc0_ei2 = copy %acc0_em : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc0_f = v_wmma_f32_16x16x16_bf16 %ehA0, %ehB0, %acc0_ei2
+  %eha10 = ds_read_b128 %lds_rd0 {offset = 12288}
+  %eha11 = ds_read_b128 %lds_rd1 {offset = 12288}
+  %ehA1 = concat(%eha10, %eha11) : (reg<amdgpu.vgpr x4>, reg<amdgpu.vgpr x4>) -> reg<amdgpu.vgpr x8>
+  %acc1_ei2 = copy %acc1_em : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr x8>
+  %acc1_f = v_wmma_f32_16x16x16_bf16 %ehA1, %ehB0, %acc1_ei2
+  s_barrier
+  %w_1024_s = s_lshl_b32 %w_s, %s_10
+  %w_1024_v = v_mov_b32_copy %w_1024_s
+  %hr_64 = v_lshlrev_b32_src0_inline %hrow, 6
+  %l16_4 = v_lshlrev_b32_src0_inline %l16, 2
+  %lw0 = v_add_u32 %lds_base, %w_1024_v
+  %lw1 = v_add_u32 %lw0, %hr_64
+  %lw_ad = v_add_u32 %lw1, %l16_4
+  %af0_0 = slice %acc0_f[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_0
+  %af0_1 = slice %acc0_f[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_1 {offset = 128}
+  %af0_2 = slice %acc0_f[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_2 {offset = 256}
+  %af0_3 = slice %acc0_f[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_3 {offset = 384}
+  %af0_4 = slice %acc0_f[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_4 {offset = 512}
+  %af0_5 = slice %acc0_f[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_5 {offset = 640}
+  %af0_6 = slice %acc0_f[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_6 {offset = 768}
+  %af0_7 = slice %acc0_f[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af0_7 {offset = 896}
+  %af1_0 = slice %acc1_f[0] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_0 {offset = 8192}
+  %af1_1 = slice %acc1_f[1] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_1 {offset = 8320}
+  %af1_2 = slice %acc1_f[2] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_2 {offset = 8448}
+  %af1_3 = slice %acc1_f[3] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_3 {offset = 8576}
+  %af1_4 = slice %acc1_f[4] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_4 {offset = 8704}
+  %af1_5 = slice %acc1_f[5] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_5 {offset = 8832}
+  %af1_6 = slice %acc1_f[6] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_6 {offset = 8960}
+  %af1_7 = slice %acc1_f[7] : reg<amdgpu.vgpr x8> -> reg<amdgpu.vgpr>
+  ds_write_b32 %lw_ad, %af1_7 {offset = 9088}
+  s_barrier
+  %r_start_s = s_lshl_b32 %w_s, %s_1
+  %m_rem_s = s_sub_u32 %m_dim, %m_base_s
+  %m_cnt_s = s_min_u32 %m_rem_s, %s_16
+  %c_7fff = v_mov_b32 32767
+  %sel_7632 = v_mov_b32 117834498
+  %mp_cnt_s = s_lshr_b32 %m_cnt_s, %s_1
+  %mp_m1_s = s_sub_u32 %mp_cnt_s, %s_1
+  %mp_m1_v = v_mov_b32_copy %mp_m1_s
+  %l8 = v_and_b32_src0_inline %lane, 7
+  %p_cl = v_min_u32 %l8, %mp_m1_v
+  %p_x8 = v_lshlrev_b32_src0_inline %p_cl, 3
+  %p_x4 = v_lshlrev_b32_src0_inline %p_cl, 2
+  %out_row_b = s_lshl_b32 %m_dim, %s_1
+  %m_base_b = s_lshl_b32 %m_base_s, %s_1
+  %sr_0 = s_mov_b32 0
+  %r_loc_0 = s_add_u32 %r_start_s, %sr_0
+  %t_0 = s_add_u32 %t_base_s, %r_loc_0
+  %tok_0 = s_cmp_lt_u32 %t_0, %T_dim
+  low.cond_br %tok_0, ^r_do_0, ^r_chk_1 : reg<amdgpu.scc>
+^r_do_0:
+  %rl_0_s = s_lshl_b32 %r_loc_0, %s_6
+  %rl_0_v = v_mov_b32_copy %rl_0_s
+  %lb_0 = v_add_u32 %lds_base, %rl_0_v
+  %la_0 = v_add_u32 %lb_0, %p_x8
+  %vp_0_0 = ds_read_b64 %la_0
+  %ve_0_0 = slice %vp_0_0[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_0 = slice %vp_0_0[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_1 = ds_read_b64 %la_0 {offset = 1024}
+  %ve_0_1 = slice %vp_0_1[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_1 = slice %vp_0_1[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_2 = ds_read_b64 %la_0 {offset = 2048}
+  %ve_0_2 = slice %vp_0_2[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_2 = slice %vp_0_2[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_3 = ds_read_b64 %la_0 {offset = 3072}
+  %ve_0_3 = slice %vp_0_3[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_3 = slice %vp_0_3[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_4 = ds_read_b64 %la_0 {offset = 4096}
+  %ve_0_4 = slice %vp_0_4[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_4 = slice %vp_0_4[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_5 = ds_read_b64 %la_0 {offset = 5120}
+  %ve_0_5 = slice %vp_0_5[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_5 = slice %vp_0_5[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_6 = ds_read_b64 %la_0 {offset = 6144}
+  %ve_0_6 = slice %vp_0_6[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_6 = slice %vp_0_6[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_0_7 = ds_read_b64 %la_0 {offset = 7168}
+  %ve_0_7 = slice %vp_0_7[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_0_7 = slice %vp_0_7[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %se01_0 = v_add_f32 %ve_0_0, %ve_0_1
+  %se23_0 = v_add_f32 %ve_0_2, %ve_0_3
+  %se45_0 = v_add_f32 %ve_0_4, %ve_0_5
+  %se67_0 = v_add_f32 %ve_0_6, %ve_0_7
+  %sea_0 = v_add_f32 %se01_0, %se23_0
+  %seb_0 = v_add_f32 %se45_0, %se67_0
+  %se_0 = v_add_f32 %sea_0, %seb_0
+  %so01_0 = v_add_f32 %vo_0_0, %vo_0_1
+  %so23_0 = v_add_f32 %vo_0_2, %vo_0_3
+  %so45_0 = v_add_f32 %vo_0_4, %vo_0_5
+  %so67_0 = v_add_f32 %vo_0_6, %vo_0_7
+  %soa_0 = v_add_f32 %so01_0, %so23_0
+  %sob_0 = v_add_f32 %so45_0, %so67_0
+  %so_0 = v_add_f32 %soa_0, %sob_0
+  %el_0 = v_lshrrev_b32_src0_inline %se_0, 16
+  %eb_0 = v_and_b32_src0_inline %el_0, 1
+  %e0_0 = v_add_u32 %se_0, %c_7fff
+  %er_0 = v_add_u32 %e0_0, %eb_0
+  %ol_0 = v_lshrrev_b32_src0_inline %so_0, 16
+  %ob_0 = v_and_b32_src0_inline %ol_0, 1
+  %o0_0 = v_add_u32 %so_0, %c_7fff
+  %or_0 = v_add_u32 %o0_0, %ob_0
+  %pk_0 = v_perm_b32 %or_0, %er_0, %sel_7632
+  %go0_0_s = s_mul_i32 %t_0, %out_row_b
+  %go_0_s = s_add_u32 %go0_0_s, %m_base_b
+  %go_0_v = v_mov_b32_copy %go_0_s
+  %ga_0 = v_add_u32 %go_0_v, %p_x4
+  global_store_b32_saddr %ga_0, %pk_0, %out_base
+  low.br ^r_chk_1
+^r_chk_1:
+  %sr_1 = s_mov_b32 1
+  %r_loc_1 = s_add_u32 %r_start_s, %sr_1
+  %t_1 = s_add_u32 %t_base_s, %r_loc_1
+  %tok_1 = s_cmp_lt_u32 %t_1, %T_dim
+  low.cond_br %tok_1, ^r_do_1, ^r_chk_2 : reg<amdgpu.scc>
+^r_do_1:
+  %rl_1_s = s_lshl_b32 %r_loc_1, %s_6
+  %rl_1_v = v_mov_b32_copy %rl_1_s
+  %lb_1 = v_add_u32 %lds_base, %rl_1_v
+  %la_1 = v_add_u32 %lb_1, %p_x8
+  %vp_1_0 = ds_read_b64 %la_1
+  %ve_1_0 = slice %vp_1_0[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_0 = slice %vp_1_0[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_1 = ds_read_b64 %la_1 {offset = 1024}
+  %ve_1_1 = slice %vp_1_1[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_1 = slice %vp_1_1[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_2 = ds_read_b64 %la_1 {offset = 2048}
+  %ve_1_2 = slice %vp_1_2[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_2 = slice %vp_1_2[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_3 = ds_read_b64 %la_1 {offset = 3072}
+  %ve_1_3 = slice %vp_1_3[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_3 = slice %vp_1_3[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_4 = ds_read_b64 %la_1 {offset = 4096}
+  %ve_1_4 = slice %vp_1_4[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_4 = slice %vp_1_4[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_5 = ds_read_b64 %la_1 {offset = 5120}
+  %ve_1_5 = slice %vp_1_5[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_5 = slice %vp_1_5[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_6 = ds_read_b64 %la_1 {offset = 6144}
+  %ve_1_6 = slice %vp_1_6[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_6 = slice %vp_1_6[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_1_7 = ds_read_b64 %la_1 {offset = 7168}
+  %ve_1_7 = slice %vp_1_7[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_1_7 = slice %vp_1_7[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %se01_1 = v_add_f32 %ve_1_0, %ve_1_1
+  %se23_1 = v_add_f32 %ve_1_2, %ve_1_3
+  %se45_1 = v_add_f32 %ve_1_4, %ve_1_5
+  %se67_1 = v_add_f32 %ve_1_6, %ve_1_7
+  %sea_1 = v_add_f32 %se01_1, %se23_1
+  %seb_1 = v_add_f32 %se45_1, %se67_1
+  %se_1 = v_add_f32 %sea_1, %seb_1
+  %so01_1 = v_add_f32 %vo_1_0, %vo_1_1
+  %so23_1 = v_add_f32 %vo_1_2, %vo_1_3
+  %so45_1 = v_add_f32 %vo_1_4, %vo_1_5
+  %so67_1 = v_add_f32 %vo_1_6, %vo_1_7
+  %soa_1 = v_add_f32 %so01_1, %so23_1
+  %sob_1 = v_add_f32 %so45_1, %so67_1
+  %so_1 = v_add_f32 %soa_1, %sob_1
+  %el_1 = v_lshrrev_b32_src0_inline %se_1, 16
+  %eb_1 = v_and_b32_src0_inline %el_1, 1
+  %e0_1 = v_add_u32 %se_1, %c_7fff
+  %er_1 = v_add_u32 %e0_1, %eb_1
+  %ol_1 = v_lshrrev_b32_src0_inline %so_1, 16
+  %ob_1 = v_and_b32_src0_inline %ol_1, 1
+  %o0_1 = v_add_u32 %so_1, %c_7fff
+  %or_1 = v_add_u32 %o0_1, %ob_1
+  %pk_1 = v_perm_b32 %or_1, %er_1, %sel_7632
+  %go0_1_s = s_mul_i32 %t_1, %out_row_b
+  %go_1_s = s_add_u32 %go0_1_s, %m_base_b
+  %go_1_v = v_mov_b32_copy %go_1_s
+  %ga_1 = v_add_u32 %go_1_v, %p_x4
+  global_store_b32_saddr %ga_1, %pk_1, %out_base
+  low.br ^r_chk_2
+^r_chk_2:
+  %sr_2 = s_mov_b32 0
+  %r_loc_2 = s_add_u32 %r_start_s, %sr_2
+  %r_tot_2 = s_add_u32 %r_loc_2, %s_16
+  %t_2 = s_add_u32 %t_base_s, %r_tot_2
+  %tok_2 = s_cmp_lt_u32 %t_2, %T_dim
+  low.cond_br %tok_2, ^r_do_2, ^r_chk_3 : reg<amdgpu.scc>
+^r_do_2:
+  %rl_2_s = s_lshl_b32 %r_loc_2, %s_6
+  %rl_2_v = v_mov_b32_copy %rl_2_s
+  %lb_2 = v_add_u32 %lds_base, %rl_2_v
+  %la_2 = v_add_u32 %lb_2, %p_x8
+  %vp_2_0 = ds_read_b64 %la_2 {offset = 8192}
+  %ve_2_0 = slice %vp_2_0[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_0 = slice %vp_2_0[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_1 = ds_read_b64 %la_2 {offset = 9216}
+  %ve_2_1 = slice %vp_2_1[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_1 = slice %vp_2_1[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_2 = ds_read_b64 %la_2 {offset = 10240}
+  %ve_2_2 = slice %vp_2_2[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_2 = slice %vp_2_2[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_3 = ds_read_b64 %la_2 {offset = 11264}
+  %ve_2_3 = slice %vp_2_3[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_3 = slice %vp_2_3[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_4 = ds_read_b64 %la_2 {offset = 12288}
+  %ve_2_4 = slice %vp_2_4[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_4 = slice %vp_2_4[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_5 = ds_read_b64 %la_2 {offset = 13312}
+  %ve_2_5 = slice %vp_2_5[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_5 = slice %vp_2_5[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_6 = ds_read_b64 %la_2 {offset = 14336}
+  %ve_2_6 = slice %vp_2_6[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_6 = slice %vp_2_6[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_2_7 = ds_read_b64 %la_2 {offset = 15360}
+  %ve_2_7 = slice %vp_2_7[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_2_7 = slice %vp_2_7[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %se01_2 = v_add_f32 %ve_2_0, %ve_2_1
+  %se23_2 = v_add_f32 %ve_2_2, %ve_2_3
+  %se45_2 = v_add_f32 %ve_2_4, %ve_2_5
+  %se67_2 = v_add_f32 %ve_2_6, %ve_2_7
+  %sea_2 = v_add_f32 %se01_2, %se23_2
+  %seb_2 = v_add_f32 %se45_2, %se67_2
+  %se_2 = v_add_f32 %sea_2, %seb_2
+  %so01_2 = v_add_f32 %vo_2_0, %vo_2_1
+  %so23_2 = v_add_f32 %vo_2_2, %vo_2_3
+  %so45_2 = v_add_f32 %vo_2_4, %vo_2_5
+  %so67_2 = v_add_f32 %vo_2_6, %vo_2_7
+  %soa_2 = v_add_f32 %so01_2, %so23_2
+  %sob_2 = v_add_f32 %so45_2, %so67_2
+  %so_2 = v_add_f32 %soa_2, %sob_2
+  %el_2 = v_lshrrev_b32_src0_inline %se_2, 16
+  %eb_2 = v_and_b32_src0_inline %el_2, 1
+  %e0_2 = v_add_u32 %se_2, %c_7fff
+  %er_2 = v_add_u32 %e0_2, %eb_2
+  %ol_2 = v_lshrrev_b32_src0_inline %so_2, 16
+  %ob_2 = v_and_b32_src0_inline %ol_2, 1
+  %o0_2 = v_add_u32 %so_2, %c_7fff
+  %or_2 = v_add_u32 %o0_2, %ob_2
+  %pk_2 = v_perm_b32 %or_2, %er_2, %sel_7632
+  %go0_2_s = s_mul_i32 %t_2, %out_row_b
+  %go_2_s = s_add_u32 %go0_2_s, %m_base_b
+  %go_2_v = v_mov_b32_copy %go_2_s
+  %ga_2 = v_add_u32 %go_2_v, %p_x4
+  global_store_b32_saddr %ga_2, %pk_2, %out_base
+  low.br ^r_chk_3
+^r_chk_3:
+  %sr_3 = s_mov_b32 1
+  %r_loc_3 = s_add_u32 %r_start_s, %sr_3
+  %r_tot_3 = s_add_u32 %r_loc_3, %s_16
+  %t_3 = s_add_u32 %t_base_s, %r_tot_3
+  %tok_3 = s_cmp_lt_u32 %t_3, %T_dim
+  low.cond_br %tok_3, ^r_do_3, ^done : reg<amdgpu.scc>
+^r_do_3:
+  %rl_3_s = s_lshl_b32 %r_loc_3, %s_6
+  %rl_3_v = v_mov_b32_copy %rl_3_s
+  %lb_3 = v_add_u32 %lds_base, %rl_3_v
+  %la_3 = v_add_u32 %lb_3, %p_x8
+  %vp_3_0 = ds_read_b64 %la_3 {offset = 8192}
+  %ve_3_0 = slice %vp_3_0[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_0 = slice %vp_3_0[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_1 = ds_read_b64 %la_3 {offset = 9216}
+  %ve_3_1 = slice %vp_3_1[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_1 = slice %vp_3_1[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_2 = ds_read_b64 %la_3 {offset = 10240}
+  %ve_3_2 = slice %vp_3_2[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_2 = slice %vp_3_2[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_3 = ds_read_b64 %la_3 {offset = 11264}
+  %ve_3_3 = slice %vp_3_3[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_3 = slice %vp_3_3[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_4 = ds_read_b64 %la_3 {offset = 12288}
+  %ve_3_4 = slice %vp_3_4[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_4 = slice %vp_3_4[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_5 = ds_read_b64 %la_3 {offset = 13312}
+  %ve_3_5 = slice %vp_3_5[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_5 = slice %vp_3_5[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_6 = ds_read_b64 %la_3 {offset = 14336}
+  %ve_3_6 = slice %vp_3_6[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_6 = slice %vp_3_6[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vp_3_7 = ds_read_b64 %la_3 {offset = 15360}
+  %ve_3_7 = slice %vp_3_7[0] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %vo_3_7 = slice %vp_3_7[1] : reg<amdgpu.vgpr x2> -> reg<amdgpu.vgpr>
+  %se01_3 = v_add_f32 %ve_3_0, %ve_3_1
+  %se23_3 = v_add_f32 %ve_3_2, %ve_3_3
+  %se45_3 = v_add_f32 %ve_3_4, %ve_3_5
+  %se67_3 = v_add_f32 %ve_3_6, %ve_3_7
+  %sea_3 = v_add_f32 %se01_3, %se23_3
+  %seb_3 = v_add_f32 %se45_3, %se67_3
+  %se_3 = v_add_f32 %sea_3, %seb_3
+  %so01_3 = v_add_f32 %vo_3_0, %vo_3_1
+  %so23_3 = v_add_f32 %vo_3_2, %vo_3_3
+  %so45_3 = v_add_f32 %vo_3_4, %vo_3_5
+  %so67_3 = v_add_f32 %vo_3_6, %vo_3_7
+  %soa_3 = v_add_f32 %so01_3, %so23_3
+  %sob_3 = v_add_f32 %so45_3, %so67_3
+  %so_3 = v_add_f32 %soa_3, %sob_3
+  %el_3 = v_lshrrev_b32_src0_inline %se_3, 16
+  %eb_3 = v_and_b32_src0_inline %el_3, 1
+  %e0_3 = v_add_u32 %se_3, %c_7fff
+  %er_3 = v_add_u32 %e0_3, %eb_3
+  %ol_3 = v_lshrrev_b32_src0_inline %so_3, 16
+  %ob_3 = v_and_b32_src0_inline %ol_3, 1
+  %o0_3 = v_add_u32 %so_3, %c_7fff
+  %or_3 = v_add_u32 %o0_3, %ob_3
+  %pk_3 = v_perm_b32 %or_3, %er_3, %sel_7632
+  %go0_3_s = s_mul_i32 %t_3, %out_row_b
+  %go_3_s = s_add_u32 %go0_3_s, %m_base_b
+  %go_3_v = v_mov_b32_copy %go_3_s
+  %ga_3 = v_add_u32 %go_3_v, %p_x4
+  global_store_b32_saddr %ga_3, %pk_3, %out_base
+  low.br ^done
+^done:
+  return
+}
+
+kernel.def export("bf16_wmma_t32_bm16_bf16") @bf16_wmma_t32_bm16_bf16(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%x: buffer, %w: buffer, %out: buffer, %T_dim: i32, %m_dim: i32, %k_bytes: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_bf16_wmma_t32_bm16_bf16(%tv, %bx32, %by32, %x, %w, %out, %T_dim, %m_dim, %k_bytes)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, i32, i32, i32)
+  kernel.return
+}
+
+
+// E19.2 Fused 2-way su + FWHT-128 BF16 -> FP16 | Grid: (N/128, T, 1), Block: (32, 1, 1)
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_fwht128_su2_bf16_to_f16(
+    %lane: reg<amdgpu.vgpr>,
+    %blk: reg<amdgpu.sgpr>,
+    %tok: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>,
+    %su0_base: reg<amdgpu.sgpr x2>,
+    %su1_base: reg<amdgpu.sgpr x2>,
+    %xt0_base: reg<amdgpu.sgpr x2>,
+    %xt1_base: reg<amdgpu.sgpr x2>,
+    %N_dim: reg<amdgpu.sgpr>) asm {
+  %s_1 = s_mov_b32 1
+  %s_4 = s_mov_b32 4
+  %s_8 = s_mov_b32 8
+  %row_b = s_lshl_b32 %N_dim, %s_1
+  %tok_b = s_mul_i32 %tok, %row_b
+  %blk_b = s_lshl_b32 %blk, %s_8
+  %base_s = s_add_u32 %tok_b, %blk_b
+  %base_v = v_mov_b32_copy %base_s
+  %l_x8 = v_lshlrev_b32_src0_inline %lane, 3
+  %x_ad = v_add_u32 %base_v, %l_x8
+  %x_lo = global_load_b32_saddr %x_ad, %x_base
+  %x_hi = global_load_b32_saddr %x_ad, %x_base {offset = 4}
+  %su_blk_s = s_lshl_b32 %blk, %s_4
+  %su_blk_v = v_mov_b32_copy %su_blk_s
+  %l_w = v_lshrrev_b32_src0_inline %lane, 3
+  %l_wx4 = v_lshlrev_b32_src0_inline %l_w, 2
+  %su_ad = v_add_u32 %su_blk_v, %l_wx4
+  %su0_u32 = global_load_b32_saddr %su_ad, %su0_base
+  %su1_u32 = global_load_b32_saddr %su_ad, %su1_base
+  %l_n = v_and_b32_src0_inline %lane, 7
+  %su_sh = v_lshlrev_b32_src0_inline %l_n, 2
+  %c_hi16 = v_mov_b32 4294901760
+  %c_inv = v_mov_b32 1035273459
+  %f0_r = v_lshlrev_b32_src0_inline %x_lo, 16
+  %f1_r = v_and_b32 %x_lo, %c_hi16
+  %f2_r = v_lshlrev_b32_src0_inline %x_hi, 16
+  %f3_r = v_and_b32 %x_hi, %c_hi16
+  %fw_cm1 = v_mov_b32 1
+  %fw_xl1 = v_xor_b32 %lane, %fw_cm1
+  %fw_xa1 = v_lshlrev_b32_src0_inline %fw_xl1, 2
+  %fw_up1 = v_and_b32_src0_inline %lane, 1
+  %fw_sg1 = v_lshlrev_b32_src0_inline %fw_up1, 31
+  %fw_cm2 = v_mov_b32 2
+  %fw_xl2 = v_xor_b32 %lane, %fw_cm2
+  %fw_xa2 = v_lshlrev_b32_src0_inline %fw_xl2, 2
+  %fw_us2 = v_lshrrev_b32_src0_inline %lane, 1
+  %fw_up2 = v_and_b32_src0_inline %fw_us2, 1
+  %fw_sg2 = v_lshlrev_b32_src0_inline %fw_up2, 31
+  %fw_cm4 = v_mov_b32 4
+  %fw_xl4 = v_xor_b32 %lane, %fw_cm4
+  %fw_xa4 = v_lshlrev_b32_src0_inline %fw_xl4, 2
+  %fw_us4 = v_lshrrev_b32_src0_inline %lane, 2
+  %fw_up4 = v_and_b32_src0_inline %fw_us4, 1
+  %fw_sg4 = v_lshlrev_b32_src0_inline %fw_up4, 31
+  %fw_cm8 = v_mov_b32 8
+  %fw_xl8 = v_xor_b32 %lane, %fw_cm8
+  %fw_xa8 = v_lshlrev_b32_src0_inline %fw_xl8, 2
+  %fw_us8 = v_lshrrev_b32_src0_inline %lane, 3
+  %fw_up8 = v_and_b32_src0_inline %fw_us8, 1
+  %fw_sg8 = v_lshlrev_b32_src0_inline %fw_up8, 31
+  %fw_cm16 = v_mov_b32 16
+  %fw_xl16 = v_xor_b32 %lane, %fw_cm16
+  %fw_xa16 = v_lshlrev_b32_src0_inline %fw_xl16, 2
+  %fw_us16 = v_lshrrev_b32_src0_inline %lane, 4
+  %fw_up16 = v_and_b32_src0_inline %fw_us16, 1
+  %fw_sg16 = v_lshlrev_b32_src0_inline %fw_up16, 31
+  %su4_0 = v_lshrrev_b32 %su_sh, %su0_u32
+  %sb_0_0 = v_and_b32_src0_inline %su4_0, 1
+  %sm_0_0 = v_lshlrev_b32_src0_inline %sb_0_0, 31
+  %vf_0_0 = v_xor_b32 %f0_r, %sm_0_0
+  %ss_0_1 = v_lshrrev_b32_src0_inline %su4_0, 1
+  %sb_0_1 = v_and_b32_src0_inline %ss_0_1, 1
+  %sm_0_1 = v_lshlrev_b32_src0_inline %sb_0_1, 31
+  %vf_0_1 = v_xor_b32 %f1_r, %sm_0_1
+  %ss_0_2 = v_lshrrev_b32_src0_inline %su4_0, 2
+  %sb_0_2 = v_and_b32_src0_inline %ss_0_2, 1
+  %sm_0_2 = v_lshlrev_b32_src0_inline %sb_0_2, 31
+  %vf_0_2 = v_xor_b32 %f2_r, %sm_0_2
+  %ss_0_3 = v_lshrrev_b32_src0_inline %su4_0, 3
+  %sb_0_3 = v_and_b32_src0_inline %ss_0_3, 1
+  %sm_0_3 = v_lshlrev_b32_src0_inline %sb_0_3, 31
+  %vf_0_3 = v_xor_b32 %f3_r, %sm_0_3
+  %fw_0_a = v_add_f32 %vf_0_0, %vf_0_1
+  %fw_0_b = v_sub_f32 %vf_0_0, %vf_0_1
+  %fw_0_c = v_add_f32 %vf_0_2, %vf_0_3
+  %fw_0_d = v_sub_f32 %vf_0_2, %vf_0_3
+  %fw_0_r0 = v_add_f32 %fw_0_a, %fw_0_c
+  %fw_0_r1 = v_add_f32 %fw_0_b, %fw_0_d
+  %fw_0_r2 = v_sub_f32 %fw_0_a, %fw_0_c
+  %fw_0_r3 = v_sub_f32 %fw_0_b, %fw_0_d
+  %fw_0_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_0_r0
+  %fw_0_vs1_0 = v_xor_b32 %fw_0_r0, %fw_sg1
+  %fw_0_n1_0 = v_add_f32 %fw_0_o1_0, %fw_0_vs1_0
+  %fw_0_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_0_r1
+  %fw_0_vs1_1 = v_xor_b32 %fw_0_r1, %fw_sg1
+  %fw_0_n1_1 = v_add_f32 %fw_0_o1_1, %fw_0_vs1_1
+  %fw_0_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_0_r2
+  %fw_0_vs1_2 = v_xor_b32 %fw_0_r2, %fw_sg1
+  %fw_0_n1_2 = v_add_f32 %fw_0_o1_2, %fw_0_vs1_2
+  %fw_0_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_0_r3
+  %fw_0_vs1_3 = v_xor_b32 %fw_0_r3, %fw_sg1
+  %fw_0_n1_3 = v_add_f32 %fw_0_o1_3, %fw_0_vs1_3
+  %fw_0_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_0
+  %fw_0_vs2_0 = v_xor_b32 %fw_0_n1_0, %fw_sg2
+  %fw_0_n2_0 = v_add_f32 %fw_0_o2_0, %fw_0_vs2_0
+  %fw_0_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_1
+  %fw_0_vs2_1 = v_xor_b32 %fw_0_n1_1, %fw_sg2
+  %fw_0_n2_1 = v_add_f32 %fw_0_o2_1, %fw_0_vs2_1
+  %fw_0_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_2
+  %fw_0_vs2_2 = v_xor_b32 %fw_0_n1_2, %fw_sg2
+  %fw_0_n2_2 = v_add_f32 %fw_0_o2_2, %fw_0_vs2_2
+  %fw_0_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_3
+  %fw_0_vs2_3 = v_xor_b32 %fw_0_n1_3, %fw_sg2
+  %fw_0_n2_3 = v_add_f32 %fw_0_o2_3, %fw_0_vs2_3
+  %fw_0_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_0
+  %fw_0_vs4_0 = v_xor_b32 %fw_0_n2_0, %fw_sg4
+  %fw_0_n4_0 = v_add_f32 %fw_0_o4_0, %fw_0_vs4_0
+  %fw_0_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_1
+  %fw_0_vs4_1 = v_xor_b32 %fw_0_n2_1, %fw_sg4
+  %fw_0_n4_1 = v_add_f32 %fw_0_o4_1, %fw_0_vs4_1
+  %fw_0_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_2
+  %fw_0_vs4_2 = v_xor_b32 %fw_0_n2_2, %fw_sg4
+  %fw_0_n4_2 = v_add_f32 %fw_0_o4_2, %fw_0_vs4_2
+  %fw_0_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_3
+  %fw_0_vs4_3 = v_xor_b32 %fw_0_n2_3, %fw_sg4
+  %fw_0_n4_3 = v_add_f32 %fw_0_o4_3, %fw_0_vs4_3
+  %fw_0_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_0
+  %fw_0_vs8_0 = v_xor_b32 %fw_0_n4_0, %fw_sg8
+  %fw_0_n8_0 = v_add_f32 %fw_0_o8_0, %fw_0_vs8_0
+  %fw_0_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_1
+  %fw_0_vs8_1 = v_xor_b32 %fw_0_n4_1, %fw_sg8
+  %fw_0_n8_1 = v_add_f32 %fw_0_o8_1, %fw_0_vs8_1
+  %fw_0_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_2
+  %fw_0_vs8_2 = v_xor_b32 %fw_0_n4_2, %fw_sg8
+  %fw_0_n8_2 = v_add_f32 %fw_0_o8_2, %fw_0_vs8_2
+  %fw_0_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_3
+  %fw_0_vs8_3 = v_xor_b32 %fw_0_n4_3, %fw_sg8
+  %fw_0_n8_3 = v_add_f32 %fw_0_o8_3, %fw_0_vs8_3
+  %fw_0_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_0
+  %fw_0_vs16_0 = v_xor_b32 %fw_0_n8_0, %fw_sg16
+  %fw_0_n16_0 = v_add_f32 %fw_0_o16_0, %fw_0_vs16_0
+  %fw_0_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_1
+  %fw_0_vs16_1 = v_xor_b32 %fw_0_n8_1, %fw_sg16
+  %fw_0_n16_1 = v_add_f32 %fw_0_o16_1, %fw_0_vs16_1
+  %fw_0_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_2
+  %fw_0_vs16_2 = v_xor_b32 %fw_0_n8_2, %fw_sg16
+  %fw_0_n16_2 = v_add_f32 %fw_0_o16_2, %fw_0_vs16_2
+  %fw_0_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_3
+  %fw_0_vs16_3 = v_xor_b32 %fw_0_n8_3, %fw_sg16
+  %fw_0_n16_3 = v_add_f32 %fw_0_o16_3, %fw_0_vs16_3
+  %ys_0_0 = v_mul_f32 %fw_0_n16_0, %c_inv
+  %ys_0_1 = v_mul_f32 %fw_0_n16_1, %c_inv
+  %ys_0_2 = v_mul_f32 %fw_0_n16_2, %c_inv
+  %ys_0_3 = v_mul_f32 %fw_0_n16_3, %c_inv
+  %pk_0_0 = v_cvt_pk_rtz_f16_f32 %ys_0_0, %ys_0_1
+  %pk_0_1 = v_cvt_pk_rtz_f16_f32 %ys_0_2, %ys_0_3
+  global_store_b32_saddr %x_ad, %pk_0_0, %xt0_base
+  global_store_b32_saddr %x_ad, %pk_0_1, %xt0_base {offset = 4}
+  %su4_1 = v_lshrrev_b32 %su_sh, %su1_u32
+  %sb_1_0 = v_and_b32_src0_inline %su4_1, 1
+  %sm_1_0 = v_lshlrev_b32_src0_inline %sb_1_0, 31
+  %vf_1_0 = v_xor_b32 %f0_r, %sm_1_0
+  %ss_1_1 = v_lshrrev_b32_src0_inline %su4_1, 1
+  %sb_1_1 = v_and_b32_src0_inline %ss_1_1, 1
+  %sm_1_1 = v_lshlrev_b32_src0_inline %sb_1_1, 31
+  %vf_1_1 = v_xor_b32 %f1_r, %sm_1_1
+  %ss_1_2 = v_lshrrev_b32_src0_inline %su4_1, 2
+  %sb_1_2 = v_and_b32_src0_inline %ss_1_2, 1
+  %sm_1_2 = v_lshlrev_b32_src0_inline %sb_1_2, 31
+  %vf_1_2 = v_xor_b32 %f2_r, %sm_1_2
+  %ss_1_3 = v_lshrrev_b32_src0_inline %su4_1, 3
+  %sb_1_3 = v_and_b32_src0_inline %ss_1_3, 1
+  %sm_1_3 = v_lshlrev_b32_src0_inline %sb_1_3, 31
+  %vf_1_3 = v_xor_b32 %f3_r, %sm_1_3
+  %fw_1_a = v_add_f32 %vf_1_0, %vf_1_1
+  %fw_1_b = v_sub_f32 %vf_1_0, %vf_1_1
+  %fw_1_c = v_add_f32 %vf_1_2, %vf_1_3
+  %fw_1_d = v_sub_f32 %vf_1_2, %vf_1_3
+  %fw_1_r0 = v_add_f32 %fw_1_a, %fw_1_c
+  %fw_1_r1 = v_add_f32 %fw_1_b, %fw_1_d
+  %fw_1_r2 = v_sub_f32 %fw_1_a, %fw_1_c
+  %fw_1_r3 = v_sub_f32 %fw_1_b, %fw_1_d
+  %fw_1_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_1_r0
+  %fw_1_vs1_0 = v_xor_b32 %fw_1_r0, %fw_sg1
+  %fw_1_n1_0 = v_add_f32 %fw_1_o1_0, %fw_1_vs1_0
+  %fw_1_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_1_r1
+  %fw_1_vs1_1 = v_xor_b32 %fw_1_r1, %fw_sg1
+  %fw_1_n1_1 = v_add_f32 %fw_1_o1_1, %fw_1_vs1_1
+  %fw_1_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_1_r2
+  %fw_1_vs1_2 = v_xor_b32 %fw_1_r2, %fw_sg1
+  %fw_1_n1_2 = v_add_f32 %fw_1_o1_2, %fw_1_vs1_2
+  %fw_1_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_1_r3
+  %fw_1_vs1_3 = v_xor_b32 %fw_1_r3, %fw_sg1
+  %fw_1_n1_3 = v_add_f32 %fw_1_o1_3, %fw_1_vs1_3
+  %fw_1_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_0
+  %fw_1_vs2_0 = v_xor_b32 %fw_1_n1_0, %fw_sg2
+  %fw_1_n2_0 = v_add_f32 %fw_1_o2_0, %fw_1_vs2_0
+  %fw_1_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_1
+  %fw_1_vs2_1 = v_xor_b32 %fw_1_n1_1, %fw_sg2
+  %fw_1_n2_1 = v_add_f32 %fw_1_o2_1, %fw_1_vs2_1
+  %fw_1_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_2
+  %fw_1_vs2_2 = v_xor_b32 %fw_1_n1_2, %fw_sg2
+  %fw_1_n2_2 = v_add_f32 %fw_1_o2_2, %fw_1_vs2_2
+  %fw_1_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_3
+  %fw_1_vs2_3 = v_xor_b32 %fw_1_n1_3, %fw_sg2
+  %fw_1_n2_3 = v_add_f32 %fw_1_o2_3, %fw_1_vs2_3
+  %fw_1_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_0
+  %fw_1_vs4_0 = v_xor_b32 %fw_1_n2_0, %fw_sg4
+  %fw_1_n4_0 = v_add_f32 %fw_1_o4_0, %fw_1_vs4_0
+  %fw_1_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_1
+  %fw_1_vs4_1 = v_xor_b32 %fw_1_n2_1, %fw_sg4
+  %fw_1_n4_1 = v_add_f32 %fw_1_o4_1, %fw_1_vs4_1
+  %fw_1_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_2
+  %fw_1_vs4_2 = v_xor_b32 %fw_1_n2_2, %fw_sg4
+  %fw_1_n4_2 = v_add_f32 %fw_1_o4_2, %fw_1_vs4_2
+  %fw_1_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_3
+  %fw_1_vs4_3 = v_xor_b32 %fw_1_n2_3, %fw_sg4
+  %fw_1_n4_3 = v_add_f32 %fw_1_o4_3, %fw_1_vs4_3
+  %fw_1_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_0
+  %fw_1_vs8_0 = v_xor_b32 %fw_1_n4_0, %fw_sg8
+  %fw_1_n8_0 = v_add_f32 %fw_1_o8_0, %fw_1_vs8_0
+  %fw_1_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_1
+  %fw_1_vs8_1 = v_xor_b32 %fw_1_n4_1, %fw_sg8
+  %fw_1_n8_1 = v_add_f32 %fw_1_o8_1, %fw_1_vs8_1
+  %fw_1_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_2
+  %fw_1_vs8_2 = v_xor_b32 %fw_1_n4_2, %fw_sg8
+  %fw_1_n8_2 = v_add_f32 %fw_1_o8_2, %fw_1_vs8_2
+  %fw_1_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_3
+  %fw_1_vs8_3 = v_xor_b32 %fw_1_n4_3, %fw_sg8
+  %fw_1_n8_3 = v_add_f32 %fw_1_o8_3, %fw_1_vs8_3
+  %fw_1_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_0
+  %fw_1_vs16_0 = v_xor_b32 %fw_1_n8_0, %fw_sg16
+  %fw_1_n16_0 = v_add_f32 %fw_1_o16_0, %fw_1_vs16_0
+  %fw_1_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_1
+  %fw_1_vs16_1 = v_xor_b32 %fw_1_n8_1, %fw_sg16
+  %fw_1_n16_1 = v_add_f32 %fw_1_o16_1, %fw_1_vs16_1
+  %fw_1_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_2
+  %fw_1_vs16_2 = v_xor_b32 %fw_1_n8_2, %fw_sg16
+  %fw_1_n16_2 = v_add_f32 %fw_1_o16_2, %fw_1_vs16_2
+  %fw_1_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_3
+  %fw_1_vs16_3 = v_xor_b32 %fw_1_n8_3, %fw_sg16
+  %fw_1_n16_3 = v_add_f32 %fw_1_o16_3, %fw_1_vs16_3
+  %ys_1_0 = v_mul_f32 %fw_1_n16_0, %c_inv
+  %ys_1_1 = v_mul_f32 %fw_1_n16_1, %c_inv
+  %ys_1_2 = v_mul_f32 %fw_1_n16_2, %c_inv
+  %ys_1_3 = v_mul_f32 %fw_1_n16_3, %c_inv
+  %pk_1_0 = v_cvt_pk_rtz_f16_f32 %ys_1_0, %ys_1_1
+  %pk_1_1 = v_cvt_pk_rtz_f16_f32 %ys_1_2, %ys_1_3
+  global_store_b32_saddr %x_ad, %pk_1_0, %xt1_base
+  global_store_b32_saddr %x_ad, %pk_1_1, %xt1_base {offset = 4}
+  return
+}
+
+kernel.def export("htr_fwht128_su2_bf16_to_f16") @htr_fwht128_su2_bf16_to_f16(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %w32 = index.constant 32 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%w32, %one, %one) : index
+} launch(%x: buffer, %su0: buffer, %su1: buffer, %xt0: buffer, %xt1: buffer, %N: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_fwht128_su2_bf16_to_f16(%tv, %bx32, %by32, %x, %su0, %su1, %xt0, %xt1, %N)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, i32)
+  kernel.return
+}
+
+
+// E19.2 Fused 3-way su + FWHT-128 BF16 -> FP16 | Grid: (N/128, T, 1), Block: (32, 1, 1)
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_fwht128_su3_bf16_to_f16(
+    %lane: reg<amdgpu.vgpr>,
+    %blk: reg<amdgpu.sgpr>,
+    %tok: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>,
+    %su0_base: reg<amdgpu.sgpr x2>,
+    %su1_base: reg<amdgpu.sgpr x2>,
+    %su2_base: reg<amdgpu.sgpr x2>,
+    %xt0_base: reg<amdgpu.sgpr x2>,
+    %xt1_base: reg<amdgpu.sgpr x2>,
+    %xt2_base: reg<amdgpu.sgpr x2>,
+    %N_dim: reg<amdgpu.sgpr>) asm {
+  %s_1 = s_mov_b32 1
+  %s_4 = s_mov_b32 4
+  %s_8 = s_mov_b32 8
+  %row_b = s_lshl_b32 %N_dim, %s_1
+  %tok_b = s_mul_i32 %tok, %row_b
+  %blk_b = s_lshl_b32 %blk, %s_8
+  %base_s = s_add_u32 %tok_b, %blk_b
+  %base_v = v_mov_b32_copy %base_s
+  %l_x8 = v_lshlrev_b32_src0_inline %lane, 3
+  %x_ad = v_add_u32 %base_v, %l_x8
+  %x_lo = global_load_b32_saddr %x_ad, %x_base
+  %x_hi = global_load_b32_saddr %x_ad, %x_base {offset = 4}
+  %su_blk_s = s_lshl_b32 %blk, %s_4
+  %su_blk_v = v_mov_b32_copy %su_blk_s
+  %l_w = v_lshrrev_b32_src0_inline %lane, 3
+  %l_wx4 = v_lshlrev_b32_src0_inline %l_w, 2
+  %su_ad = v_add_u32 %su_blk_v, %l_wx4
+  %su0_u32 = global_load_b32_saddr %su_ad, %su0_base
+  %su1_u32 = global_load_b32_saddr %su_ad, %su1_base
+  %su2_u32 = global_load_b32_saddr %su_ad, %su2_base
+  %l_n = v_and_b32_src0_inline %lane, 7
+  %su_sh = v_lshlrev_b32_src0_inline %l_n, 2
+  %c_hi16 = v_mov_b32 4294901760
+  %c_inv = v_mov_b32 1035273459
+  %f0_r = v_lshlrev_b32_src0_inline %x_lo, 16
+  %f1_r = v_and_b32 %x_lo, %c_hi16
+  %f2_r = v_lshlrev_b32_src0_inline %x_hi, 16
+  %f3_r = v_and_b32 %x_hi, %c_hi16
+  %fw_cm1 = v_mov_b32 1
+  %fw_xl1 = v_xor_b32 %lane, %fw_cm1
+  %fw_xa1 = v_lshlrev_b32_src0_inline %fw_xl1, 2
+  %fw_up1 = v_and_b32_src0_inline %lane, 1
+  %fw_sg1 = v_lshlrev_b32_src0_inline %fw_up1, 31
+  %fw_cm2 = v_mov_b32 2
+  %fw_xl2 = v_xor_b32 %lane, %fw_cm2
+  %fw_xa2 = v_lshlrev_b32_src0_inline %fw_xl2, 2
+  %fw_us2 = v_lshrrev_b32_src0_inline %lane, 1
+  %fw_up2 = v_and_b32_src0_inline %fw_us2, 1
+  %fw_sg2 = v_lshlrev_b32_src0_inline %fw_up2, 31
+  %fw_cm4 = v_mov_b32 4
+  %fw_xl4 = v_xor_b32 %lane, %fw_cm4
+  %fw_xa4 = v_lshlrev_b32_src0_inline %fw_xl4, 2
+  %fw_us4 = v_lshrrev_b32_src0_inline %lane, 2
+  %fw_up4 = v_and_b32_src0_inline %fw_us4, 1
+  %fw_sg4 = v_lshlrev_b32_src0_inline %fw_up4, 31
+  %fw_cm8 = v_mov_b32 8
+  %fw_xl8 = v_xor_b32 %lane, %fw_cm8
+  %fw_xa8 = v_lshlrev_b32_src0_inline %fw_xl8, 2
+  %fw_us8 = v_lshrrev_b32_src0_inline %lane, 3
+  %fw_up8 = v_and_b32_src0_inline %fw_us8, 1
+  %fw_sg8 = v_lshlrev_b32_src0_inline %fw_up8, 31
+  %fw_cm16 = v_mov_b32 16
+  %fw_xl16 = v_xor_b32 %lane, %fw_cm16
+  %fw_xa16 = v_lshlrev_b32_src0_inline %fw_xl16, 2
+  %fw_us16 = v_lshrrev_b32_src0_inline %lane, 4
+  %fw_up16 = v_and_b32_src0_inline %fw_us16, 1
+  %fw_sg16 = v_lshlrev_b32_src0_inline %fw_up16, 31
+  %su4_0 = v_lshrrev_b32 %su_sh, %su0_u32
+  %sb_0_0 = v_and_b32_src0_inline %su4_0, 1
+  %sm_0_0 = v_lshlrev_b32_src0_inline %sb_0_0, 31
+  %vf_0_0 = v_xor_b32 %f0_r, %sm_0_0
+  %ss_0_1 = v_lshrrev_b32_src0_inline %su4_0, 1
+  %sb_0_1 = v_and_b32_src0_inline %ss_0_1, 1
+  %sm_0_1 = v_lshlrev_b32_src0_inline %sb_0_1, 31
+  %vf_0_1 = v_xor_b32 %f1_r, %sm_0_1
+  %ss_0_2 = v_lshrrev_b32_src0_inline %su4_0, 2
+  %sb_0_2 = v_and_b32_src0_inline %ss_0_2, 1
+  %sm_0_2 = v_lshlrev_b32_src0_inline %sb_0_2, 31
+  %vf_0_2 = v_xor_b32 %f2_r, %sm_0_2
+  %ss_0_3 = v_lshrrev_b32_src0_inline %su4_0, 3
+  %sb_0_3 = v_and_b32_src0_inline %ss_0_3, 1
+  %sm_0_3 = v_lshlrev_b32_src0_inline %sb_0_3, 31
+  %vf_0_3 = v_xor_b32 %f3_r, %sm_0_3
+  %fw_0_a = v_add_f32 %vf_0_0, %vf_0_1
+  %fw_0_b = v_sub_f32 %vf_0_0, %vf_0_1
+  %fw_0_c = v_add_f32 %vf_0_2, %vf_0_3
+  %fw_0_d = v_sub_f32 %vf_0_2, %vf_0_3
+  %fw_0_r0 = v_add_f32 %fw_0_a, %fw_0_c
+  %fw_0_r1 = v_add_f32 %fw_0_b, %fw_0_d
+  %fw_0_r2 = v_sub_f32 %fw_0_a, %fw_0_c
+  %fw_0_r3 = v_sub_f32 %fw_0_b, %fw_0_d
+  %fw_0_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_0_r0
+  %fw_0_vs1_0 = v_xor_b32 %fw_0_r0, %fw_sg1
+  %fw_0_n1_0 = v_add_f32 %fw_0_o1_0, %fw_0_vs1_0
+  %fw_0_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_0_r1
+  %fw_0_vs1_1 = v_xor_b32 %fw_0_r1, %fw_sg1
+  %fw_0_n1_1 = v_add_f32 %fw_0_o1_1, %fw_0_vs1_1
+  %fw_0_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_0_r2
+  %fw_0_vs1_2 = v_xor_b32 %fw_0_r2, %fw_sg1
+  %fw_0_n1_2 = v_add_f32 %fw_0_o1_2, %fw_0_vs1_2
+  %fw_0_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_0_r3
+  %fw_0_vs1_3 = v_xor_b32 %fw_0_r3, %fw_sg1
+  %fw_0_n1_3 = v_add_f32 %fw_0_o1_3, %fw_0_vs1_3
+  %fw_0_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_0
+  %fw_0_vs2_0 = v_xor_b32 %fw_0_n1_0, %fw_sg2
+  %fw_0_n2_0 = v_add_f32 %fw_0_o2_0, %fw_0_vs2_0
+  %fw_0_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_1
+  %fw_0_vs2_1 = v_xor_b32 %fw_0_n1_1, %fw_sg2
+  %fw_0_n2_1 = v_add_f32 %fw_0_o2_1, %fw_0_vs2_1
+  %fw_0_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_2
+  %fw_0_vs2_2 = v_xor_b32 %fw_0_n1_2, %fw_sg2
+  %fw_0_n2_2 = v_add_f32 %fw_0_o2_2, %fw_0_vs2_2
+  %fw_0_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_3
+  %fw_0_vs2_3 = v_xor_b32 %fw_0_n1_3, %fw_sg2
+  %fw_0_n2_3 = v_add_f32 %fw_0_o2_3, %fw_0_vs2_3
+  %fw_0_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_0
+  %fw_0_vs4_0 = v_xor_b32 %fw_0_n2_0, %fw_sg4
+  %fw_0_n4_0 = v_add_f32 %fw_0_o4_0, %fw_0_vs4_0
+  %fw_0_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_1
+  %fw_0_vs4_1 = v_xor_b32 %fw_0_n2_1, %fw_sg4
+  %fw_0_n4_1 = v_add_f32 %fw_0_o4_1, %fw_0_vs4_1
+  %fw_0_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_2
+  %fw_0_vs4_2 = v_xor_b32 %fw_0_n2_2, %fw_sg4
+  %fw_0_n4_2 = v_add_f32 %fw_0_o4_2, %fw_0_vs4_2
+  %fw_0_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_3
+  %fw_0_vs4_3 = v_xor_b32 %fw_0_n2_3, %fw_sg4
+  %fw_0_n4_3 = v_add_f32 %fw_0_o4_3, %fw_0_vs4_3
+  %fw_0_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_0
+  %fw_0_vs8_0 = v_xor_b32 %fw_0_n4_0, %fw_sg8
+  %fw_0_n8_0 = v_add_f32 %fw_0_o8_0, %fw_0_vs8_0
+  %fw_0_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_1
+  %fw_0_vs8_1 = v_xor_b32 %fw_0_n4_1, %fw_sg8
+  %fw_0_n8_1 = v_add_f32 %fw_0_o8_1, %fw_0_vs8_1
+  %fw_0_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_2
+  %fw_0_vs8_2 = v_xor_b32 %fw_0_n4_2, %fw_sg8
+  %fw_0_n8_2 = v_add_f32 %fw_0_o8_2, %fw_0_vs8_2
+  %fw_0_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_3
+  %fw_0_vs8_3 = v_xor_b32 %fw_0_n4_3, %fw_sg8
+  %fw_0_n8_3 = v_add_f32 %fw_0_o8_3, %fw_0_vs8_3
+  %fw_0_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_0
+  %fw_0_vs16_0 = v_xor_b32 %fw_0_n8_0, %fw_sg16
+  %fw_0_n16_0 = v_add_f32 %fw_0_o16_0, %fw_0_vs16_0
+  %fw_0_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_1
+  %fw_0_vs16_1 = v_xor_b32 %fw_0_n8_1, %fw_sg16
+  %fw_0_n16_1 = v_add_f32 %fw_0_o16_1, %fw_0_vs16_1
+  %fw_0_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_2
+  %fw_0_vs16_2 = v_xor_b32 %fw_0_n8_2, %fw_sg16
+  %fw_0_n16_2 = v_add_f32 %fw_0_o16_2, %fw_0_vs16_2
+  %fw_0_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_3
+  %fw_0_vs16_3 = v_xor_b32 %fw_0_n8_3, %fw_sg16
+  %fw_0_n16_3 = v_add_f32 %fw_0_o16_3, %fw_0_vs16_3
+  %ys_0_0 = v_mul_f32 %fw_0_n16_0, %c_inv
+  %ys_0_1 = v_mul_f32 %fw_0_n16_1, %c_inv
+  %ys_0_2 = v_mul_f32 %fw_0_n16_2, %c_inv
+  %ys_0_3 = v_mul_f32 %fw_0_n16_3, %c_inv
+  %pk_0_0 = v_cvt_pk_rtz_f16_f32 %ys_0_0, %ys_0_1
+  %pk_0_1 = v_cvt_pk_rtz_f16_f32 %ys_0_2, %ys_0_3
+  global_store_b32_saddr %x_ad, %pk_0_0, %xt0_base
+  global_store_b32_saddr %x_ad, %pk_0_1, %xt0_base {offset = 4}
+  %su4_1 = v_lshrrev_b32 %su_sh, %su1_u32
+  %sb_1_0 = v_and_b32_src0_inline %su4_1, 1
+  %sm_1_0 = v_lshlrev_b32_src0_inline %sb_1_0, 31
+  %vf_1_0 = v_xor_b32 %f0_r, %sm_1_0
+  %ss_1_1 = v_lshrrev_b32_src0_inline %su4_1, 1
+  %sb_1_1 = v_and_b32_src0_inline %ss_1_1, 1
+  %sm_1_1 = v_lshlrev_b32_src0_inline %sb_1_1, 31
+  %vf_1_1 = v_xor_b32 %f1_r, %sm_1_1
+  %ss_1_2 = v_lshrrev_b32_src0_inline %su4_1, 2
+  %sb_1_2 = v_and_b32_src0_inline %ss_1_2, 1
+  %sm_1_2 = v_lshlrev_b32_src0_inline %sb_1_2, 31
+  %vf_1_2 = v_xor_b32 %f2_r, %sm_1_2
+  %ss_1_3 = v_lshrrev_b32_src0_inline %su4_1, 3
+  %sb_1_3 = v_and_b32_src0_inline %ss_1_3, 1
+  %sm_1_3 = v_lshlrev_b32_src0_inline %sb_1_3, 31
+  %vf_1_3 = v_xor_b32 %f3_r, %sm_1_3
+  %fw_1_a = v_add_f32 %vf_1_0, %vf_1_1
+  %fw_1_b = v_sub_f32 %vf_1_0, %vf_1_1
+  %fw_1_c = v_add_f32 %vf_1_2, %vf_1_3
+  %fw_1_d = v_sub_f32 %vf_1_2, %vf_1_3
+  %fw_1_r0 = v_add_f32 %fw_1_a, %fw_1_c
+  %fw_1_r1 = v_add_f32 %fw_1_b, %fw_1_d
+  %fw_1_r2 = v_sub_f32 %fw_1_a, %fw_1_c
+  %fw_1_r3 = v_sub_f32 %fw_1_b, %fw_1_d
+  %fw_1_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_1_r0
+  %fw_1_vs1_0 = v_xor_b32 %fw_1_r0, %fw_sg1
+  %fw_1_n1_0 = v_add_f32 %fw_1_o1_0, %fw_1_vs1_0
+  %fw_1_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_1_r1
+  %fw_1_vs1_1 = v_xor_b32 %fw_1_r1, %fw_sg1
+  %fw_1_n1_1 = v_add_f32 %fw_1_o1_1, %fw_1_vs1_1
+  %fw_1_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_1_r2
+  %fw_1_vs1_2 = v_xor_b32 %fw_1_r2, %fw_sg1
+  %fw_1_n1_2 = v_add_f32 %fw_1_o1_2, %fw_1_vs1_2
+  %fw_1_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_1_r3
+  %fw_1_vs1_3 = v_xor_b32 %fw_1_r3, %fw_sg1
+  %fw_1_n1_3 = v_add_f32 %fw_1_o1_3, %fw_1_vs1_3
+  %fw_1_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_0
+  %fw_1_vs2_0 = v_xor_b32 %fw_1_n1_0, %fw_sg2
+  %fw_1_n2_0 = v_add_f32 %fw_1_o2_0, %fw_1_vs2_0
+  %fw_1_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_1
+  %fw_1_vs2_1 = v_xor_b32 %fw_1_n1_1, %fw_sg2
+  %fw_1_n2_1 = v_add_f32 %fw_1_o2_1, %fw_1_vs2_1
+  %fw_1_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_2
+  %fw_1_vs2_2 = v_xor_b32 %fw_1_n1_2, %fw_sg2
+  %fw_1_n2_2 = v_add_f32 %fw_1_o2_2, %fw_1_vs2_2
+  %fw_1_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_3
+  %fw_1_vs2_3 = v_xor_b32 %fw_1_n1_3, %fw_sg2
+  %fw_1_n2_3 = v_add_f32 %fw_1_o2_3, %fw_1_vs2_3
+  %fw_1_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_0
+  %fw_1_vs4_0 = v_xor_b32 %fw_1_n2_0, %fw_sg4
+  %fw_1_n4_0 = v_add_f32 %fw_1_o4_0, %fw_1_vs4_0
+  %fw_1_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_1
+  %fw_1_vs4_1 = v_xor_b32 %fw_1_n2_1, %fw_sg4
+  %fw_1_n4_1 = v_add_f32 %fw_1_o4_1, %fw_1_vs4_1
+  %fw_1_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_2
+  %fw_1_vs4_2 = v_xor_b32 %fw_1_n2_2, %fw_sg4
+  %fw_1_n4_2 = v_add_f32 %fw_1_o4_2, %fw_1_vs4_2
+  %fw_1_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_3
+  %fw_1_vs4_3 = v_xor_b32 %fw_1_n2_3, %fw_sg4
+  %fw_1_n4_3 = v_add_f32 %fw_1_o4_3, %fw_1_vs4_3
+  %fw_1_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_0
+  %fw_1_vs8_0 = v_xor_b32 %fw_1_n4_0, %fw_sg8
+  %fw_1_n8_0 = v_add_f32 %fw_1_o8_0, %fw_1_vs8_0
+  %fw_1_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_1
+  %fw_1_vs8_1 = v_xor_b32 %fw_1_n4_1, %fw_sg8
+  %fw_1_n8_1 = v_add_f32 %fw_1_o8_1, %fw_1_vs8_1
+  %fw_1_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_2
+  %fw_1_vs8_2 = v_xor_b32 %fw_1_n4_2, %fw_sg8
+  %fw_1_n8_2 = v_add_f32 %fw_1_o8_2, %fw_1_vs8_2
+  %fw_1_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_3
+  %fw_1_vs8_3 = v_xor_b32 %fw_1_n4_3, %fw_sg8
+  %fw_1_n8_3 = v_add_f32 %fw_1_o8_3, %fw_1_vs8_3
+  %fw_1_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_0
+  %fw_1_vs16_0 = v_xor_b32 %fw_1_n8_0, %fw_sg16
+  %fw_1_n16_0 = v_add_f32 %fw_1_o16_0, %fw_1_vs16_0
+  %fw_1_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_1
+  %fw_1_vs16_1 = v_xor_b32 %fw_1_n8_1, %fw_sg16
+  %fw_1_n16_1 = v_add_f32 %fw_1_o16_1, %fw_1_vs16_1
+  %fw_1_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_2
+  %fw_1_vs16_2 = v_xor_b32 %fw_1_n8_2, %fw_sg16
+  %fw_1_n16_2 = v_add_f32 %fw_1_o16_2, %fw_1_vs16_2
+  %fw_1_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_3
+  %fw_1_vs16_3 = v_xor_b32 %fw_1_n8_3, %fw_sg16
+  %fw_1_n16_3 = v_add_f32 %fw_1_o16_3, %fw_1_vs16_3
+  %ys_1_0 = v_mul_f32 %fw_1_n16_0, %c_inv
+  %ys_1_1 = v_mul_f32 %fw_1_n16_1, %c_inv
+  %ys_1_2 = v_mul_f32 %fw_1_n16_2, %c_inv
+  %ys_1_3 = v_mul_f32 %fw_1_n16_3, %c_inv
+  %pk_1_0 = v_cvt_pk_rtz_f16_f32 %ys_1_0, %ys_1_1
+  %pk_1_1 = v_cvt_pk_rtz_f16_f32 %ys_1_2, %ys_1_3
+  global_store_b32_saddr %x_ad, %pk_1_0, %xt1_base
+  global_store_b32_saddr %x_ad, %pk_1_1, %xt1_base {offset = 4}
+  %su4_2 = v_lshrrev_b32 %su_sh, %su2_u32
+  %sb_2_0 = v_and_b32_src0_inline %su4_2, 1
+  %sm_2_0 = v_lshlrev_b32_src0_inline %sb_2_0, 31
+  %vf_2_0 = v_xor_b32 %f0_r, %sm_2_0
+  %ss_2_1 = v_lshrrev_b32_src0_inline %su4_2, 1
+  %sb_2_1 = v_and_b32_src0_inline %ss_2_1, 1
+  %sm_2_1 = v_lshlrev_b32_src0_inline %sb_2_1, 31
+  %vf_2_1 = v_xor_b32 %f1_r, %sm_2_1
+  %ss_2_2 = v_lshrrev_b32_src0_inline %su4_2, 2
+  %sb_2_2 = v_and_b32_src0_inline %ss_2_2, 1
+  %sm_2_2 = v_lshlrev_b32_src0_inline %sb_2_2, 31
+  %vf_2_2 = v_xor_b32 %f2_r, %sm_2_2
+  %ss_2_3 = v_lshrrev_b32_src0_inline %su4_2, 3
+  %sb_2_3 = v_and_b32_src0_inline %ss_2_3, 1
+  %sm_2_3 = v_lshlrev_b32_src0_inline %sb_2_3, 31
+  %vf_2_3 = v_xor_b32 %f3_r, %sm_2_3
+  %fw_2_a = v_add_f32 %vf_2_0, %vf_2_1
+  %fw_2_b = v_sub_f32 %vf_2_0, %vf_2_1
+  %fw_2_c = v_add_f32 %vf_2_2, %vf_2_3
+  %fw_2_d = v_sub_f32 %vf_2_2, %vf_2_3
+  %fw_2_r0 = v_add_f32 %fw_2_a, %fw_2_c
+  %fw_2_r1 = v_add_f32 %fw_2_b, %fw_2_d
+  %fw_2_r2 = v_sub_f32 %fw_2_a, %fw_2_c
+  %fw_2_r3 = v_sub_f32 %fw_2_b, %fw_2_d
+  %fw_2_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_2_r0
+  %fw_2_vs1_0 = v_xor_b32 %fw_2_r0, %fw_sg1
+  %fw_2_n1_0 = v_add_f32 %fw_2_o1_0, %fw_2_vs1_0
+  %fw_2_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_2_r1
+  %fw_2_vs1_1 = v_xor_b32 %fw_2_r1, %fw_sg1
+  %fw_2_n1_1 = v_add_f32 %fw_2_o1_1, %fw_2_vs1_1
+  %fw_2_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_2_r2
+  %fw_2_vs1_2 = v_xor_b32 %fw_2_r2, %fw_sg1
+  %fw_2_n1_2 = v_add_f32 %fw_2_o1_2, %fw_2_vs1_2
+  %fw_2_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_2_r3
+  %fw_2_vs1_3 = v_xor_b32 %fw_2_r3, %fw_sg1
+  %fw_2_n1_3 = v_add_f32 %fw_2_o1_3, %fw_2_vs1_3
+  %fw_2_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_0
+  %fw_2_vs2_0 = v_xor_b32 %fw_2_n1_0, %fw_sg2
+  %fw_2_n2_0 = v_add_f32 %fw_2_o2_0, %fw_2_vs2_0
+  %fw_2_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_1
+  %fw_2_vs2_1 = v_xor_b32 %fw_2_n1_1, %fw_sg2
+  %fw_2_n2_1 = v_add_f32 %fw_2_o2_1, %fw_2_vs2_1
+  %fw_2_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_2
+  %fw_2_vs2_2 = v_xor_b32 %fw_2_n1_2, %fw_sg2
+  %fw_2_n2_2 = v_add_f32 %fw_2_o2_2, %fw_2_vs2_2
+  %fw_2_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_3
+  %fw_2_vs2_3 = v_xor_b32 %fw_2_n1_3, %fw_sg2
+  %fw_2_n2_3 = v_add_f32 %fw_2_o2_3, %fw_2_vs2_3
+  %fw_2_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_0
+  %fw_2_vs4_0 = v_xor_b32 %fw_2_n2_0, %fw_sg4
+  %fw_2_n4_0 = v_add_f32 %fw_2_o4_0, %fw_2_vs4_0
+  %fw_2_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_1
+  %fw_2_vs4_1 = v_xor_b32 %fw_2_n2_1, %fw_sg4
+  %fw_2_n4_1 = v_add_f32 %fw_2_o4_1, %fw_2_vs4_1
+  %fw_2_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_2
+  %fw_2_vs4_2 = v_xor_b32 %fw_2_n2_2, %fw_sg4
+  %fw_2_n4_2 = v_add_f32 %fw_2_o4_2, %fw_2_vs4_2
+  %fw_2_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_3
+  %fw_2_vs4_3 = v_xor_b32 %fw_2_n2_3, %fw_sg4
+  %fw_2_n4_3 = v_add_f32 %fw_2_o4_3, %fw_2_vs4_3
+  %fw_2_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_0
+  %fw_2_vs8_0 = v_xor_b32 %fw_2_n4_0, %fw_sg8
+  %fw_2_n8_0 = v_add_f32 %fw_2_o8_0, %fw_2_vs8_0
+  %fw_2_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_1
+  %fw_2_vs8_1 = v_xor_b32 %fw_2_n4_1, %fw_sg8
+  %fw_2_n8_1 = v_add_f32 %fw_2_o8_1, %fw_2_vs8_1
+  %fw_2_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_2
+  %fw_2_vs8_2 = v_xor_b32 %fw_2_n4_2, %fw_sg8
+  %fw_2_n8_2 = v_add_f32 %fw_2_o8_2, %fw_2_vs8_2
+  %fw_2_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_3
+  %fw_2_vs8_3 = v_xor_b32 %fw_2_n4_3, %fw_sg8
+  %fw_2_n8_3 = v_add_f32 %fw_2_o8_3, %fw_2_vs8_3
+  %fw_2_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_0
+  %fw_2_vs16_0 = v_xor_b32 %fw_2_n8_0, %fw_sg16
+  %fw_2_n16_0 = v_add_f32 %fw_2_o16_0, %fw_2_vs16_0
+  %fw_2_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_1
+  %fw_2_vs16_1 = v_xor_b32 %fw_2_n8_1, %fw_sg16
+  %fw_2_n16_1 = v_add_f32 %fw_2_o16_1, %fw_2_vs16_1
+  %fw_2_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_2
+  %fw_2_vs16_2 = v_xor_b32 %fw_2_n8_2, %fw_sg16
+  %fw_2_n16_2 = v_add_f32 %fw_2_o16_2, %fw_2_vs16_2
+  %fw_2_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_3
+  %fw_2_vs16_3 = v_xor_b32 %fw_2_n8_3, %fw_sg16
+  %fw_2_n16_3 = v_add_f32 %fw_2_o16_3, %fw_2_vs16_3
+  %ys_2_0 = v_mul_f32 %fw_2_n16_0, %c_inv
+  %ys_2_1 = v_mul_f32 %fw_2_n16_1, %c_inv
+  %ys_2_2 = v_mul_f32 %fw_2_n16_2, %c_inv
+  %ys_2_3 = v_mul_f32 %fw_2_n16_3, %c_inv
+  %pk_2_0 = v_cvt_pk_rtz_f16_f32 %ys_2_0, %ys_2_1
+  %pk_2_1 = v_cvt_pk_rtz_f16_f32 %ys_2_2, %ys_2_3
+  global_store_b32_saddr %x_ad, %pk_2_0, %xt2_base
+  global_store_b32_saddr %x_ad, %pk_2_1, %xt2_base {offset = 4}
+  return
+}
+
+kernel.def export("htr_fwht128_su3_bf16_to_f16") @htr_fwht128_su3_bf16_to_f16(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %w32 = index.constant 32 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%w32, %one, %one) : index
+} launch(%x: buffer, %su0: buffer, %su1: buffer, %su2: buffer, %xt0: buffer, %xt1: buffer, %xt2: buffer, %N: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_fwht128_su3_bf16_to_f16(%tv, %bx32, %by32, %x, %su0, %su1, %su2, %xt0, %xt1, %xt2, %N)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32)
+  kernel.return
+}
+
+
+// E19.2 Fused 4-way su + FWHT-128 BF16 -> FP16 | Grid: (N/128, T, 1), Block: (32, 1, 1)
+low.func.def target<amdgpu.rdna3_5.core>(@htr_gfx1151) @w_htr_fwht128_su4_bf16_to_f16(
+    %lane: reg<amdgpu.vgpr>,
+    %blk: reg<amdgpu.sgpr>,
+    %tok: reg<amdgpu.sgpr>,
+    %x_base: reg<amdgpu.sgpr x2>,
+    %su0_base: reg<amdgpu.sgpr x2>,
+    %su1_base: reg<amdgpu.sgpr x2>,
+    %su2_base: reg<amdgpu.sgpr x2>,
+    %su3_base: reg<amdgpu.sgpr x2>,
+    %xt0_base: reg<amdgpu.sgpr x2>,
+    %xt1_base: reg<amdgpu.sgpr x2>,
+    %xt2_base: reg<amdgpu.sgpr x2>,
+    %xt3_base: reg<amdgpu.sgpr x2>,
+    %N_dim: reg<amdgpu.sgpr>) asm {
+  %s_1 = s_mov_b32 1
+  %s_4 = s_mov_b32 4
+  %s_8 = s_mov_b32 8
+  %row_b = s_lshl_b32 %N_dim, %s_1
+  %tok_b = s_mul_i32 %tok, %row_b
+  %blk_b = s_lshl_b32 %blk, %s_8
+  %base_s = s_add_u32 %tok_b, %blk_b
+  %base_v = v_mov_b32_copy %base_s
+  %l_x8 = v_lshlrev_b32_src0_inline %lane, 3
+  %x_ad = v_add_u32 %base_v, %l_x8
+  %x_lo = global_load_b32_saddr %x_ad, %x_base
+  %x_hi = global_load_b32_saddr %x_ad, %x_base {offset = 4}
+  %su_blk_s = s_lshl_b32 %blk, %s_4
+  %su_blk_v = v_mov_b32_copy %su_blk_s
+  %l_w = v_lshrrev_b32_src0_inline %lane, 3
+  %l_wx4 = v_lshlrev_b32_src0_inline %l_w, 2
+  %su_ad = v_add_u32 %su_blk_v, %l_wx4
+  %su0_u32 = global_load_b32_saddr %su_ad, %su0_base
+  %su1_u32 = global_load_b32_saddr %su_ad, %su1_base
+  %su2_u32 = global_load_b32_saddr %su_ad, %su2_base
+  %su3_u32 = global_load_b32_saddr %su_ad, %su3_base
+  %l_n = v_and_b32_src0_inline %lane, 7
+  %su_sh = v_lshlrev_b32_src0_inline %l_n, 2
+  %c_hi16 = v_mov_b32 4294901760
+  %c_inv = v_mov_b32 1035273459
+  %f0_r = v_lshlrev_b32_src0_inline %x_lo, 16
+  %f1_r = v_and_b32 %x_lo, %c_hi16
+  %f2_r = v_lshlrev_b32_src0_inline %x_hi, 16
+  %f3_r = v_and_b32 %x_hi, %c_hi16
+  %fw_cm1 = v_mov_b32 1
+  %fw_xl1 = v_xor_b32 %lane, %fw_cm1
+  %fw_xa1 = v_lshlrev_b32_src0_inline %fw_xl1, 2
+  %fw_up1 = v_and_b32_src0_inline %lane, 1
+  %fw_sg1 = v_lshlrev_b32_src0_inline %fw_up1, 31
+  %fw_cm2 = v_mov_b32 2
+  %fw_xl2 = v_xor_b32 %lane, %fw_cm2
+  %fw_xa2 = v_lshlrev_b32_src0_inline %fw_xl2, 2
+  %fw_us2 = v_lshrrev_b32_src0_inline %lane, 1
+  %fw_up2 = v_and_b32_src0_inline %fw_us2, 1
+  %fw_sg2 = v_lshlrev_b32_src0_inline %fw_up2, 31
+  %fw_cm4 = v_mov_b32 4
+  %fw_xl4 = v_xor_b32 %lane, %fw_cm4
+  %fw_xa4 = v_lshlrev_b32_src0_inline %fw_xl4, 2
+  %fw_us4 = v_lshrrev_b32_src0_inline %lane, 2
+  %fw_up4 = v_and_b32_src0_inline %fw_us4, 1
+  %fw_sg4 = v_lshlrev_b32_src0_inline %fw_up4, 31
+  %fw_cm8 = v_mov_b32 8
+  %fw_xl8 = v_xor_b32 %lane, %fw_cm8
+  %fw_xa8 = v_lshlrev_b32_src0_inline %fw_xl8, 2
+  %fw_us8 = v_lshrrev_b32_src0_inline %lane, 3
+  %fw_up8 = v_and_b32_src0_inline %fw_us8, 1
+  %fw_sg8 = v_lshlrev_b32_src0_inline %fw_up8, 31
+  %fw_cm16 = v_mov_b32 16
+  %fw_xl16 = v_xor_b32 %lane, %fw_cm16
+  %fw_xa16 = v_lshlrev_b32_src0_inline %fw_xl16, 2
+  %fw_us16 = v_lshrrev_b32_src0_inline %lane, 4
+  %fw_up16 = v_and_b32_src0_inline %fw_us16, 1
+  %fw_sg16 = v_lshlrev_b32_src0_inline %fw_up16, 31
+  %su4_0 = v_lshrrev_b32 %su_sh, %su0_u32
+  %sb_0_0 = v_and_b32_src0_inline %su4_0, 1
+  %sm_0_0 = v_lshlrev_b32_src0_inline %sb_0_0, 31
+  %vf_0_0 = v_xor_b32 %f0_r, %sm_0_0
+  %ss_0_1 = v_lshrrev_b32_src0_inline %su4_0, 1
+  %sb_0_1 = v_and_b32_src0_inline %ss_0_1, 1
+  %sm_0_1 = v_lshlrev_b32_src0_inline %sb_0_1, 31
+  %vf_0_1 = v_xor_b32 %f1_r, %sm_0_1
+  %ss_0_2 = v_lshrrev_b32_src0_inline %su4_0, 2
+  %sb_0_2 = v_and_b32_src0_inline %ss_0_2, 1
+  %sm_0_2 = v_lshlrev_b32_src0_inline %sb_0_2, 31
+  %vf_0_2 = v_xor_b32 %f2_r, %sm_0_2
+  %ss_0_3 = v_lshrrev_b32_src0_inline %su4_0, 3
+  %sb_0_3 = v_and_b32_src0_inline %ss_0_3, 1
+  %sm_0_3 = v_lshlrev_b32_src0_inline %sb_0_3, 31
+  %vf_0_3 = v_xor_b32 %f3_r, %sm_0_3
+  %fw_0_a = v_add_f32 %vf_0_0, %vf_0_1
+  %fw_0_b = v_sub_f32 %vf_0_0, %vf_0_1
+  %fw_0_c = v_add_f32 %vf_0_2, %vf_0_3
+  %fw_0_d = v_sub_f32 %vf_0_2, %vf_0_3
+  %fw_0_r0 = v_add_f32 %fw_0_a, %fw_0_c
+  %fw_0_r1 = v_add_f32 %fw_0_b, %fw_0_d
+  %fw_0_r2 = v_sub_f32 %fw_0_a, %fw_0_c
+  %fw_0_r3 = v_sub_f32 %fw_0_b, %fw_0_d
+  %fw_0_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_0_r0
+  %fw_0_vs1_0 = v_xor_b32 %fw_0_r0, %fw_sg1
+  %fw_0_n1_0 = v_add_f32 %fw_0_o1_0, %fw_0_vs1_0
+  %fw_0_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_0_r1
+  %fw_0_vs1_1 = v_xor_b32 %fw_0_r1, %fw_sg1
+  %fw_0_n1_1 = v_add_f32 %fw_0_o1_1, %fw_0_vs1_1
+  %fw_0_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_0_r2
+  %fw_0_vs1_2 = v_xor_b32 %fw_0_r2, %fw_sg1
+  %fw_0_n1_2 = v_add_f32 %fw_0_o1_2, %fw_0_vs1_2
+  %fw_0_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_0_r3
+  %fw_0_vs1_3 = v_xor_b32 %fw_0_r3, %fw_sg1
+  %fw_0_n1_3 = v_add_f32 %fw_0_o1_3, %fw_0_vs1_3
+  %fw_0_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_0
+  %fw_0_vs2_0 = v_xor_b32 %fw_0_n1_0, %fw_sg2
+  %fw_0_n2_0 = v_add_f32 %fw_0_o2_0, %fw_0_vs2_0
+  %fw_0_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_1
+  %fw_0_vs2_1 = v_xor_b32 %fw_0_n1_1, %fw_sg2
+  %fw_0_n2_1 = v_add_f32 %fw_0_o2_1, %fw_0_vs2_1
+  %fw_0_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_2
+  %fw_0_vs2_2 = v_xor_b32 %fw_0_n1_2, %fw_sg2
+  %fw_0_n2_2 = v_add_f32 %fw_0_o2_2, %fw_0_vs2_2
+  %fw_0_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_0_n1_3
+  %fw_0_vs2_3 = v_xor_b32 %fw_0_n1_3, %fw_sg2
+  %fw_0_n2_3 = v_add_f32 %fw_0_o2_3, %fw_0_vs2_3
+  %fw_0_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_0
+  %fw_0_vs4_0 = v_xor_b32 %fw_0_n2_0, %fw_sg4
+  %fw_0_n4_0 = v_add_f32 %fw_0_o4_0, %fw_0_vs4_0
+  %fw_0_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_1
+  %fw_0_vs4_1 = v_xor_b32 %fw_0_n2_1, %fw_sg4
+  %fw_0_n4_1 = v_add_f32 %fw_0_o4_1, %fw_0_vs4_1
+  %fw_0_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_2
+  %fw_0_vs4_2 = v_xor_b32 %fw_0_n2_2, %fw_sg4
+  %fw_0_n4_2 = v_add_f32 %fw_0_o4_2, %fw_0_vs4_2
+  %fw_0_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_0_n2_3
+  %fw_0_vs4_3 = v_xor_b32 %fw_0_n2_3, %fw_sg4
+  %fw_0_n4_3 = v_add_f32 %fw_0_o4_3, %fw_0_vs4_3
+  %fw_0_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_0
+  %fw_0_vs8_0 = v_xor_b32 %fw_0_n4_0, %fw_sg8
+  %fw_0_n8_0 = v_add_f32 %fw_0_o8_0, %fw_0_vs8_0
+  %fw_0_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_1
+  %fw_0_vs8_1 = v_xor_b32 %fw_0_n4_1, %fw_sg8
+  %fw_0_n8_1 = v_add_f32 %fw_0_o8_1, %fw_0_vs8_1
+  %fw_0_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_2
+  %fw_0_vs8_2 = v_xor_b32 %fw_0_n4_2, %fw_sg8
+  %fw_0_n8_2 = v_add_f32 %fw_0_o8_2, %fw_0_vs8_2
+  %fw_0_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_0_n4_3
+  %fw_0_vs8_3 = v_xor_b32 %fw_0_n4_3, %fw_sg8
+  %fw_0_n8_3 = v_add_f32 %fw_0_o8_3, %fw_0_vs8_3
+  %fw_0_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_0
+  %fw_0_vs16_0 = v_xor_b32 %fw_0_n8_0, %fw_sg16
+  %fw_0_n16_0 = v_add_f32 %fw_0_o16_0, %fw_0_vs16_0
+  %fw_0_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_1
+  %fw_0_vs16_1 = v_xor_b32 %fw_0_n8_1, %fw_sg16
+  %fw_0_n16_1 = v_add_f32 %fw_0_o16_1, %fw_0_vs16_1
+  %fw_0_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_2
+  %fw_0_vs16_2 = v_xor_b32 %fw_0_n8_2, %fw_sg16
+  %fw_0_n16_2 = v_add_f32 %fw_0_o16_2, %fw_0_vs16_2
+  %fw_0_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_0_n8_3
+  %fw_0_vs16_3 = v_xor_b32 %fw_0_n8_3, %fw_sg16
+  %fw_0_n16_3 = v_add_f32 %fw_0_o16_3, %fw_0_vs16_3
+  %ys_0_0 = v_mul_f32 %fw_0_n16_0, %c_inv
+  %ys_0_1 = v_mul_f32 %fw_0_n16_1, %c_inv
+  %ys_0_2 = v_mul_f32 %fw_0_n16_2, %c_inv
+  %ys_0_3 = v_mul_f32 %fw_0_n16_3, %c_inv
+  %pk_0_0 = v_cvt_pk_rtz_f16_f32 %ys_0_0, %ys_0_1
+  %pk_0_1 = v_cvt_pk_rtz_f16_f32 %ys_0_2, %ys_0_3
+  global_store_b32_saddr %x_ad, %pk_0_0, %xt0_base
+  global_store_b32_saddr %x_ad, %pk_0_1, %xt0_base {offset = 4}
+  %su4_1 = v_lshrrev_b32 %su_sh, %su1_u32
+  %sb_1_0 = v_and_b32_src0_inline %su4_1, 1
+  %sm_1_0 = v_lshlrev_b32_src0_inline %sb_1_0, 31
+  %vf_1_0 = v_xor_b32 %f0_r, %sm_1_0
+  %ss_1_1 = v_lshrrev_b32_src0_inline %su4_1, 1
+  %sb_1_1 = v_and_b32_src0_inline %ss_1_1, 1
+  %sm_1_1 = v_lshlrev_b32_src0_inline %sb_1_1, 31
+  %vf_1_1 = v_xor_b32 %f1_r, %sm_1_1
+  %ss_1_2 = v_lshrrev_b32_src0_inline %su4_1, 2
+  %sb_1_2 = v_and_b32_src0_inline %ss_1_2, 1
+  %sm_1_2 = v_lshlrev_b32_src0_inline %sb_1_2, 31
+  %vf_1_2 = v_xor_b32 %f2_r, %sm_1_2
+  %ss_1_3 = v_lshrrev_b32_src0_inline %su4_1, 3
+  %sb_1_3 = v_and_b32_src0_inline %ss_1_3, 1
+  %sm_1_3 = v_lshlrev_b32_src0_inline %sb_1_3, 31
+  %vf_1_3 = v_xor_b32 %f3_r, %sm_1_3
+  %fw_1_a = v_add_f32 %vf_1_0, %vf_1_1
+  %fw_1_b = v_sub_f32 %vf_1_0, %vf_1_1
+  %fw_1_c = v_add_f32 %vf_1_2, %vf_1_3
+  %fw_1_d = v_sub_f32 %vf_1_2, %vf_1_3
+  %fw_1_r0 = v_add_f32 %fw_1_a, %fw_1_c
+  %fw_1_r1 = v_add_f32 %fw_1_b, %fw_1_d
+  %fw_1_r2 = v_sub_f32 %fw_1_a, %fw_1_c
+  %fw_1_r3 = v_sub_f32 %fw_1_b, %fw_1_d
+  %fw_1_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_1_r0
+  %fw_1_vs1_0 = v_xor_b32 %fw_1_r0, %fw_sg1
+  %fw_1_n1_0 = v_add_f32 %fw_1_o1_0, %fw_1_vs1_0
+  %fw_1_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_1_r1
+  %fw_1_vs1_1 = v_xor_b32 %fw_1_r1, %fw_sg1
+  %fw_1_n1_1 = v_add_f32 %fw_1_o1_1, %fw_1_vs1_1
+  %fw_1_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_1_r2
+  %fw_1_vs1_2 = v_xor_b32 %fw_1_r2, %fw_sg1
+  %fw_1_n1_2 = v_add_f32 %fw_1_o1_2, %fw_1_vs1_2
+  %fw_1_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_1_r3
+  %fw_1_vs1_3 = v_xor_b32 %fw_1_r3, %fw_sg1
+  %fw_1_n1_3 = v_add_f32 %fw_1_o1_3, %fw_1_vs1_3
+  %fw_1_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_0
+  %fw_1_vs2_0 = v_xor_b32 %fw_1_n1_0, %fw_sg2
+  %fw_1_n2_0 = v_add_f32 %fw_1_o2_0, %fw_1_vs2_0
+  %fw_1_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_1
+  %fw_1_vs2_1 = v_xor_b32 %fw_1_n1_1, %fw_sg2
+  %fw_1_n2_1 = v_add_f32 %fw_1_o2_1, %fw_1_vs2_1
+  %fw_1_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_2
+  %fw_1_vs2_2 = v_xor_b32 %fw_1_n1_2, %fw_sg2
+  %fw_1_n2_2 = v_add_f32 %fw_1_o2_2, %fw_1_vs2_2
+  %fw_1_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_1_n1_3
+  %fw_1_vs2_3 = v_xor_b32 %fw_1_n1_3, %fw_sg2
+  %fw_1_n2_3 = v_add_f32 %fw_1_o2_3, %fw_1_vs2_3
+  %fw_1_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_0
+  %fw_1_vs4_0 = v_xor_b32 %fw_1_n2_0, %fw_sg4
+  %fw_1_n4_0 = v_add_f32 %fw_1_o4_0, %fw_1_vs4_0
+  %fw_1_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_1
+  %fw_1_vs4_1 = v_xor_b32 %fw_1_n2_1, %fw_sg4
+  %fw_1_n4_1 = v_add_f32 %fw_1_o4_1, %fw_1_vs4_1
+  %fw_1_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_2
+  %fw_1_vs4_2 = v_xor_b32 %fw_1_n2_2, %fw_sg4
+  %fw_1_n4_2 = v_add_f32 %fw_1_o4_2, %fw_1_vs4_2
+  %fw_1_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_1_n2_3
+  %fw_1_vs4_3 = v_xor_b32 %fw_1_n2_3, %fw_sg4
+  %fw_1_n4_3 = v_add_f32 %fw_1_o4_3, %fw_1_vs4_3
+  %fw_1_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_0
+  %fw_1_vs8_0 = v_xor_b32 %fw_1_n4_0, %fw_sg8
+  %fw_1_n8_0 = v_add_f32 %fw_1_o8_0, %fw_1_vs8_0
+  %fw_1_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_1
+  %fw_1_vs8_1 = v_xor_b32 %fw_1_n4_1, %fw_sg8
+  %fw_1_n8_1 = v_add_f32 %fw_1_o8_1, %fw_1_vs8_1
+  %fw_1_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_2
+  %fw_1_vs8_2 = v_xor_b32 %fw_1_n4_2, %fw_sg8
+  %fw_1_n8_2 = v_add_f32 %fw_1_o8_2, %fw_1_vs8_2
+  %fw_1_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_1_n4_3
+  %fw_1_vs8_3 = v_xor_b32 %fw_1_n4_3, %fw_sg8
+  %fw_1_n8_3 = v_add_f32 %fw_1_o8_3, %fw_1_vs8_3
+  %fw_1_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_0
+  %fw_1_vs16_0 = v_xor_b32 %fw_1_n8_0, %fw_sg16
+  %fw_1_n16_0 = v_add_f32 %fw_1_o16_0, %fw_1_vs16_0
+  %fw_1_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_1
+  %fw_1_vs16_1 = v_xor_b32 %fw_1_n8_1, %fw_sg16
+  %fw_1_n16_1 = v_add_f32 %fw_1_o16_1, %fw_1_vs16_1
+  %fw_1_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_2
+  %fw_1_vs16_2 = v_xor_b32 %fw_1_n8_2, %fw_sg16
+  %fw_1_n16_2 = v_add_f32 %fw_1_o16_2, %fw_1_vs16_2
+  %fw_1_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_1_n8_3
+  %fw_1_vs16_3 = v_xor_b32 %fw_1_n8_3, %fw_sg16
+  %fw_1_n16_3 = v_add_f32 %fw_1_o16_3, %fw_1_vs16_3
+  %ys_1_0 = v_mul_f32 %fw_1_n16_0, %c_inv
+  %ys_1_1 = v_mul_f32 %fw_1_n16_1, %c_inv
+  %ys_1_2 = v_mul_f32 %fw_1_n16_2, %c_inv
+  %ys_1_3 = v_mul_f32 %fw_1_n16_3, %c_inv
+  %pk_1_0 = v_cvt_pk_rtz_f16_f32 %ys_1_0, %ys_1_1
+  %pk_1_1 = v_cvt_pk_rtz_f16_f32 %ys_1_2, %ys_1_3
+  global_store_b32_saddr %x_ad, %pk_1_0, %xt1_base
+  global_store_b32_saddr %x_ad, %pk_1_1, %xt1_base {offset = 4}
+  %su4_2 = v_lshrrev_b32 %su_sh, %su2_u32
+  %sb_2_0 = v_and_b32_src0_inline %su4_2, 1
+  %sm_2_0 = v_lshlrev_b32_src0_inline %sb_2_0, 31
+  %vf_2_0 = v_xor_b32 %f0_r, %sm_2_0
+  %ss_2_1 = v_lshrrev_b32_src0_inline %su4_2, 1
+  %sb_2_1 = v_and_b32_src0_inline %ss_2_1, 1
+  %sm_2_1 = v_lshlrev_b32_src0_inline %sb_2_1, 31
+  %vf_2_1 = v_xor_b32 %f1_r, %sm_2_1
+  %ss_2_2 = v_lshrrev_b32_src0_inline %su4_2, 2
+  %sb_2_2 = v_and_b32_src0_inline %ss_2_2, 1
+  %sm_2_2 = v_lshlrev_b32_src0_inline %sb_2_2, 31
+  %vf_2_2 = v_xor_b32 %f2_r, %sm_2_2
+  %ss_2_3 = v_lshrrev_b32_src0_inline %su4_2, 3
+  %sb_2_3 = v_and_b32_src0_inline %ss_2_3, 1
+  %sm_2_3 = v_lshlrev_b32_src0_inline %sb_2_3, 31
+  %vf_2_3 = v_xor_b32 %f3_r, %sm_2_3
+  %fw_2_a = v_add_f32 %vf_2_0, %vf_2_1
+  %fw_2_b = v_sub_f32 %vf_2_0, %vf_2_1
+  %fw_2_c = v_add_f32 %vf_2_2, %vf_2_3
+  %fw_2_d = v_sub_f32 %vf_2_2, %vf_2_3
+  %fw_2_r0 = v_add_f32 %fw_2_a, %fw_2_c
+  %fw_2_r1 = v_add_f32 %fw_2_b, %fw_2_d
+  %fw_2_r2 = v_sub_f32 %fw_2_a, %fw_2_c
+  %fw_2_r3 = v_sub_f32 %fw_2_b, %fw_2_d
+  %fw_2_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_2_r0
+  %fw_2_vs1_0 = v_xor_b32 %fw_2_r0, %fw_sg1
+  %fw_2_n1_0 = v_add_f32 %fw_2_o1_0, %fw_2_vs1_0
+  %fw_2_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_2_r1
+  %fw_2_vs1_1 = v_xor_b32 %fw_2_r1, %fw_sg1
+  %fw_2_n1_1 = v_add_f32 %fw_2_o1_1, %fw_2_vs1_1
+  %fw_2_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_2_r2
+  %fw_2_vs1_2 = v_xor_b32 %fw_2_r2, %fw_sg1
+  %fw_2_n1_2 = v_add_f32 %fw_2_o1_2, %fw_2_vs1_2
+  %fw_2_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_2_r3
+  %fw_2_vs1_3 = v_xor_b32 %fw_2_r3, %fw_sg1
+  %fw_2_n1_3 = v_add_f32 %fw_2_o1_3, %fw_2_vs1_3
+  %fw_2_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_0
+  %fw_2_vs2_0 = v_xor_b32 %fw_2_n1_0, %fw_sg2
+  %fw_2_n2_0 = v_add_f32 %fw_2_o2_0, %fw_2_vs2_0
+  %fw_2_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_1
+  %fw_2_vs2_1 = v_xor_b32 %fw_2_n1_1, %fw_sg2
+  %fw_2_n2_1 = v_add_f32 %fw_2_o2_1, %fw_2_vs2_1
+  %fw_2_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_2
+  %fw_2_vs2_2 = v_xor_b32 %fw_2_n1_2, %fw_sg2
+  %fw_2_n2_2 = v_add_f32 %fw_2_o2_2, %fw_2_vs2_2
+  %fw_2_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_2_n1_3
+  %fw_2_vs2_3 = v_xor_b32 %fw_2_n1_3, %fw_sg2
+  %fw_2_n2_3 = v_add_f32 %fw_2_o2_3, %fw_2_vs2_3
+  %fw_2_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_0
+  %fw_2_vs4_0 = v_xor_b32 %fw_2_n2_0, %fw_sg4
+  %fw_2_n4_0 = v_add_f32 %fw_2_o4_0, %fw_2_vs4_0
+  %fw_2_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_1
+  %fw_2_vs4_1 = v_xor_b32 %fw_2_n2_1, %fw_sg4
+  %fw_2_n4_1 = v_add_f32 %fw_2_o4_1, %fw_2_vs4_1
+  %fw_2_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_2
+  %fw_2_vs4_2 = v_xor_b32 %fw_2_n2_2, %fw_sg4
+  %fw_2_n4_2 = v_add_f32 %fw_2_o4_2, %fw_2_vs4_2
+  %fw_2_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_2_n2_3
+  %fw_2_vs4_3 = v_xor_b32 %fw_2_n2_3, %fw_sg4
+  %fw_2_n4_3 = v_add_f32 %fw_2_o4_3, %fw_2_vs4_3
+  %fw_2_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_0
+  %fw_2_vs8_0 = v_xor_b32 %fw_2_n4_0, %fw_sg8
+  %fw_2_n8_0 = v_add_f32 %fw_2_o8_0, %fw_2_vs8_0
+  %fw_2_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_1
+  %fw_2_vs8_1 = v_xor_b32 %fw_2_n4_1, %fw_sg8
+  %fw_2_n8_1 = v_add_f32 %fw_2_o8_1, %fw_2_vs8_1
+  %fw_2_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_2
+  %fw_2_vs8_2 = v_xor_b32 %fw_2_n4_2, %fw_sg8
+  %fw_2_n8_2 = v_add_f32 %fw_2_o8_2, %fw_2_vs8_2
+  %fw_2_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_2_n4_3
+  %fw_2_vs8_3 = v_xor_b32 %fw_2_n4_3, %fw_sg8
+  %fw_2_n8_3 = v_add_f32 %fw_2_o8_3, %fw_2_vs8_3
+  %fw_2_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_0
+  %fw_2_vs16_0 = v_xor_b32 %fw_2_n8_0, %fw_sg16
+  %fw_2_n16_0 = v_add_f32 %fw_2_o16_0, %fw_2_vs16_0
+  %fw_2_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_1
+  %fw_2_vs16_1 = v_xor_b32 %fw_2_n8_1, %fw_sg16
+  %fw_2_n16_1 = v_add_f32 %fw_2_o16_1, %fw_2_vs16_1
+  %fw_2_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_2
+  %fw_2_vs16_2 = v_xor_b32 %fw_2_n8_2, %fw_sg16
+  %fw_2_n16_2 = v_add_f32 %fw_2_o16_2, %fw_2_vs16_2
+  %fw_2_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_2_n8_3
+  %fw_2_vs16_3 = v_xor_b32 %fw_2_n8_3, %fw_sg16
+  %fw_2_n16_3 = v_add_f32 %fw_2_o16_3, %fw_2_vs16_3
+  %ys_2_0 = v_mul_f32 %fw_2_n16_0, %c_inv
+  %ys_2_1 = v_mul_f32 %fw_2_n16_1, %c_inv
+  %ys_2_2 = v_mul_f32 %fw_2_n16_2, %c_inv
+  %ys_2_3 = v_mul_f32 %fw_2_n16_3, %c_inv
+  %pk_2_0 = v_cvt_pk_rtz_f16_f32 %ys_2_0, %ys_2_1
+  %pk_2_1 = v_cvt_pk_rtz_f16_f32 %ys_2_2, %ys_2_3
+  global_store_b32_saddr %x_ad, %pk_2_0, %xt2_base
+  global_store_b32_saddr %x_ad, %pk_2_1, %xt2_base {offset = 4}
+  %su4_3 = v_lshrrev_b32 %su_sh, %su3_u32
+  %sb_3_0 = v_and_b32_src0_inline %su4_3, 1
+  %sm_3_0 = v_lshlrev_b32_src0_inline %sb_3_0, 31
+  %vf_3_0 = v_xor_b32 %f0_r, %sm_3_0
+  %ss_3_1 = v_lshrrev_b32_src0_inline %su4_3, 1
+  %sb_3_1 = v_and_b32_src0_inline %ss_3_1, 1
+  %sm_3_1 = v_lshlrev_b32_src0_inline %sb_3_1, 31
+  %vf_3_1 = v_xor_b32 %f1_r, %sm_3_1
+  %ss_3_2 = v_lshrrev_b32_src0_inline %su4_3, 2
+  %sb_3_2 = v_and_b32_src0_inline %ss_3_2, 1
+  %sm_3_2 = v_lshlrev_b32_src0_inline %sb_3_2, 31
+  %vf_3_2 = v_xor_b32 %f2_r, %sm_3_2
+  %ss_3_3 = v_lshrrev_b32_src0_inline %su4_3, 3
+  %sb_3_3 = v_and_b32_src0_inline %ss_3_3, 1
+  %sm_3_3 = v_lshlrev_b32_src0_inline %sb_3_3, 31
+  %vf_3_3 = v_xor_b32 %f3_r, %sm_3_3
+  %fw_3_a = v_add_f32 %vf_3_0, %vf_3_1
+  %fw_3_b = v_sub_f32 %vf_3_0, %vf_3_1
+  %fw_3_c = v_add_f32 %vf_3_2, %vf_3_3
+  %fw_3_d = v_sub_f32 %vf_3_2, %vf_3_3
+  %fw_3_r0 = v_add_f32 %fw_3_a, %fw_3_c
+  %fw_3_r1 = v_add_f32 %fw_3_b, %fw_3_d
+  %fw_3_r2 = v_sub_f32 %fw_3_a, %fw_3_c
+  %fw_3_r3 = v_sub_f32 %fw_3_b, %fw_3_d
+  %fw_3_o1_0 = ds_bpermute_b32 %fw_xa1, %fw_3_r0
+  %fw_3_vs1_0 = v_xor_b32 %fw_3_r0, %fw_sg1
+  %fw_3_n1_0 = v_add_f32 %fw_3_o1_0, %fw_3_vs1_0
+  %fw_3_o1_1 = ds_bpermute_b32 %fw_xa1, %fw_3_r1
+  %fw_3_vs1_1 = v_xor_b32 %fw_3_r1, %fw_sg1
+  %fw_3_n1_1 = v_add_f32 %fw_3_o1_1, %fw_3_vs1_1
+  %fw_3_o1_2 = ds_bpermute_b32 %fw_xa1, %fw_3_r2
+  %fw_3_vs1_2 = v_xor_b32 %fw_3_r2, %fw_sg1
+  %fw_3_n1_2 = v_add_f32 %fw_3_o1_2, %fw_3_vs1_2
+  %fw_3_o1_3 = ds_bpermute_b32 %fw_xa1, %fw_3_r3
+  %fw_3_vs1_3 = v_xor_b32 %fw_3_r3, %fw_sg1
+  %fw_3_n1_3 = v_add_f32 %fw_3_o1_3, %fw_3_vs1_3
+  %fw_3_o2_0 = ds_bpermute_b32 %fw_xa2, %fw_3_n1_0
+  %fw_3_vs2_0 = v_xor_b32 %fw_3_n1_0, %fw_sg2
+  %fw_3_n2_0 = v_add_f32 %fw_3_o2_0, %fw_3_vs2_0
+  %fw_3_o2_1 = ds_bpermute_b32 %fw_xa2, %fw_3_n1_1
+  %fw_3_vs2_1 = v_xor_b32 %fw_3_n1_1, %fw_sg2
+  %fw_3_n2_1 = v_add_f32 %fw_3_o2_1, %fw_3_vs2_1
+  %fw_3_o2_2 = ds_bpermute_b32 %fw_xa2, %fw_3_n1_2
+  %fw_3_vs2_2 = v_xor_b32 %fw_3_n1_2, %fw_sg2
+  %fw_3_n2_2 = v_add_f32 %fw_3_o2_2, %fw_3_vs2_2
+  %fw_3_o2_3 = ds_bpermute_b32 %fw_xa2, %fw_3_n1_3
+  %fw_3_vs2_3 = v_xor_b32 %fw_3_n1_3, %fw_sg2
+  %fw_3_n2_3 = v_add_f32 %fw_3_o2_3, %fw_3_vs2_3
+  %fw_3_o4_0 = ds_bpermute_b32 %fw_xa4, %fw_3_n2_0
+  %fw_3_vs4_0 = v_xor_b32 %fw_3_n2_0, %fw_sg4
+  %fw_3_n4_0 = v_add_f32 %fw_3_o4_0, %fw_3_vs4_0
+  %fw_3_o4_1 = ds_bpermute_b32 %fw_xa4, %fw_3_n2_1
+  %fw_3_vs4_1 = v_xor_b32 %fw_3_n2_1, %fw_sg4
+  %fw_3_n4_1 = v_add_f32 %fw_3_o4_1, %fw_3_vs4_1
+  %fw_3_o4_2 = ds_bpermute_b32 %fw_xa4, %fw_3_n2_2
+  %fw_3_vs4_2 = v_xor_b32 %fw_3_n2_2, %fw_sg4
+  %fw_3_n4_2 = v_add_f32 %fw_3_o4_2, %fw_3_vs4_2
+  %fw_3_o4_3 = ds_bpermute_b32 %fw_xa4, %fw_3_n2_3
+  %fw_3_vs4_3 = v_xor_b32 %fw_3_n2_3, %fw_sg4
+  %fw_3_n4_3 = v_add_f32 %fw_3_o4_3, %fw_3_vs4_3
+  %fw_3_o8_0 = ds_bpermute_b32 %fw_xa8, %fw_3_n4_0
+  %fw_3_vs8_0 = v_xor_b32 %fw_3_n4_0, %fw_sg8
+  %fw_3_n8_0 = v_add_f32 %fw_3_o8_0, %fw_3_vs8_0
+  %fw_3_o8_1 = ds_bpermute_b32 %fw_xa8, %fw_3_n4_1
+  %fw_3_vs8_1 = v_xor_b32 %fw_3_n4_1, %fw_sg8
+  %fw_3_n8_1 = v_add_f32 %fw_3_o8_1, %fw_3_vs8_1
+  %fw_3_o8_2 = ds_bpermute_b32 %fw_xa8, %fw_3_n4_2
+  %fw_3_vs8_2 = v_xor_b32 %fw_3_n4_2, %fw_sg8
+  %fw_3_n8_2 = v_add_f32 %fw_3_o8_2, %fw_3_vs8_2
+  %fw_3_o8_3 = ds_bpermute_b32 %fw_xa8, %fw_3_n4_3
+  %fw_3_vs8_3 = v_xor_b32 %fw_3_n4_3, %fw_sg8
+  %fw_3_n8_3 = v_add_f32 %fw_3_o8_3, %fw_3_vs8_3
+  %fw_3_o16_0 = ds_bpermute_b32 %fw_xa16, %fw_3_n8_0
+  %fw_3_vs16_0 = v_xor_b32 %fw_3_n8_0, %fw_sg16
+  %fw_3_n16_0 = v_add_f32 %fw_3_o16_0, %fw_3_vs16_0
+  %fw_3_o16_1 = ds_bpermute_b32 %fw_xa16, %fw_3_n8_1
+  %fw_3_vs16_1 = v_xor_b32 %fw_3_n8_1, %fw_sg16
+  %fw_3_n16_1 = v_add_f32 %fw_3_o16_1, %fw_3_vs16_1
+  %fw_3_o16_2 = ds_bpermute_b32 %fw_xa16, %fw_3_n8_2
+  %fw_3_vs16_2 = v_xor_b32 %fw_3_n8_2, %fw_sg16
+  %fw_3_n16_2 = v_add_f32 %fw_3_o16_2, %fw_3_vs16_2
+  %fw_3_o16_3 = ds_bpermute_b32 %fw_xa16, %fw_3_n8_3
+  %fw_3_vs16_3 = v_xor_b32 %fw_3_n8_3, %fw_sg16
+  %fw_3_n16_3 = v_add_f32 %fw_3_o16_3, %fw_3_vs16_3
+  %ys_3_0 = v_mul_f32 %fw_3_n16_0, %c_inv
+  %ys_3_1 = v_mul_f32 %fw_3_n16_1, %c_inv
+  %ys_3_2 = v_mul_f32 %fw_3_n16_2, %c_inv
+  %ys_3_3 = v_mul_f32 %fw_3_n16_3, %c_inv
+  %pk_3_0 = v_cvt_pk_rtz_f16_f32 %ys_3_0, %ys_3_1
+  %pk_3_1 = v_cvt_pk_rtz_f16_f32 %ys_3_2, %ys_3_3
+  global_store_b32_saddr %x_ad, %pk_3_0, %xt3_base
+  global_store_b32_saddr %x_ad, %pk_3_1, %xt3_base {offset = 4}
+  return
+}
+
+kernel.def export("htr_fwht128_su4_bf16_to_f16") @htr_fwht128_su4_bf16_to_f16(%gx: index, %gy: index) {
+  %one = index.constant 1 : index
+  %w32 = index.constant 32 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%w32, %one, %one) : index
+} launch(%x: buffer, %su0: buffer, %su1: buffer, %su2: buffer, %su3: buffer, %xt0: buffer, %xt1: buffer, %xt2: buffer, %xt3: buffer, %N: i32) {
+  %tid = kernel.workitem.id<x> : index
+  %bx = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %t32 = index.cast %tid : index to i32
+  %bx32 = index.cast %bx : index to i32
+  %by32 = index.cast %by : index to i32
+  %tv = vector.splat %t32 : vector<1xi32>
+  low.invoke @w_htr_fwht128_su4_bf16_to_f16(%tv, %bx32, %by32, %x, %su0, %su1, %su2, %su3, %xt0, %xt1, %xt2, %xt3, %N)
+      : (vector<1xi32>, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32)
+  kernel.return
+}
+

@@ -213,6 +213,13 @@ class Ernie55Engine {
                              hrx_buffer_ref_t out_bf16, int T, bool add_out = false, int m_override = 0, int xt_slot = 0, bool pre_rotated = false, bool pre_rotated_i8 = false);
   void run_htr_k5_linear(const HtrLinearWeight& w, const HrxBuffer& x_bf16,
                          const HrxBuffer& out_bf16, int T, bool add_out = false, int m_override = 0, int xt_slot = 0, bool pre_rotated = false, bool pre_rotated_i8 = false);
+  void run_fwht128_su2(const HrxBuffer& x_bf16, const HrxBuffer& su0, const HrxBuffer& su1,
+                       int slot0, int slot1, int T, int N_in);
+  void run_fwht128_su3(const HrxBuffer& x_bf16, const HrxBuffer& su0, const HrxBuffer& su1,
+                       const HrxBuffer& su2, int slot0, int slot1, int slot2, int T, int N_in);
+  void run_fwht128_su4(const HrxBuffer& x_bf16, const HrxBuffer& su0, const HrxBuffer& su1,
+                       const HrxBuffer& su2, const HrxBuffer& su3,
+                       int slot0, int slot1, int slot2, int slot3, int T, int N_in);
   void run_dense_mlp(int layer_idx, const HrxBuffer& x_bf16, const HrxBuffer& out_bf16, int T);
   void run_router(int layer_idx, const HrxBuffer& x_bf16, int T);
   void run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16, int T);
