@@ -8,6 +8,7 @@
 
 #include "ernie55_config.hpp"
 #include "ernie55_kv.hpp"
+#include "ernie55_photon.hpp"
 #include "ernie55_weights.hpp"
 #include "hrx_ctx.hpp"
 #include "http_server.hpp"
@@ -33,6 +34,9 @@ struct EngineConfig {
   bool repack_b128 = true;   // Wave32-SoA-B128 weight repack: required by all fast prefill/decode/full-box kernels
   bool use_decode_graph = true;
   int dspark_k = 0;            // 0 = disabled, 5 = ERNIE-5.5 DSpark 3L K=2 speculation
+  std::string photon_adapter_path;
+  int photon_min_len = 8192;
+  int photon_dsa_budget = 1024;
   bool dspark_shortlist = true; // Adaptive 65K draft lm_head+Markov shortlist (auto-full 201K on tok>=65536)
   int io_threads = 8;
 };
@@ -183,6 +187,16 @@ struct BatchGraphKey {
   bool operator==(const BatchGraphKey& o) const = default;
 };
 
+struct PhotonTeacherDoc {
+  int n_front = 0;
+  int n_mid = 0;
+  std::vector<uint16_t> h_l2;             // [n_mid, 4, 4096] BF16 (exact post-L2 mHC state)
+  std::vector<uint16_t> dsa_teacher[ERNIE_PHOTON_N_DSA];       // [n_mid, 704] BF16 (512 c_kv + 64 pre-RoPE k_pe + 128 pre-norm idx_k)
+  std::vector<uint16_t> dsa_coarse[ERNIE_PHOTON_N_DSA];        // [n_mid/8, 704] BF16 (Stage 2a coarse outputs)
+  std::vector<uint16_t> hca_teacher[ERNIE_PHOTON_N_HCA_DEEP];  // [n_mid/128, 512] BF16 (exact c128 comp_out)
+  std::vector<uint16_t> hca_coarse[ERNIE_PHOTON_N_HCA_DEEP];   // [n_mid/128, 512] BF16 (Stage 2a 16-coarse-tok comp_out)
+};
+
 class Ernie55Engine {
  public:
   explicit Ernie55Engine(EngineConfig cfg);
@@ -316,6 +330,12 @@ class Ernie55Engine {
   void print_and_reset_sf_stats(const char* tag) const;
   void set_v24_flags(bool mhc, bool hca, bool dsa) { use_e24_mhc_ = mhc; use_e24_hca_ = hca; use_e24_dsa_ = dsa; }
   void set_v25_flags(bool moe_db) { use_e25_moe_db_ = moe_db; }
+  bool photon_enabled() const noexcept { return photon_ && photon_->loaded(); }
+  const ErniePhotonTelemetry& photon_telemetry() const noexcept { return photon_->last_telemetry; }
+  void set_photon_dsa_budget(int b) noexcept { cfg_.photon_dsa_budget = b; }
+  bool dump_photon_teacher_doc(const std::vector<int32_t>& prompt_ids, int n_front, int n_mid,
+                               PhotonTeacherDoc& out);
+  int32_t prefill_photon(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark);
   bool run_gpu_sparse_filter(int T, int V, const float* deltas, double* out_gpu_ms = nullptr) const;
   bool run_dspark_draft_step_filtered_gpu(const std::vector<int32_t>& prev_toks,
                                           int step, int K, int B, int V,
@@ -485,6 +505,27 @@ class Ernie55Engine {
   bool use_e24_hca_ = true;
   bool use_e24_dsa_ = true;
   bool use_e25_moe_db_ = true;
+  std::unique_ptr<ErniePhotonAdapter> photon_;
+  // Active PHOTON hook state (zero overhead when photon_mode_ == 0)
+  int photon_mode_ = 0;  // 0=normal, 1=teacher_cap, 2=stage2_coarse, 3=stage2c_dsa_island
+  int photon_comp_start_ = 0;
+  int photon_n_mid_ = 0;
+  int photon_chunk_tok_off_ = 0;
+  int photon_max_k_end_ = 0;
+  PhotonTeacherDoc* photon_tdoc_ = nullptr;
+  const float* photon_hbar_ = nullptr;
+  const float* photon_hmean_ = nullptr;
+  const float* photon_hblk_ = nullptr;
+  HrxBuffer photon_skip_in_;
+  HrxBuffer photon_skip_mid_;
+  HrxBuffer photon_skip_out_;
+  void run_photon_stage1_l0_l2(int seq_id, const std::vector<int32_t>& prompt_ids,
+                               int comp_start, int n_mid, std::vector<uint16_t>& out_h_l2);
+  void run_photon_l3_l42_from_res(int seq_id, const uint16_t* h_l2_in, int T,
+                                  const std::vector<int32_t>& positions,
+                                  const std::vector<int32_t>& dsa_slots,
+                                  int max_k_end, int mode,
+                                  const std::vector<int32_t>* island_local_idx = nullptr);
   bool has_p33_moe_ = false;
   bool has_p35_idx_ = false;
   int hca_layer_ord_[Ernie55Config::NUM_LAYERS]{};

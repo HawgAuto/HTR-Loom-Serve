@@ -41,6 +41,9 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--no-repack-b128") == 0) cfg.repack_b128 = false;
     else if (std::strcmp(argv[i], "--no-graph") == 0) cfg.use_decode_graph = false;
     else if (arg("--think-budget")) think_budget = std::atoi(argv[++i]);
+    else if (arg("--photon-adapter")) cfg.photon_adapter_path = argv[++i];
+    else if (arg("--photon-min-len")) cfg.photon_min_len = std::atoi(argv[++i]);
+    else if (arg("--photon-dsa-budget")) cfg.photon_dsa_budget = std::atoi(argv[++i]);
   }
 
   if (!has_mbt_flag && cfg.mode == "strix-fullbox") cfg.max_batch_tokens = 4096;

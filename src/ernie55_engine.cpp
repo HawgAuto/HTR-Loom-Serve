@@ -71,7 +71,7 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.comp_kv_in      = alloc(size_t(T) * 512 * 2, false);
   s.comp_gate_in    = alloc(size_t(T) * 512 * 2, false);
   s.comp_out        = alloc(size_t(T) * 512 * 2, false);
-  s.comp_prefill_slots = alloc(size_t(T / 128 + 8) * 4, true);
+  s.comp_prefill_slots = alloc(size_t(std::max(T / 128 + 8, max_seq_len / 128 + 8)) * 4, true);
   s.comp_emit_slots = alloc(size_t(T) * 4, true);
   s.c128_kv_save    = alloc(size_t(37) * C128_MAX_SAVE_T * 512 * 2, false);
   s.c128_gate_save  = alloc(size_t(37) * C128_MAX_SAVE_T * 512 * 2, false);
@@ -214,6 +214,22 @@ bool Ernie55Engine::init() {
   has_dsa_v24_     = try_load_module("ernie_dsa_f16_v24.hsaco", mod_dsa_v24_);
   has_db32k_v25_   = try_load_module("ernie_ops_db32k_v25.hsaco", mod_db32k_v25_);
   if (const char* e = std::getenv("HTR_E25_MOE_DB")) use_e25_moe_db_ = (std::atoi(e) != 0);
+  if (cfg_.photon_adapter_path.empty()) {
+    if (const char* pa = std::getenv("HTR_PHOTON_ADAPTER")) cfg_.photon_adapter_path = pa;
+  }
+  if (const char* pm = std::getenv("HTR_PHOTON_MIN_LEN")) cfg_.photon_min_len = std::max(2560, std::atoi(pm));
+  if (const char* pb = std::getenv("HTR_PHOTON_DSA_BUDGET")) cfg_.photon_dsa_budget = std::max(0, std::atoi(pb));
+  if (!cfg_.photon_adapter_path.empty()) {
+    photon_ = std::make_unique<ErniePhotonAdapter>();
+    if (!photon_->load(*ctx_, cfg_.photon_adapter_path)) {
+      photon_.reset();
+    } else {
+      constexpr int PT = 2048;
+      photon_skip_in_  = ctx_->alloc_buffer(size_t(PT) * ERNIE_PHOTON_H * 2ULL, false);
+      photon_skip_mid_ = ctx_->alloc_buffer(size_t(PT) * ERNIE_PHOTON_DSA_HID * 2ULL, false);
+      photon_skip_out_ = ctx_->alloc_buffer(size_t(PT) * ERNIE_PHOTON_DSA_OUT * 2ULL, false);
+    }
+  }
   use_e24_mhc_     = (!std::getenv("HTR_E24_MHC") || std::atoi(std::getenv("HTR_E24_MHC")) != 0);
   use_e24_hca_     = (!std::getenv("HTR_E24_HCA") || std::atoi(std::getenv("HTR_E24_HCA")) != 0);
   use_e24_dsa_     = (!std::getenv("HTR_E24_DSA") || std::atoi(std::getenv("HTR_E24_DSA")) != 0);
@@ -2376,8 +2392,9 @@ void Ernie55Engine::run_dsa_post_proj(int layer_idx, const HrxBuffer& attn_abs_b
 
 void Ernie55Engine::run_hca_full(int layer_idx, int seq_id, const HrxBuffer& x_bf16,
                                  const HrxBuffer& out_bf16, int T, int start_pos, bool defer_c128) {
+  const bool force_dec = (photon_mode_ == 2 || photon_mode_ == 3);
   run_hca_layer(weights_.layers[layer_idx].hca, kv_.hca_layers[layer_idx], seq_id,
-                x_bf16, out_bf16, T, start_pos, false, hca_layer_ord_[layer_idx], defer_c128, layer_idx);
+                x_bf16, out_bf16, T, start_pos, force_dec, hca_layer_ord_[layer_idx], defer_c128, layer_idx);
 }
 
 void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& lkv, int seq_id,
@@ -2569,7 +2586,41 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
                  irefs, 5, &do_rope, 4);
 
   // 2b) HCA c128 Gated-Softmax Compressor (target HCA layers only; SWA-only draft passes hca_idx == -1)
-  if (hca_idx >= 0 && has_c128_idx_) {
+  if (hca_idx >= 0 && has_c128_idx_ && photon_mode_ == 3) {
+    // Stage 2c PHOTON-DSA island refresh: leave c128 comp_kv & accumulators untouched!
+  } else if (hca_idx >= 0 && has_c128_idx_ && photon_mode_ == 2) {
+    const int deep_ord = ErniePhotonAdapter::deep_hca_ord(fullbox_layer);
+    if (deep_ord >= 0 && (T % 16) == 0 && T >= 16) {
+      const int num_chunks = T / 16;
+      run_htr_k5_linear(hca.comp_wkv, x_bf16, scratch_.comp_kv_in, T, false);
+      run_htr_k5_linear(hca.comp_wgate, x_bf16, scratch_.comp_gate_in, T, false);
+      ctx_->sync();
+      std::vector<uint16_t> h_kv(size_t(T) * 512ULL), h_gt(size_t(T) * 512ULL);
+      std::vector<float> h_ape(128ULL * 512ULL);
+      std::vector<uint16_t> h_nrm(512ULL);
+      ctx_->copy_d2h(scratch_.comp_kv_in, 0, h_kv.data(), h_kv.size() * 2ULL);
+      ctx_->copy_d2h(scratch_.comp_gate_in, 0, h_gt.data(), h_gt.size() * 2ULL);
+      ctx_->copy_d2h(hca.comp_ape, 0, h_ape.data(), h_ape.size() * 4ULL);
+      ctx_->copy_d2h(hca.comp_norm, 0, h_nrm.data(), h_nrm.size() * 2ULL);
+      std::vector<uint16_t> coarse_out(size_t(num_chunks) * 512ULL);
+      ErniePhotonAdapter::hca_c128_coarse_pool(h_kv.data(), h_gt.data(), h_ape.data(), h_nrm.data(),
+                                               num_chunks, coarse_out.data());
+      if (photon_tdoc_) {
+        const size_t blk_off = static_cast<size_t>(photon_chunk_tok_off_ / 128) * 512ULL;
+        std::memcpy(photon_tdoc_->hca_coarse[deep_ord].data() + blk_off,
+                    coarse_out.data(), coarse_out.size() * 2ULL);
+      } else if (photon_ && photon_->loaded() && photon_hblk_) {
+        std::vector<uint16_t> adapted(size_t(num_chunks) * 512ULL);
+        const float* blk_ptr = photon_hblk_ + static_cast<size_t>(photon_chunk_tok_off_ / 128) * ERNIE_PHOTON_H;
+        photon_->apply_hca_c128_adapter(deep_ord, coarse_out.data(), blk_ptr, num_chunks, adapted.data());
+        ctx_->copy_h2d(adapted.data(), scratch_.comp_out, 0, adapted.size() * 2ULL);
+        hrx_buffer_ref_t cirefs[5] = {scratch_.comp_out.ref(), scratch_.comp_prefill_slots.ref(),
+                                      scratch_.comp_prefill_slots.ref(), kv_.rope_comp_cs.ref(), cmp_ref};
+        ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0",
+                       static_cast<uint32_t>(num_chunks), 1, 1, cirefs, 5, &do_rope, 4);
+      }
+    }
+  } else if (hca_idx >= 0 && has_c128_idx_) {
     const size_t st_seq_bytes = 512ULL * 4ULL;
     hrx_buffer_ref_t num_ref{lkv.comp_accum.handle(), size_t(seq_id) * st_seq_bytes, st_seq_bytes};
     hrx_buffer_ref_t den_ref{lkv.comp_gate.handle(),  size_t(seq_id) * st_seq_bytes, st_seq_bytes};
@@ -2594,6 +2645,16 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
                                       hca.comp_ape.ref(), hca.comp_norm.ref(), scratch_.comp_out.ref()};
         ctx_->dispatch(mod_c128_idx_, "hca_c128_compress_prefill_bf16",
                        static_cast<uint32_t>(num_chunks), 1, 1, cprefs, 5, &eps_u32, 4);
+        if (photon_mode_ == 1 && photon_tdoc_) {
+          const int deep_ord = ErniePhotonAdapter::deep_hca_ord(fullbox_layer);
+          if (deep_ord >= 0) {
+            ctx_->sync();
+            const size_t blk_off = static_cast<size_t>(photon_chunk_tok_off_ / 128) * 512ULL;
+            ctx_->copy_d2h(scratch_.comp_out, 0,
+                           photon_tdoc_->hca_teacher[deep_ord].data() + blk_off,
+                           static_cast<size_t>(num_chunks) * 512ULL * 2ULL);
+          }
+        }
         hrx_buffer_ref_t cirefs[5] = {scratch_.comp_out.ref(), scratch_.comp_prefill_slots.ref(),
                                       scratch_.comp_prefill_slots.ref(), kv_.rope_comp_cs.ref(), cmp_ref};
         ctx_->dispatch(mod_hca_prod_, "hca_kv_insert_fp8_ue8m0",
@@ -2674,7 +2735,7 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
     }
   } else {
     static const bool use_e21_hca = (!std::getenv("HTR_E21_HCA_S1") || std::atoi(std::getenv("HTR_E21_HCA_S1")) != 0);
-    if (has_hca_s1_v21_ && use_e21_hca && T >= 12 && T <= 30) {
+    if (has_hca_s1_v21_ && use_e21_hca && ((T >= 12 && T <= 30) || photon_mode_ == 2 || photon_mode_ == 3)) {
       struct { int32_t swa_mask; uint32_t scale_u32; int32_t do_inv_rope; } s1a{swa_mask, hca_scale_u32, 1};
       hrx_buffer_ref_t s1refs[10] = {scratch_.q_full.ref(), swa_ref, cmp_ref,
                                      scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
@@ -2707,7 +2768,7 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
 
   h_mark(h_attn);
   // 4) Post-projections: VHA -> 8-group wo_a -> sigmoid(o_gate) * wo_a -> wo_b
-  run_hca_post_proj_w(hca, scratch_.attn_out, out_bf16, T, fullbox_layer);
+  run_hca_post_proj_w(hca, scratch_.attn_out, out_bf16, T, force_decode_path ? -1 : fullbox_layer);
   h_mark(h_post);
   if (sp_hca) {
     double tot = h_cmp_l + h_qd + h_kv + h_qup + h_og_l + h_kvi + h_attn + h_post;
@@ -3011,18 +3072,45 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   ctx_->dispatch(mod_attn_helpers_, "dsa_split_kv_bf16", static_cast<uint32_t>(T), 1, 1, skv, 3);
   if (use_dag) ctx_->graph_fork_begin();
   run_rmsnorm(scratch_.dsa_kv_norm, dsa.kv_a_norm, scratch_.dsa_kv_norm, T, 512);
-  if (use_dag) ctx_->graph_fork_branch();
-  struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
-  hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
-  ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
-  if (use_dag) ctx_->graph_fork_join();
+  std::vector<uint16_t> photon_dsa_coarse704;
+  if (photon_mode_ == 1 && photon_tdoc_) {
+    const int d_ord = ErniePhotonAdapter::dsa_ord(layer_idx);
+    if (d_ord >= 0) {
+      ctx_->sync();
+      std::vector<uint16_t> h_ckv(size_t(T) * 512ULL), h_kpe(size_t(T) * 64ULL);
+      ctx_->copy_d2h(scratch_.dsa_kv_norm, 0, h_ckv.data(), h_ckv.size() * 2ULL);
+      ctx_->copy_d2h(scratch_.dsa_k_pe, 0, h_kpe.data(), h_kpe.size() * 2ULL);
+      uint16_t* dst = photon_tdoc_->dsa_teacher[d_ord].data() + static_cast<size_t>(photon_chunk_tok_off_) * ERNIE_PHOTON_DSA_OUT;
+      for (int i = 0; i < T; ++i) {
+        std::memcpy(dst + size_t(i) * 704ULL,       h_ckv.data() + size_t(i) * 512ULL, 512ULL * 2ULL);
+        std::memcpy(dst + size_t(i) * 704ULL + 512, h_kpe.data() + size_t(i) * 64ULL,  64ULL * 2ULL);
+      }
+    }
+  } else if (photon_mode_ == 2) {
+    ctx_->sync();
+    photon_dsa_coarse704.resize(size_t(T) * 704ULL);
+    std::vector<uint16_t> h_ckv(size_t(T) * 512ULL), h_kpe(size_t(T) * 64ULL);
+    ctx_->copy_d2h(scratch_.dsa_kv_norm, 0, h_ckv.data(), h_ckv.size() * 2ULL);
+    ctx_->copy_d2h(scratch_.dsa_k_pe, 0, h_kpe.data(), h_kpe.size() * 2ULL);
+    for (int i = 0; i < T; ++i) {
+      std::memcpy(photon_dsa_coarse704.data() + size_t(i) * 704ULL,       h_ckv.data() + size_t(i) * 512ULL, 512ULL * 2ULL);
+      std::memcpy(photon_dsa_coarse704.data() + size_t(i) * 704ULL + 512, h_kpe.data() + size_t(i) * 64ULL,  64ULL * 2ULL);
+    }
+  }
+  if (photon_mode_ != 2) {
+    if (use_dag) ctx_->graph_fork_branch();
+    struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
+    hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
+    ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(T), 1, kr, 3, &kra, sizeof(kra));
+    if (use_dag) ctx_->graph_fork_join();
 
-  struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
-  hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(),
-                               scratch_.dsa_slots.ref(), kv_ref};
-  ctx_->dispatch(mod_dsa_prod_, "dsa_kv_insert_nvfp4", static_cast<uint32_t>(T), 1, 1,
-                 irefs, 4, &iargs, sizeof(iargs));
-  if (use_dag) ctx_->graph_fork_join();
+    struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
+    hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(),
+                                 scratch_.dsa_slots.ref(), kv_ref};
+    ctx_->dispatch(mod_dsa_prod_, "dsa_kv_insert_nvfp4", static_cast<uint32_t>(T), 1, 1,
+                   irefs, 4, &iargs, sizeof(iargs));
+    if (use_dag) ctx_->graph_fork_join();
+  }
 
   d_mark(d_kv);
   // 2b) DSA FlashIndexer: ALWAYS populate idx_k_fp8 [cap, 132]; score + topk2048 when > 2048!
@@ -3044,14 +3132,112 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
                      wkr, 3, &wka, sizeof(wka));
     }
     uint32_t eps_u32 = f32_bits(1e-6f);
-    hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
-                               scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.dsa_slots.ref(), ix_ref};
-    ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
-                   static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
+    if (photon_mode_ == 1 && photon_tdoc_) {
+      const int d_ord = ErniePhotonAdapter::dsa_ord(layer_idx);
+      if (d_ord >= 0) {
+        ctx_->sync();
+        std::vector<uint16_t> h_ik(size_t(T) * 128ULL);
+        ctx_->copy_d2h(scratch_.idx_k, 0, h_ik.data(), h_ik.size() * 2ULL);
+        uint16_t* dst = photon_tdoc_->dsa_teacher[d_ord].data() + static_cast<size_t>(photon_chunk_tok_off_) * ERNIE_PHOTON_DSA_OUT;
+        for (int i = 0; i < T; ++i) {
+          std::memcpy(dst + size_t(i) * 704ULL + 576, h_ik.data() + size_t(i) * 128ULL, 128ULL * 2ULL);
+        }
+      }
+    }
+    if (photon_mode_ == 2) {
+      const int d_ord = ErniePhotonAdapter::dsa_ord(layer_idx);
+      if (d_ord >= 0) {
+        ctx_->sync();
+        std::vector<uint16_t> h_ik(size_t(T) * 128ULL);
+        ctx_->copy_d2h(scratch_.idx_k, 0, h_ik.data(), h_ik.size() * 2ULL);
+        for (int i = 0; i < T; ++i) {
+          std::memcpy(photon_dsa_coarse704.data() + size_t(i) * 704ULL + 576,
+                      h_ik.data() + size_t(i) * 128ULL, 128ULL * 2ULL);
+        }
+        if (photon_tdoc_) {
+          const size_t c_off = static_cast<size_t>(photon_chunk_tok_off_ / ERNIE_PHOTON_C) * ERNIE_PHOTON_DSA_OUT;
+          std::memcpy(photon_tdoc_->dsa_coarse[d_ord].data() + c_off,
+                      photon_dsa_coarse704.data(), photon_dsa_coarse704.size() * 2ULL);
+        } else if (photon_ && photon_->loaded() && photon_hbar_ && photon_hmean_) {
+          auto t_sk0 = std::chrono::steady_clock::now();
+          auto* pos_p = static_cast<int32_t*>(scratch_.positions.host_ptr());
+          auto* dsl_p = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+          std::vector<int32_t> saved_pos(pos_p, pos_p + T);
+          std::vector<int32_t> saved_dsl(dsl_p, dsl_p + T);
+          constexpr int TILE = 2048;
+          std::vector<uint16_t> h_in(size_t(TILE) * ERNIE_PHOTON_H);
+          std::vector<uint16_t> h_mid(size_t(TILE) * ERNIE_PHOTON_DSA_HID);
+          std::vector<uint16_t> h_raw(size_t(TILE) * ERNIE_PHOTON_DSA_OUT);
+          std::vector<uint16_t> h_ckv(size_t(TILE) * 512ULL);
+          std::vector<uint16_t> h_kpe(size_t(TILE) * 64ULL);
+          std::vector<uint16_t> h_idx(size_t(TILE) * 128ULL);
+          const auto& Lsk = photon_->dsa(d_ord);
+          const int chunk_n_mid = T * ERNIE_PHOTON_C;
+          for (int off = 0; off < chunk_n_mid; off += TILE) {
+            const int nr = std::min(TILE, chunk_n_mid - off);
+            photon_->prep_dsa_skip_in(d_ord, photon_hbar_, photon_hmean_, photon_n_mid_,
+                                      photon_chunk_tok_off_ + off, nr, h_in.data());
+            ctx_->copy_h2d(h_in.data(), photon_skip_in_, 0, size_t(nr) * ERNIE_PHOTON_H * 2ULL);
+            {
+              hrx_buffer_ref_t g1[3] = {photon_skip_in_.ref(), Lsk.w1_bf16.ref(), photon_skip_mid_.ref()};
+              struct { int32_t T_d, M, K; } wa1{nr, ERNIE_PHOTON_DSA_HID, ERNIE_PHOTON_H};
+              ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16",
+                             (ERNIE_PHOTON_DSA_HID + 63) / 64, static_cast<uint32_t>((nr + 127) / 128), 1,
+                             g1, 3, &wa1, sizeof(wa1));
+              ctx_->sync();
+            }
+            ctx_->copy_d2h(photon_skip_mid_, 0, h_mid.data(), size_t(nr) * ERNIE_PHOTON_DSA_HID * 2ULL);
+            photon_->apply_dsa_b1_silu(d_ord, h_mid.data(), nr);
+            ctx_->copy_h2d(h_mid.data(), photon_skip_mid_, 0, size_t(nr) * ERNIE_PHOTON_DSA_HID * 2ULL);
+            {
+              hrx_buffer_ref_t g2[3] = {photon_skip_mid_.ref(), Lsk.w2_bf16.ref(), photon_skip_out_.ref()};
+              struct { int32_t T_d, M, K; } wa2{nr, ERNIE_PHOTON_DSA_OUT, ERNIE_PHOTON_DSA_HID};
+              ctx_->dispatch(mod_bf16_wmma_, "bf16_wmma_gemm_bf16",
+                             (ERNIE_PHOTON_DSA_OUT + 63) / 64, static_cast<uint32_t>((nr + 127) / 128), 1,
+                             g2, 3, &wa2, sizeof(wa2));
+              ctx_->sync();
+            }
+            ctx_->copy_d2h(photon_skip_out_, 0, h_raw.data(), size_t(nr) * ERNIE_PHOTON_DSA_OUT * 2ULL);
+            photon_->finish_dsa_skip_out(d_ord, h_raw.data(), photon_dsa_coarse704.data(), off, nr,
+                                         h_ckv.data(), h_kpe.data(), h_idx.data());
+            ctx_->copy_h2d(h_ckv.data(), scratch_.dsa_kv_norm, 0, size_t(nr) * 512ULL * 2ULL);
+            ctx_->copy_h2d(h_kpe.data(), scratch_.dsa_k_pe,    0, size_t(nr) * 64ULL * 2ULL);
+            ctx_->copy_h2d(h_idx.data(), scratch_.idx_k,       0, size_t(nr) * 128ULL * 2ULL);
+            for (int i = 0; i < nr; ++i) {
+              const int p_abs = photon_comp_start_ + photon_chunk_tok_off_ + off + i;
+              pos_p[i] = p_abs;
+              dsl_p[i] = p_abs;
+            }
+            struct { int32_t tok_s, head_s, roff, sm; } kra{64 * 2, 64 * 2, 0, 0};
+            hrx_buffer_ref_t kr[3] = {scratch_.dsa_k_pe.ref(), scratch_.positions.ref(), kv_.rope_dsa().ref()};
+            ctx_->dispatch(mod_attn_moe_, "rope_gptj64_bf16", 1, static_cast<uint32_t>(nr), 1, kr, 3, &kra, sizeof(kra));
+            struct { int32_t kvc_sb, kpe_sb; } iargs{512 * 2, 64 * 2};
+            hrx_buffer_ref_t irefs[4] = {scratch_.dsa_kv_norm.ref(), scratch_.dsa_k_pe.ref(),
+                                         scratch_.dsa_slots.ref(), kv_ref};
+            ctx_->dispatch(mod_dsa_prod_, "dsa_kv_insert_nvfp4", static_cast<uint32_t>(nr), 1, 1,
+                           irefs, 4, &iargs, sizeof(iargs));
+            hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
+                                       scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.dsa_slots.ref(), ix_ref};
+            ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
+                           static_cast<uint32_t>(nr), 1, 1, ikr, 7, &eps_u32, 4);
+            ctx_->sync();
+          }
+          std::memcpy(pos_p, saved_pos.data(), size_t(T) * 4ULL);
+          std::memcpy(dsl_p, saved_dsl.data(), size_t(T) * 4ULL);
+          photon_->last_telemetry.ms_skipkv +=
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sk0).count();
+        }
+      }
+    } else {
+      hrx_buffer_ref_t ikr[7] = {scratch_.idx_k.ref(), dsa.idx_k_norm_w.ref(), dsa.idx_k_norm_b.ref(),
+                                 scratch_.positions.ref(), kv_.rope_dsa().ref(), scratch_.dsa_slots.ref(), ix_ref};
+      ctx_->dispatch(mod_c128_idx_, "dsa_idx_k_norm_rope_fwht_quant_insert",
+                     static_cast<uint32_t>(T), 1, 1, ikr, 7, &eps_u32, 4);
+    }
 
     d_mark(d_idxk);
     static const bool use_dsa_skip2k = (!std::getenv("HTR_DSA_IDX_SKIP2K") || std::atoi(std::getenv("HTR_DSA_IDX_SKIP2K")) != 0);
-    const int t_idx_skip = (use_dsa_skip2k && T >= 128 && !ctx_->capturing_graph() && start_pos < 2048)
+    const int t_idx_skip = (use_dsa_skip2k && photon_mode_ != 2 && photon_mode_ != 3 && T >= 128 && !ctx_->capturing_graph() && start_pos < 2048)
         ? std::min(T, 2048 - start_pos) : 0;
     const int T_idx = T - t_idx_skip;
     if (use_indexer && idx_max_keys > 2048 && T_idx > 0) {
@@ -3260,7 +3446,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
   const uint32_t dsa_scale_u32 = f32_bits(1.0f / 16.0f);  // 1/sqrt(256)
   if (T >= 8) {
     static const bool use_p12_df16 = (!std::getenv("HTR_P12") || std::atoi(std::getenv("HTR_P12")) != 0);
-    const int max_k = start_pos + T;
+    const int max_k = (photon_mode_ == 2 || photon_mode_ == 3) ? photon_max_k_end_ : (start_pos + T);
     const size_t f16_bytes = size_t(max_k + 1) * 1152ULL;
     if (has_dsa_f16_ && use_p12_df16 && T >= 64 && max_k <= 32768 && f16_bytes <= scratch_.attn_out.size()) {
       int32_t mk_arg = max_k;
@@ -3511,6 +3697,13 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
         run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T);
       }
       if (trace_pf && T >= 128) { ctx_->sync(); std::fprintf(stderr, "   L%d ffn OK\n", l); }
+      if (photon_mode_ == 1 && photon_tdoc_ && l == 2) {
+        run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T);
+        ctx_->sync();
+        const size_t h_off = static_cast<size_t>(photon_chunk_tok_off_) * 4ULL * ERNIE_PHOTON_H;
+        ctx_->copy_d2h(*res_nxt, 0, photon_tdoc_->h_l2.data() + h_off,
+                       static_cast<size_t>(T) * 4ULL * ERNIE_PHOTON_H * 2ULL);
+      }
     }
     run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T);
     if (all_logits) {
@@ -4877,6 +5070,12 @@ bool Ernie55Engine::prefill_prompt_chunk(PrefillCursor& cur, const std::vector<i
     }
     cur.p_save = (prefix_cache_.enabled() && N >= 256) ? (((N - 1) / 128) * 128) : 0;
     cur.tail_after_save = N - cur.p_save;
+    if (cur.start_pos == 0 && photon_enabled() && N >= cfg_.photon_min_len &&
+        ((N - 512 - 1536) / 128) * 128 >= 1024) {
+      cur.first_tok = prefill_photon(cur.seq_id, prompt_ids, cur.use_dspark);
+      cur.done = true;
+      return true;
+    }
   }
 
   const int T_orig = N - cur.start_pos;
@@ -5896,6 +6095,344 @@ void Ernie55Engine::print_and_reset_graph_stats(const char* tag) {
               batch_draft_cache_.size(), max_batch_graphs_);
   batch_verify_hits_ = batch_verify_misses_ = batch_verify_evicts_ = 0;
   batch_draft_hits_ = batch_draft_misses_ = batch_draft_evicts_ = 0;
+}
+
+
+void Ernie55Engine::run_photon_stage1_l0_l2(int seq_id, const std::vector<int32_t>& prompt_ids,
+                                            int comp_start, int n_mid, std::vector<uint16_t>& out_h_l2) {
+  out_h_l2.resize(static_cast<size_t>(n_mid) * 4ULL * ERNIE_PHOTON_H);
+  const int chunk_sz = std::max(128, (cfg_.max_batch_tokens / 128) * 128);
+  const int swa_mask = kv_.swa_cap - 1;
+
+  for (int off = 0; off < n_mid; off += chunk_sz) {
+    const int T = std::min(chunk_sz, n_mid - off);
+    const int start_pos = comp_start + off;
+    auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+    auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+    auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+    auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+    auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+    auto* cp_psl = static_cast<int32_t*>(scratch_.comp_prefill_slots.host_ptr());
+
+    std::memcpy(scratch_.tok_ids.host_ptr(), prompt_ids.data() + start_pos, size_t(T) * 4ULL);
+    int c0 = start_pos >> 7;
+    for (int c = 0; c < T / 128; ++c) cp_psl[c] = c0 + c;
+    for (int i = 0; i < T; ++i) {
+      int p = start_pos + i;
+      pos_p[i] = p;
+      sw_sl[i] = p & swa_mask;
+      int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, p + 1);
+      sw_len[i] = slen;
+      sw_beg[i] = (p + 1 - slen) & swa_mask;
+      cp_len[i] = has_c128_idx_ ? (p >> 7) : 0;
+    }
+
+    hrx_buffer_ref_t erefs[3] = {weights_.embed_tokens.ref(), scratch_.tok_ids.ref(), scratch_.x_bf16.ref()};
+    int32_t hidden_i32_words = Ernie55Config::HIDDEN_SIZE / 2;
+    ctx_->dispatch(mod_basic_, "embed_gather_bf16", static_cast<uint32_t>(T),
+                   Ernie55Config::HIDDEN_SIZE / 512, 1, erefs, 3, &hidden_i32_words, 4);
+    run_mhc_broadcast(T);
+
+    const HrxBuffer* res_cur = &scratch_.res_a;
+    const HrxBuffer* res_nxt = &scratch_.res_b;
+    for (int l = 0; l < 3; ++l) {
+      const auto& L = weights_.layers[l];
+      if (l == 0) {
+        run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, T);
+      } else {
+        run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, T);
+        std::swap(res_cur, res_nxt);
+      }
+      run_hca_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, T, start_pos, false);
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, T);
+      std::swap(res_cur, res_nxt);
+      if (L.is_dense_mlp) {
+        run_dense_mlp(l, scratch_.layer_in, scratch_.sub_out, T);
+      } else {
+        run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T);
+      }
+    }
+    run_mhc_post_only(scratch_.sub_out, *res_cur, *res_nxt, T);
+    ctx_->sync();
+    ctx_->copy_d2h(*res_nxt, 0,
+                   out_h_l2.data() + static_cast<size_t>(off) * 4ULL * ERNIE_PHOTON_H,
+                   static_cast<size_t>(T) * 4ULL * ERNIE_PHOTON_H * 2ULL);
+  }
+}
+
+void Ernie55Engine::run_photon_l3_l42_from_res(int seq_id, const uint16_t* h_l2_in, int T,
+                                               const std::vector<int32_t>& positions,
+                                               const std::vector<int32_t>& dsa_slots,
+                                               int max_k_end, int mode,
+                                               const std::vector<int32_t>* island_local_idx) {
+  if (T <= 0) return;
+  const int swa_mask = kv_.swa_cap - 1;
+  const bool use_indexer = (has_c128_idx_ && max_k_end > 2048);
+  const int idx_max_keys = use_indexer
+      ? std::min(kv_.max_seq_len, ((max_k_end + 15) / 16) * 16) : 0;
+  const int idx_stride = use_indexer
+      ? Ernie55Scratchpad::DSA_IDX_STRIDE
+      : std::min(2048, ((max_k_end + 15) / 16) * 16);
+
+  auto* pos_p  = static_cast<int32_t*>(scratch_.positions.host_ptr());
+  auto* sw_sl  = static_cast<int32_t*>(scratch_.swa_slots.host_ptr());
+  auto* sw_beg = static_cast<int32_t*>(scratch_.swa_beg.host_ptr());
+  auto* sw_len = static_cast<int32_t*>(scratch_.swa_len.host_ptr());
+  auto* cp_len = static_cast<int32_t*>(scratch_.comp_len.host_ptr());
+  auto* ds_sl  = static_cast<int32_t*>(scratch_.dsa_slots.host_ptr());
+  auto* ds_len = static_cast<int32_t*>(scratch_.dsa_lens.host_ptr());
+  auto* ds_idx = static_cast<int32_t*>(scratch_.dsa_idx.host_ptr());
+  auto* ix_kl  = static_cast<int32_t*>(scratch_.idx_key_lens.host_ptr());
+  auto* cp_psl = static_cast<int32_t*>(scratch_.comp_prefill_slots.host_ptr());
+
+  if (mode == 2) {
+    int c0 = (photon_comp_start_ + photon_chunk_tok_off_) >> 7;
+    for (int c = 0; c < T / 16; ++c) cp_psl[c] = c0 + c;
+  }
+  for (int i = 0; i < T; ++i) {
+    int p = positions[static_cast<size_t>(i)];
+    pos_p[i] = p;
+    if (mode == 2) {
+      sw_sl[i] = i & swa_mask;
+      int slen = std::min(16, i + 1);
+      sw_len[i] = slen;
+      sw_beg[i] = (i + 1 - slen) & swa_mask;
+    } else {
+      sw_sl[i] = i & swa_mask;
+      const int loc = island_local_idx ? (*island_local_idx)[static_cast<size_t>(i)] : i;
+      int slen = std::min(Ernie55Config::HCA_SWA_WINDOW, loc + 1);
+      sw_len[i] = slen;
+      sw_beg[i] = (i + 1 - slen) & swa_mask;
+    }
+    cp_len[i] = has_c128_idx_ ? (p >> 7) : 0;
+    ds_sl[i] = dsa_slots[static_cast<size_t>(i)];
+    ix_kl[i] = p + 1;
+    if (!use_indexer || (p + 1 <= 2048)) {
+      int dlen = std::min(idx_stride, p + 1);
+      ds_len[i] = dlen;
+      int32_t* row = ds_idx + size_t(i) * idx_stride;
+      for (int j = 0; j < dlen; ++j) row[j] = j;
+      for (int j = dlen; j < idx_stride; ++j) row[j] = -1;
+    }
+  }
+
+  ctx_->copy_h2d(h_l2_in, scratch_.res_a, 0, static_cast<size_t>(T) * 4ULL * ERNIE_PHOTON_H * 2ULL);
+  const HrxBuffer* res_cur = &scratch_.res_a;
+  const HrxBuffer* res_nxt = &scratch_.res_b;
+  const int nlayers = static_cast<int>(weights_.layers.size());
+  const int start_pos = positions[0];
+
+  int prev_mode = photon_mode_;
+  photon_mode_ = mode;
+  photon_max_k_end_ = max_k_end;
+  for (int l = 3; l < nlayers; ++l) {
+    const auto& L = weights_.layers[l];
+    if (l == 3) {
+      run_mhc_proj_and_pre(L.hc_attn, L.input_norm, *res_cur, T);
+    } else {
+      run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_attn, L.input_norm, T);
+      std::swap(res_cur, res_nxt);
+    }
+    if (L.is_dsa) {
+      run_dsa_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, T, start_pos, idx_stride, use_indexer, idx_max_keys);
+    } else {
+      run_hca_full(l, seq_id, scratch_.layer_in, scratch_.sub_out, T, start_pos, false);
+    }
+    run_mhc_fused_post_pre(scratch_.sub_out, *res_cur, *res_nxt, L.hc_ffn, L.post_attn_norm, T);
+    std::swap(res_cur, res_nxt);
+    run_moe_block(l, scratch_.layer_in, scratch_.sub_out, T);
+  }
+  ctx_->sync();
+  photon_mode_ = prev_mode;
+}
+
+bool Ernie55Engine::dump_photon_teacher_doc(const std::vector<int32_t>& prompt_ids, int n_front, int n_mid,
+                                            PhotonTeacherDoc& out) {
+  if ((n_front & 127) != 0 || (n_mid & 127) != 0 || n_mid <= 0) return false;
+  if (static_cast<int>(prompt_ids.size()) < n_front + n_mid) return false;
+  out.n_front = n_front;
+  out.n_mid = n_mid;
+  out.h_l2.assign(static_cast<size_t>(n_mid) * 4ULL * ERNIE_PHOTON_H, 0);
+  for (int d = 0; d < ERNIE_PHOTON_N_DSA; ++d) {
+    out.dsa_teacher[d].assign(static_cast<size_t>(n_mid) * ERNIE_PHOTON_DSA_OUT, 0);
+    out.dsa_coarse[d].assign(static_cast<size_t>(n_mid / ERNIE_PHOTON_C) * ERNIE_PHOTON_DSA_OUT, 0);
+  }
+  for (int h = 0; h < ERNIE_PHOTON_N_HCA_DEEP; ++h) {
+    out.hca_teacher[h].assign(static_cast<size_t>(n_mid / 128) * ERNIE_PHOTON_HCA_OUT, 0);
+    out.hca_coarse[h].assign(static_cast<size_t>(n_mid / 128) * ERNIE_PHOTON_HCA_OUT, 0);
+  }
+
+  photon_mode_ = 0;
+  photon_tdoc_ = nullptr;
+  {
+    std::vector<int32_t> front(prompt_ids.begin(), prompt_ids.begin() + n_front);
+    forward_step_ex(0, front, 0, false, false, nullptr);
+    ctx_->sync();
+  }
+
+  photon_tdoc_ = &out;
+  photon_comp_start_ = n_front;
+  photon_n_mid_ = n_mid;
+  const int chunk_sz = std::max(128, (cfg_.max_batch_tokens / 128) * 128);
+  for (int off = 0; off < n_mid; off += chunk_sz) {
+    int len = std::min(chunk_sz, n_mid - off);
+    photon_chunk_tok_off_ = off;
+    photon_mode_ = 1;
+    std::vector<int32_t> sl(prompt_ids.begin() + n_front + off, prompt_ids.begin() + n_front + off + len);
+    forward_step_ex(0, sl, n_front + off, false, false, nullptr);
+    ctx_->sync();
+  }
+  photon_mode_ = 0;
+
+  const int n_coarse = n_mid / ERNIE_PHOTON_C;
+  std::vector<uint16_t> h_coarse(static_cast<size_t>(n_coarse) * 4ULL * ERNIE_PHOTON_H);
+  const float cw[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+  ErniePhotonAdapter::fast_rmspool_c8(out.h_l2.data(), n_mid, cw, h_coarse.data(), nullptr, nullptr, nullptr);
+
+  const int max_c_chunk = std::max(16, (cfg_.max_batch_tokens / 16) * 16);
+  for (int c_off = 0; c_off < n_coarse; c_off += max_c_chunk) {
+    int tc = std::min(max_c_chunk, n_coarse - c_off);
+    photon_chunk_tok_off_ = c_off * ERNIE_PHOTON_C;
+    std::vector<int32_t> pos(static_cast<size_t>(tc)), dsl(static_cast<size_t>(tc));
+    for (int m = 0; m < tc; ++m) {
+      int p = n_front + (c_off + m) * ERNIE_PHOTON_C + 4;
+      pos[static_cast<size_t>(m)] = p;
+      dsl[static_cast<size_t>(m)] = p;
+    }
+    int max_k_end = n_front + (c_off + tc) * ERNIE_PHOTON_C;
+    run_photon_l3_l42_from_res(0, h_coarse.data() + static_cast<size_t>(c_off) * 4ULL * ERNIE_PHOTON_H,
+                               tc, pos, dsl, max_k_end, /*mode=*/2);
+  }
+  photon_tdoc_ = nullptr;
+  photon_mode_ = 0;
+  return true;
+}
+
+int32_t Ernie55Engine::prefill_photon(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark) {
+  const int N = static_cast<int>(prompt_ids.size());
+  constexpr int N_FRONT = 512;
+  constexpr int N_TAIL_MIN = 1536;
+  const int n_mid = ((N - N_FRONT - N_TAIL_MIN) / 128) * 128;
+  if (!photon_enabled() || n_mid < 1024) {
+    PrefillCursor cur;
+    cur.seq_id = seq_id;
+    cur.use_dspark = use_dspark;
+    while (!prefill_prompt_chunk(cur, prompt_ids)) {}
+    return cur.first_tok;
+  }
+  const int tail_start = N_FRONT + n_mid;
+  const int n_tail = N - tail_start;
+  auto& tel = photon_->last_telemetry;
+  tel = ErniePhotonTelemetry{};
+  tel.n_mid = n_mid;
+
+  auto t0 = std::chrono::steady_clock::now();
+  {
+    std::vector<int32_t> front(prompt_ids.begin(), prompt_ids.begin() + N_FRONT);
+    forward_step_ex(seq_id, front, 0, /*capture_aux=*/use_dspark, false, nullptr);
+    ctx_->sync();
+  }
+  auto t1 = std::chrono::steady_clock::now();
+  tel.ms_front = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  std::vector<uint16_t> h_l2;
+  run_photon_stage1_l0_l2(seq_id, prompt_ids, N_FRONT, n_mid, h_l2);
+  auto t2 = std::chrono::steady_clock::now();
+  tel.ms_stage1 = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+  const int n_coarse = n_mid / ERNIE_PHOTON_C;
+  std::vector<uint16_t> h_coarse(static_cast<size_t>(n_coarse) * 4ULL * ERNIE_PHOTON_H);
+  std::vector<float> h_bar(static_cast<size_t>(n_mid) * ERNIE_PHOTON_H);
+  std::vector<float> h_mean(static_cast<size_t>(n_coarse) * ERNIE_PHOTON_H);
+  std::vector<float> h_blk(static_cast<size_t>(n_mid / 128) * ERNIE_PHOTON_H);
+  ErniePhotonAdapter::fast_rmspool_c8(h_l2.data(), n_mid, photon_->collapse_w(),
+                                      h_coarse.data(), h_bar.data(), h_mean.data(), h_blk.data());
+  auto t3 = std::chrono::steady_clock::now();
+  tel.ms_pool = std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+  photon_tdoc_ = nullptr;
+  photon_comp_start_ = N_FRONT;
+  photon_n_mid_ = n_mid;
+  photon_hbar_ = h_bar.data();
+  photon_hmean_ = h_mean.data();
+  photon_hblk_ = h_blk.data();
+  const int max_c_chunk = std::max(16, (cfg_.max_batch_tokens / 16) * 16);
+  for (int c_off = 0; c_off < n_coarse; c_off += max_c_chunk) {
+    int tc = std::min(max_c_chunk, n_coarse - c_off);
+    photon_chunk_tok_off_ = c_off * ERNIE_PHOTON_C;
+    std::vector<int32_t> pos(static_cast<size_t>(tc)), dsl(static_cast<size_t>(tc));
+    for (int m = 0; m < tc; ++m) {
+      int p = N_FRONT + (c_off + m) * ERNIE_PHOTON_C + 4;
+      pos[static_cast<size_t>(m)] = p;
+      dsl[static_cast<size_t>(m)] = p;
+    }
+    int max_k_end = N_FRONT + (c_off + tc) * ERNIE_PHOTON_C;
+    run_photon_l3_l42_from_res(seq_id, h_coarse.data() + static_cast<size_t>(c_off) * 4ULL * ERNIE_PHOTON_H,
+                               tc, pos, dsl, max_k_end, /*mode=*/2);
+  }
+  photon_hbar_ = photon_hmean_ = photon_hblk_ = nullptr;
+  auto t4 = std::chrono::steady_clock::now();
+  tel.ms_stage2 = std::chrono::duration<double, std::milli>(t4 - t3).count();
+
+  if (cfg_.photon_dsa_budget > 0) {
+    int sel_toks = 0;
+    auto islands = ErniePhotonAdapter::select_dsa_islands(
+        prompt_ids.data(), N, N_FRONT, n_mid, cfg_.photon_dsa_budget, 16, &sel_toks);
+    tel.dsa_islands = static_cast<int>(islands.size());
+    tel.dsa_toks = sel_toks;
+    // Pack multiple islands into <= swa_cap (256-tok) batches so all islands share a single 40L weight sweep!
+    size_t idx_i = 0;
+    while (idx_i < islands.size()) {
+      std::vector<uint16_t> b_hl2;
+      std::vector<int32_t> b_pos, b_dsl, b_loc;
+      int b_max_k = 0;
+      while (idx_i < islands.size()) {
+        const auto& isl = islands[idx_i];
+        int off_in_mid = isl.start - N_FRONT;
+        if (off_in_mid < 0 || off_in_mid + isl.len > n_mid) { ++idx_i; continue; }
+        if (!b_pos.empty() && static_cast<int>(b_pos.size()) + isl.len > kv_.swa_cap) break;
+        const size_t prev_sz = b_hl2.size();
+        const size_t add_el = static_cast<size_t>(isl.len) * 4ULL * ERNIE_PHOTON_H;
+        b_hl2.resize(prev_sz + add_el);
+        std::memcpy(b_hl2.data() + prev_sz,
+                    h_l2.data() + static_cast<size_t>(off_in_mid) * 4ULL * ERNIE_PHOTON_H,
+                    add_el * 2ULL);
+        for (int j = 0; j < isl.len; ++j) {
+          b_pos.push_back(isl.start + j);
+          b_dsl.push_back(isl.start + j);
+          b_loc.push_back(j);
+        }
+        b_max_k = std::max(b_max_k, isl.start + isl.len);
+        ++idx_i;
+      }
+      if (!b_pos.empty()) {
+        run_photon_l3_l42_from_res(seq_id, b_hl2.data(), static_cast<int>(b_pos.size()),
+                                   b_pos, b_dsl, b_max_k, /*mode=*/3, &b_loc);
+      }
+    }
+  }
+  auto t5 = std::chrono::steady_clock::now();
+  tel.ms_dsa = std::chrono::duration<double, std::milli>(t5 - t4).count();
+
+  std::vector<int32_t> tail(prompt_ids.begin() + tail_start, prompt_ids.end());
+  int32_t first_tok = forward_step_ex(seq_id, tail, tail_start, /*capture_aux=*/use_dspark, false, nullptr);
+  last_prefill_chunk_len_ = n_tail;
+  if (use_dspark) {
+    int n_ctx = std::min({n_tail, last_prefill_chunk_len_, Ernie55Config::HCA_SWA_WINDOW, 256});
+    int off_ctx = N - n_ctx;
+    int aux_off = last_prefill_chunk_len_ - n_ctx;
+    precompute_draft_context_kv(seq_id, off_ctx, n_ctx, aux_off);
+  }
+  ctx_->sync();
+  auto t6 = std::chrono::steady_clock::now();
+  tel.ms_tail = std::chrono::duration<double, std::milli>(t6 - t5).count();
+  const double tot_ms = std::chrono::duration<double, std::milli>(t6 - t0).count();
+  std::printf("[ErniePhoton] N=%d (mid=%d) prefill=%.1f ms (%.0f tok/s) | front=%.0f st1=%.0f pool=%.0f st2=%.0f(skip=%.0f) dsa=%.0f(%d/%d) tail=%.0f\n",
+              N, n_mid, tot_ms, double(N) / (tot_ms / 1000.0),
+              tel.ms_front, tel.ms_stage1, tel.ms_pool, tel.ms_stage2, tel.ms_skipkv,
+              tel.ms_dsa, tel.dsa_islands, tel.dsa_toks, tel.ms_tail);
+  std::fflush(stdout);
+  return first_tok;
 }
 
 }  // namespace htr
