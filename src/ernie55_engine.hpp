@@ -315,6 +315,7 @@ class Ernie55Engine {
   void set_gpu_sparse_filter(bool on) { sf_override_ = on ? 1 : 0; }
   void print_and_reset_sf_stats(const char* tag) const;
   void set_v24_flags(bool mhc, bool hca, bool dsa) { use_e24_mhc_ = mhc; use_e24_hca_ = hca; use_e24_dsa_ = dsa; }
+  void set_v25_flags(bool moe_db) { use_e25_moe_db_ = moe_db; }
   bool run_gpu_sparse_filter(int T, int V, const float* deltas, double* out_gpu_ms = nullptr) const;
   bool run_dspark_draft_step_filtered_gpu(const std::vector<int32_t>& prev_toks,
                                           int step, int K, int B, int V,
@@ -431,6 +432,7 @@ class Ernie55Engine {
   HrxModule mod_mhc_v24_;
   HrxModule mod_hca_v24_;
   HrxModule mod_dsa_v24_;
+  HrxModule mod_db32k_v25_;
   bool has_mhc_prod_ = false;
   bool has_k5_prod_ = false;
   bool has_k5_splitk_ = false;
@@ -478,9 +480,11 @@ class Ernie55Engine {
   bool has_mhc_v24_ = false;
   bool has_hca_v24_ = false;
   bool has_dsa_v24_ = false;
+  bool has_db32k_v25_ = false;
   bool use_e24_mhc_ = true;
   bool use_e24_hca_ = true;
   bool use_e24_dsa_ = true;
+  bool use_e25_moe_db_ = true;
   bool has_p33_moe_ = false;
   bool has_p35_idx_ = false;
   int hca_layer_ord_[Ernie55Config::NUM_LAYERS]{};

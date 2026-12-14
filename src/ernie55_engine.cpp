@@ -212,6 +212,8 @@ bool Ernie55Engine::init() {
   has_mhc_v24_     = try_load_module("ernie_mhc_fused_v24.hsaco", mod_mhc_v24_);
   has_hca_v24_     = try_load_module("ernie_hca_v24.hsaco", mod_hca_v24_);
   has_dsa_v24_     = try_load_module("ernie_dsa_f16_v24.hsaco", mod_dsa_v24_);
+  has_db32k_v25_   = try_load_module("ernie_ops_db32k_v25.hsaco", mod_db32k_v25_);
+  if (const char* e = std::getenv("HTR_E25_MOE_DB")) use_e25_moe_db_ = (std::atoi(e) != 0);
   use_e24_mhc_     = (!std::getenv("HTR_E24_MHC") || std::atoi(std::getenv("HTR_E24_MHC")) != 0);
   use_e24_hca_     = (!std::getenv("HTR_E24_HCA") || std::atoi(std::getenv("HTR_E24_HCA")) != 0);
   use_e24_dsa_     = (!std::getenv("HTR_E24_DSA") || std::atoi(std::getenv("HTR_E24_DSA")) != 0);
@@ -923,16 +925,22 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
       if (gpu_slots > 0) {
         struct { int32_t M, K; } wargs{H_MOE, H_MOE};
         const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
+        const bool use_v25_fb = (has_p33_moe_ && has_db32k_v25_ && use_e25_moe_db_);
         HrxModule& moe_mod = has_p33_moe_ ? mod_p33_moe_ : mod_p30_moe_;
-        const char* k13_lg = has_p33_moe_
-            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33bp_gpu_w32soa4_bf16"
-            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_opt_gpu_w32soa4_bf16";
+        HrxModule& moe_lg_mod = use_v25_fb ? mod_db32k_v25_ : moe_mod;
+        const char* k13_lg = use_v25_fb
+            ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_v25_db_bf16"
+            : (has_p33_moe_
+                ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33bp_gpu_w32soa4_bf16"
+                : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_opt_gpu_w32soa4_bf16");
         const char* k13_sm = has_p33_moe_
             ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_p33_gpu_w32soa4_bf16"
             : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_opt_gpu_w32soa4_bf16";
-        const char* k2_lg = has_p33_moe_
-            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33bp_gpu_w32soa4_bf16"
-            : "htr_k3_moe_prefill_wmma_iu8_bn256_t128_opt_gpu_w32soa4_bf16";
+        const char* k2_lg = use_v25_fb
+            ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_v25_db_bf16"
+            : (has_p33_moe_
+                ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33bp_gpu_w32soa4_bf16"
+                : "htr_k3_moe_prefill_wmma_iu8_bn256_t128_opt_gpu_w32soa4_bf16");
         const char* k2_sm = has_p33_moe_
             ? "htr_k3_moe_prefill_wmma_iu8_bn256_t64_p33_gpu_w32soa4_bf16"
             : "htr_k3_moe_prefill_wmma_iu8_bn256_t64_opt_gpu_w32soa4_bf16";
@@ -950,7 +958,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
             scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
             scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
             scratch_.attn_out.ref(), scratch_.moe_num_grp.ref(4)};
-        if (G_lg > 0) ctx_->dispatch(moe_mod, k13_lg, H_MOE / 128, static_cast<uint32_t>(G_lg), 1, wr13_lg, 16, &wargs, sizeof(wargs));
+        if (G_lg > 0) ctx_->dispatch(moe_lg_mod, k13_lg, H_MOE / 128, static_cast<uint32_t>(G_lg), 1, wr13_lg, 16, &wargs, sizeof(wargs));
         if (G_sm > 0) ctx_->dispatch(moe_mod, k13_sm, H_MOE / 128, static_cast<uint32_t>(G_sm), 1, wr13_sm, 16, &wargs, sizeof(wargs));
         sp_mark(sp_w13);
         hrx_buffer_ref_t qr2[4] = {
@@ -970,7 +978,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
             scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
             scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
             scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
-        if (G_lg > 0) ctx_->dispatch(moe_mod, k2_lg, H_MOE / 256, static_cast<uint32_t>(G_lg), 1, wr2_lg, 12, &wargs, sizeof(wargs));
+        if (G_lg > 0) ctx_->dispatch(moe_lg_mod, k2_lg, H_MOE / 256, static_cast<uint32_t>(G_lg), 1, wr2_lg, 12, &wargs, sizeof(wargs));
         if (G_sm > 0) ctx_->dispatch(moe_mod, k2_sm, H_MOE / 256, static_cast<uint32_t>(G_sm), 1, wr2_sm, 12, &wargs, sizeof(wargs));
         sp_mark(sp_w2);
         ctx_->flush();
@@ -1110,25 +1118,29 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
         }();
         static const bool use_p33_full = (std::getenv("HTR_P33_FULL") && std::atoi(std::getenv("HTR_P33_FULL")) != 0);
         const bool use_p33 = (has_p33_moe_ && use_p33_env);
+        const bool use_v25_moe = (use_p33 && !use_p33_full && has_db32k_v25_ && use_e25_moe_db_);
         HrxModule& moe_mod = use_p33 ? mod_p33_moe_ : mod_p30_moe_;
+        HrxModule& moe_lg_mod = use_v25_moe ? mod_db32k_v25_ : moe_mod;
         const char* k13_lg_nm = !use_p33
             ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_opt_gpu_w32soa4_bf16"
+            : (use_v25_moe  ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_v25_db_bf16"
             : (use_p33_full ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33full_gpu_w32soa4_bf16"
-                            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33bp_gpu_w32soa4_bf16");
+                            : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t128_p33bp_gpu_w32soa4_bf16"));
         const char* k13_sm_nm = use_p33
             ? "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_p33_gpu_w32soa4_bf16"
             : "htr_k3_moe_prefill_w1w3_situ_fwht_iu8_t64_opt_gpu_w32soa4_bf16";
         const char* k2_lg_nm = !use_p33
             ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_opt_gpu_w32soa4_bf16"
+            : (use_v25_moe  ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_v25_db_bf16"
             : (use_p33_full ? "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33full_gpu_w32soa4_bf16"
-                            : "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33bp_gpu_w32soa4_bf16");
+                            : "htr_k3_moe_prefill_wmma_iu8_bn256_t128_p33bp_gpu_w32soa4_bf16"));
         const char* k2_sm_nm = use_p33
             ? "htr_k3_moe_prefill_wmma_iu8_bn256_t64_p33_gpu_w32soa4_bf16"
             : "htr_k3_moe_prefill_wmma_iu8_bn256_t64_opt_gpu_w32soa4_bf16";
         double sp_w13_lg = 0, sp_w13_sm = 0, sp_w13_xs = 0, sp_q2 = 0, sp_w2_lg = 0, sp_w2_sm = 0, sp_w2_xs = 0;
         const size_t xs_boff = static_cast<size_t>(xs_base) * 4ULL;
         const uint32_t max_g_xs = static_cast<uint32_t>(std::min(512, nslots));
-        ctx_->dispatch(moe_mod, k13_lg_nm, H_MOE / 128, max_g_lg, 1, wr13_i8, 16, &wargs, sizeof(wargs));
+        ctx_->dispatch(moe_lg_mod, k13_lg_nm, H_MOE / 128, max_g_lg, 1, wr13_i8, 16, &wargs, sizeof(wargs));
         sp_mark(sp_w13_lg);
         ctx_->dispatch(moe_mod, k13_sm_nm, H_MOE / 128, max_g_sm, 1, wr13_sm_i8, 16, &wargs, sizeof(wargs));
         sp_mark(sp_w13_sm);
@@ -1164,7 +1176,7 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
             scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff),
             scratch_.moe_grp_cnt.ref(sm_boff), scratch_.moe_sorted.ref(),
             scratch_.vha_out.ref(), scratch_.moe_num_grp.ref(4)};
-        ctx_->dispatch(moe_mod, k2_lg_nm, H_MOE / 256, max_g_lg, 1, wr2_i8, 12, &wargs, sizeof(wargs));
+        ctx_->dispatch(moe_lg_mod, k2_lg_nm, H_MOE / 256, max_g_lg, 1, wr2_i8, 12, &wargs, sizeof(wargs));
         sp_mark(sp_w2_lg);
         ctx_->dispatch(moe_mod, k2_sm_nm, H_MOE / 256, max_g_sm, 1, wr2_sm_i8, 12, &wargs, sizeof(wargs));
         sp_mark(sp_w2_sm);
