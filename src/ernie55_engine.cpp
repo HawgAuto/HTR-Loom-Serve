@@ -178,6 +178,7 @@ bool Ernie55Engine::init() {
   has_moe_dedup_  = try_load_module("ernie_ops_moe_dedup.hsaco", mod_moe_dedup_);
   has_moe_dedup8_ = try_load_module("ernie_ops_moe_dedup8.hsaco", mod_moe_dedup8_);
   has_moe_dedup16_ = try_load_module("ernie_ops_moe_dedup16.hsaco", mod_moe_dedup16_);
+  has_moe_wmma16_  = try_load_module("ernie_ops_moe_wmma16.hsaco", mod_moe_wmma16_);
   has_sparse_filter_ = try_load_module("ernie_ops_sparse_filter.hsaco", mod_sparse_filter_);
   has_c128_idx_   = try_load_module("ernie_ops_c128_indexer.hsaco", mod_c128_idx_);
   has_bf16_wmma_  = try_load_module("ernie_ops_bf16_wmma.hsaco", mod_bf16_wmma_);
@@ -1452,8 +1453,14 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
         ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w1w3_situ_w32soa4_bf16",
                        H_MOE / 128, max_g8, 1, d_w13_8, 15, &da0, sizeof(da0));
         if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w1w3_situ_w32soa4_bf16",
-                       H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
+        static const bool use_e20_wmma16 = (!std::getenv("HTR_E20_WMMA16") || std::atoi(std::getenv("HTR_E20_WMMA16")) != 0);
+        if (has_moe_wmma16_ && use_e20_wmma16) {
+          ctx_->dispatch(mod_moe_wmma16_, "htr_k3_moe_wmma_dedup16_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
+        } else {
+          ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
+        }
         if (use_dag) ctx_->graph_fork_join();
         struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
         hrx_buffer_ref_t d_w2_4[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
@@ -1479,9 +1486,14 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
                        use_w2_bn256 ? "htr_k3_moe_gemv_dedup8_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
                        gx_w2, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
         if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup16_,
-                       use_w2_bn256 ? "htr_k3_moe_gemv_dedup16_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
-                       gx_w2, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+        if (has_moe_wmma16_ && use_e20_wmma16 && (H_MOE % 256) == 0) {
+          ctx_->dispatch(mod_moe_wmma16_, "htr_k3_moe_wmma_dedup16_w2_bn256_w32soa4_bf16",
+                         static_cast<uint32_t>(H_MOE / 256), max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+        } else {
+          ctx_->dispatch(mod_moe_dedup16_,
+                         use_w2_bn256 ? "htr_k3_moe_gemv_dedup16_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
+                         gx_w2, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+        }
         if (use_dag) ctx_->graph_fork_join();
       } else if (use_dedup8) {
         const int32_t sm_base = T * TOPK;
