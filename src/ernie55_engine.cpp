@@ -179,6 +179,8 @@ bool Ernie55Engine::init() {
   has_moe_dedup8_ = try_load_module("ernie_ops_moe_dedup8.hsaco", mod_moe_dedup8_);
   has_moe_dedup16_ = try_load_module("ernie_ops_moe_dedup16.hsaco", mod_moe_dedup16_);
   has_moe_wmma16_  = try_load_module("ernie_ops_moe_wmma16.hsaco", mod_moe_wmma16_);
+  has_moe_v22_     = try_load_module("ernie_ops_moe_v22.hsaco", mod_moe_v22_);
+  has_k5_splitk_v22_ = try_load_module("htr_k5_splitk_v22.hsaco", mod_k5_splitk_v22_);
   has_router_v21_  = try_load_module("ernie_ops_router_v21.hsaco", mod_router_v21_);
   has_mhc_v21_     = try_load_module("ernie_mhc_v21.hsaco", mod_mhc_v21_);
   has_hca_s1_v21_  = try_load_module("ernie_hca_s1_v21.hsaco", mod_hca_s1_v21_);
@@ -550,16 +552,29 @@ void Ernie55Engine::run_htr_k5_linear_ref(const HtrLinearWeight& w, hrx_buffer_r
     if (S > 1) {
       const int sk_slot = (xt_slot >= 0 && xt_slot <= 3) ? xt_slot : 0;
       const HrxBuffer& part_buf = scratch_.k5_sk_part[sk_slot];
+      static const bool use_e22_k5_t32sk = (!std::getenv("HTR_E22_K5_T32SK") || std::atoi(std::getenv("HTR_E22_K5_T32SK")) != 0);
       struct { int32_t T_d, M, K, kp; } sk_args{T, M_eff, w.N_in, nq / S};
       hrx_buffer_ref_t sk_refs[5] = {xt_buf.ref(), w.qweight.ref(), w.scales.ref(), w.sv.ref(), part_buf.ref()};
-      ctx_->dispatch(mod_k5_splitk_, "htr_k5_wmma_t16_sk_w32soa4_f32",
-                     static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>((T + 15) / 16),
-                     static_cast<uint32_t>(S), sk_refs, 5, &sk_args, sizeof(sk_args));
+      if (has_k5_splitk_v22_ && use_e22_k5_t32sk && T >= 17) {
+        ctx_->dispatch(mod_k5_splitk_v22_, "htr_k5_wmma_t32_sk_w32soa4_f32",
+                       static_cast<uint32_t>(M_eff / 128), 1u,
+                       static_cast<uint32_t>(S), sk_refs, 5, &sk_args, sizeof(sk_args));
+      } else {
+        ctx_->dispatch(mod_k5_splitk_, "htr_k5_wmma_t16_sk_w32soa4_f32",
+                       static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>((T + 15) / 16),
+                       static_cast<uint32_t>(S), sk_refs, 5, &sk_args, sizeof(sk_args));
+      }
       struct { int32_t T_d, M, S_d, add; } rd_args{T, M_eff, S, add_out ? 1 : 0};
       hrx_buffer_ref_t rd_refs[2] = {part_buf.ref(), out_bf16};
-      ctx_->dispatch(mod_k5_splitk_, "htr_k5_splitk_reduce_f32_to_bf16",
-                     static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>(T), 1,
-                     rd_refs, 2, &rd_args, sizeof(rd_args));
+      if (has_k5_splitk_v22_ && use_e22_k5_t32sk) {
+        ctx_->dispatch(mod_k5_splitk_v22_, "htr_k5_splitk_reduce_v2",
+                       static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>(T), 1,
+                       rd_refs, 2, &rd_args, sizeof(rd_args));
+      } else {
+        ctx_->dispatch(mod_k5_splitk_, "htr_k5_splitk_reduce_f32_to_bf16",
+                       static_cast<uint32_t>(M_eff / 128), static_cast<uint32_t>(T), 1,
+                       rd_refs, 2, &rd_args, sizeof(rd_args));
+      }
       return;
     }
   }
@@ -1457,121 +1472,221 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
         const uint32_t max_g16 = static_cast<uint32_t>((T * TOPK) / 9 + 1);
         struct { int32_t T_d, topk, sm; } p4816{T, TOPK, sm_base};
         ctx_->dispatch(mod_moe_dedup16_, "moe_plan_split4816_gpu", 1, 1, 1, prefs, 7, &p4816, sizeof(p4816));
-        struct { int32_t M, N, ips; } da0{H_MOE, H_MOE, 0};
-        hrx_buffer_ref_t d_w13_4[15] = {
-            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
-            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
-            scratch_.moe_lat.ref(), moe.w1_su.ref(),
-            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
-            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
-            scratch_.attn_out.ref()};
-        hrx_buffer_ref_t d_w13_8[15] = {
-            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
-            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
-            scratch_.moe_lat.ref(), moe.w1_su.ref(),
-            scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
-            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
-            scratch_.attn_out.ref()};
-        hrx_buffer_ref_t d_w13_16[15] = {
-            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
-            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
-            scratch_.moe_lat.ref(), moe.w1_su.ref(),
-            scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
-            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
-            scratch_.attn_out.ref()};
-        if (use_dag) ctx_->graph_fork_begin();
-        ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
-                       H_MOE / 128, max_g, 1, d_w13_4, 15, &da0, sizeof(da0));
-        if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w1w3_situ_w32soa4_bf16",
-                       H_MOE / 128, max_g8, 1, d_w13_8, 15, &da0, sizeof(da0));
-        if (use_dag) ctx_->graph_fork_branch();
         static const bool use_e20_wmma16 = (!std::getenv("HTR_E20_WMMA16") || std::atoi(std::getenv("HTR_E20_WMMA16")) != 0);
-        if (has_moe_wmma16_ && use_e20_wmma16) {
-          ctx_->dispatch(mod_moe_wmma16_, "htr_k3_moe_wmma_dedup16_w1w3_situ_w32soa4_bf16",
-                         H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
-        } else {
-          ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w1w3_situ_w32soa4_bf16",
-                         H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
-        }
-        if (use_dag) ctx_->graph_fork_join();
+        static const bool use_e22_moe_fwht = (!std::getenv("HTR_E22_MOE_FWHT") || std::atoi(std::getenv("HTR_E22_MOE_FWHT")) != 0);
+        const bool e22_16 = (has_moe_v22_ && use_e22_moe_fwht && has_moe_wmma16_ && use_e20_wmma16 && (H_MOE % 256) == 0);
+        struct { int32_t M, N, ips; } da0{H_MOE, H_MOE, 0};
         struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
-        hrx_buffer_ref_t d_w2_4[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
-                                       scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
-                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
-                                       scratch_.vha_out.ref()};
-        hrx_buffer_ref_t d_w2_8[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
-                                       scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
-                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
-                                       scratch_.vha_out.ref()};
-        hrx_buffer_ref_t d_w2_16[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
-                                        scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
-                                        scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
-                                        scratch_.vha_out.ref()};
         const bool use_w2_bn256 = (T >= 24 && (H_MOE % 256) == 0);
         const uint32_t gx_w2 = static_cast<uint32_t>(use_w2_bn256 ? (H_MOE / 256) : (H_MOE / 128));
-        if (use_dag) ctx_->graph_fork_begin();
-        ctx_->dispatch(mod_moe_dedup_,
-                       use_w2_bn256 ? "htr_k3_moe_gemv_dedup4_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
-                       gx_w2, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
-        if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup8_,
-                       use_w2_bn256 ? "htr_k3_moe_gemv_dedup8_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
-                       gx_w2, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
-        if (use_dag) ctx_->graph_fork_branch();
-        if (has_moe_wmma16_ && use_e20_wmma16 && (H_MOE % 256) == 0) {
-          ctx_->dispatch(mod_moe_wmma16_, "htr_k3_moe_wmma_dedup16_w2_bn256_w32soa4_bf16",
-                         static_cast<uint32_t>(H_MOE / 256), max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+        if (e22_16) {
+          hrx_buffer_ref_t d_w13_4[16] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+              scratch_.attn_out.ref(), moe.w2_su.ref()};
+          hrx_buffer_ref_t d_w13_8[16] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+              scratch_.attn_out.ref(), moe.w2_su.ref()};
+          hrx_buffer_ref_t d_w13_16[16] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
+              scratch_.attn_out.ref(), moe.w2_su.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup4_w1w3_situ_fwht_f16_w32soa4",
+                         H_MOE / 128, max_g, 1, d_w13_4, 16, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup8_w1w3_situ_fwht_f16_w32soa4",
+                         H_MOE / 128, max_g8, 1, d_w13_8, 16, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_wmma_dedup16_w1w3_situ_fwht_f16_w32soa4",
+                         H_MOE / 128, max_g16, 1, d_w13_16, 16, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_join();
+          hrx_buffer_ref_t d_w2_4[11] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                         scratch_.vha_out.ref()};
+          hrx_buffer_ref_t d_w2_8[11] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+                                         scratch_.vha_out.ref()};
+          hrx_buffer_ref_t d_w2_16[11] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+                                          scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
+                                          scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
+                                          scratch_.vha_out.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_v22_,
+                         use_w2_bn256 ? "htr_k3_moe_gemv_dedup4_w2_bn256_f16in_w32soa4_bf16" : "htr_k3_moe_gemv_dedup4_w2_bn128_f16in_w32soa4_bf16",
+                         gx_w2, max_g, 1, d_w2_4, 11, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_v22_,
+                         use_w2_bn256 ? "htr_k3_moe_gemv_dedup8_w2_bn256_f16in_w32soa4_bf16" : "htr_k3_moe_gemv_dedup8_w2_bn128_f16in_w32soa4_bf16",
+                         gx_w2, max_g8, 1, d_w2_8, 11, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_wmma_dedup16_w2_bn256_f16in_w32soa4_bf16",
+                         static_cast<uint32_t>(H_MOE / 256), max_g16, 1, d_w2_16, 11, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_join();
         } else {
-          ctx_->dispatch(mod_moe_dedup16_,
-                         use_w2_bn256 ? "htr_k3_moe_gemv_dedup16_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
-                         gx_w2, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+          hrx_buffer_ref_t d_w13_4[15] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+              scratch_.attn_out.ref()};
+          hrx_buffer_ref_t d_w13_8[15] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+              scratch_.attn_out.ref()};
+          hrx_buffer_ref_t d_w13_16[15] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
+              scratch_.attn_out.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w13_4, 15, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g8, 1, d_w13_8, 15, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_branch();
+          if (has_moe_wmma16_ && use_e20_wmma16) {
+            ctx_->dispatch(mod_moe_wmma16_, "htr_k3_moe_wmma_dedup16_w1w3_situ_w32soa4_bf16",
+                           H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
+          } else {
+            ctx_->dispatch(mod_moe_dedup16_, "htr_k3_moe_gemv_dedup16_w1w3_situ_w32soa4_bf16",
+                           H_MOE / 128, max_g16, 1, d_w13_16, 15, &da0, sizeof(da0));
+          }
+          if (use_dag) ctx_->graph_fork_join();
+          hrx_buffer_ref_t d_w2_4[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                         scratch_.vha_out.ref()};
+          hrx_buffer_ref_t d_w2_8[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(sm_boff1), scratch_.moe_grp_off.ref(sm_boff1), scratch_.moe_grp_cnt.ref(sm_boff1),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+                                         scratch_.vha_out.ref()};
+          hrx_buffer_ref_t d_w2_16[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                          scratch_.moe_grp_e.ref(sm_boff2), scratch_.moe_grp_off.ref(sm_boff2), scratch_.moe_grp_cnt.ref(sm_boff2),
+                                          scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(8),
+                                          scratch_.vha_out.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_dedup_,
+                         use_w2_bn256 ? "htr_k3_moe_gemv_dedup4_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
+                         gx_w2, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_dedup8_,
+                         use_w2_bn256 ? "htr_k3_moe_gemv_dedup8_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
+                         gx_w2, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_branch();
+          if (has_moe_wmma16_ && use_e20_wmma16 && (H_MOE % 256) == 0) {
+            ctx_->dispatch(mod_moe_wmma16_, "htr_k3_moe_wmma_dedup16_w2_bn256_w32soa4_bf16",
+                           static_cast<uint32_t>(H_MOE / 256), max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+          } else {
+            ctx_->dispatch(mod_moe_dedup16_,
+                           use_w2_bn256 ? "htr_k3_moe_gemv_dedup16_w2_bn256_w32soa4_bf16" : "htr_k3_moe_gemv_dedup16_w32soa4_bf16",
+                           gx_w2, max_g16, 1, d_w2_16, 12, &da1, sizeof(da1));
+          }
+          if (use_dag) ctx_->graph_fork_join();
         }
-        if (use_dag) ctx_->graph_fork_join();
       } else if (use_dedup8) {
+        static const bool use_e22_moe_fwht = (!std::getenv("HTR_E22_MOE_FWHT") || std::atoi(std::getenv("HTR_E22_MOE_FWHT")) != 0);
         const int32_t sm_base = T * TOPK;
         const size_t sm_boff = static_cast<size_t>(sm_base) * 4ULL;
         const uint32_t max_g8 = static_cast<uint32_t>((T * TOPK) / 5 + 1);
         struct { int32_t T_d, topk, sm; } p48{T, TOPK, sm_base};
         ctx_->dispatch(mod_moe_dedup8_, "moe_plan_split48_gpu", 1, 1, 1, prefs, 7, &p48, sizeof(p48));
         struct { int32_t M, N, ips; } da0{H_MOE, H_MOE, 0};
-        hrx_buffer_ref_t d_w13_4[15] = {
-            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
-            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
-            scratch_.moe_lat.ref(), moe.w1_su.ref(),
-            scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
-            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
-            scratch_.attn_out.ref()};
-        hrx_buffer_ref_t d_w13_8[15] = {
-            moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
-            moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
-            scratch_.moe_lat.ref(), moe.w1_su.ref(),
-            scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff), scratch_.moe_grp_cnt.ref(sm_boff),
-            scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
-            scratch_.attn_out.ref()};
-        if (use_dag) ctx_->graph_fork_begin();
-        ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
-                       H_MOE / 128, max_g, 1, d_w13_4, 15, &da0, sizeof(da0));
-        if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w1w3_situ_w32soa4_bf16",
-                       H_MOE / 128, max_g8, 1, d_w13_8, 15, &da0, sizeof(da0));
-        if (use_dag) ctx_->graph_fork_join();
         struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
-        hrx_buffer_ref_t d_w2_4[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
-                                       scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
-                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
-                                       scratch_.vha_out.ref()};
-        hrx_buffer_ref_t d_w2_8[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
-                                       scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff), scratch_.moe_grp_cnt.ref(sm_boff),
-                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
-                                       scratch_.vha_out.ref()};
-        if (use_dag) ctx_->graph_fork_begin();
-        ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
-                       H_MOE / 128, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
-        if (use_dag) ctx_->graph_fork_branch();
-        ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
-                       H_MOE / 128, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
-        if (use_dag) ctx_->graph_fork_join();
+        if (has_moe_v22_ && use_e22_moe_fwht) {
+          hrx_buffer_ref_t d_w13_4[16] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+              scratch_.attn_out.ref(), moe.w2_su.ref()};
+          hrx_buffer_ref_t d_w13_8[16] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff), scratch_.moe_grp_cnt.ref(sm_boff),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+              scratch_.attn_out.ref(), moe.w2_su.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup4_w1w3_situ_fwht_f16_w32soa4",
+                         H_MOE / 128, max_g, 1, d_w13_4, 16, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup8_w1w3_situ_fwht_f16_w32soa4",
+                         H_MOE / 128, max_g8, 1, d_w13_8, 16, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_join();
+          hrx_buffer_ref_t d_w2_4[11] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                         scratch_.vha_out.ref()};
+          hrx_buffer_ref_t d_w2_8[11] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff), scratch_.moe_grp_cnt.ref(sm_boff),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+                                         scratch_.vha_out.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup4_w2_bn128_f16in_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w2_4, 11, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup8_w2_bn128_f16in_w32soa4_bf16",
+                         H_MOE / 128, max_g8, 1, d_w2_8, 11, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_join();
+        } else {
+          hrx_buffer_ref_t d_w13_4[15] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+              scratch_.attn_out.ref()};
+          hrx_buffer_ref_t d_w13_8[15] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff), scratch_.moe_grp_cnt.ref(sm_boff),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+              scratch_.attn_out.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w13_4, 15, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w1w3_situ_w32soa4_bf16",
+                         H_MOE / 128, max_g8, 1, d_w13_8, 15, &da0, sizeof(da0));
+          if (use_dag) ctx_->graph_fork_join();
+          hrx_buffer_ref_t d_w2_4[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                         scratch_.vha_out.ref()};
+          hrx_buffer_ref_t d_w2_8[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                         scratch_.moe_grp_e.ref(sm_boff), scratch_.moe_grp_off.ref(sm_boff), scratch_.moe_grp_cnt.ref(sm_boff),
+                                         scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(4),
+                                         scratch_.vha_out.ref()};
+          if (use_dag) ctx_->graph_fork_begin();
+          ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w2_4, 12, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_branch();
+          ctx_->dispatch(mod_moe_dedup8_, "htr_k3_moe_gemv_dedup8_w32soa4_bf16",
+                         H_MOE / 128, max_g8, 1, d_w2_8, 12, &da1, sizeof(da1));
+          if (use_dag) ctx_->graph_fork_join();
+        }
       } else {
       ctx_->dispatch(mod_moe_dedup_, "moe_plan_bucket4_gpu", 1, 1, 1, prefs, 7, &pargs, sizeof(pargs));
       const char* k_ded = (moe.expert_K == 2)
@@ -1586,12 +1701,38 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
             scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
             scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
             scratch_.attn_out.ref()};
-        if (moe.expert_K == 3) {
-          ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
-                         H_MOE / 128, max_g, 1, d_w13, 15, &da0, sizeof(da0));
+        static const bool use_e22_moe_fwht = (!std::getenv("HTR_E22_MOE_FWHT") || std::atoi(std::getenv("HTR_E22_MOE_FWHT")) != 0);
+        if (moe.expert_K == 3 && has_moe_v22_ && use_e22_moe_fwht) {
+          hrx_buffer_ref_t d_w13_v22[16] = {
+              moe.w1_qw.ref(), moe.w1_sc.ref(), moe.w1_sv.ref(),
+              moe.w3_qw.ref(), moe.w3_sc.ref(), moe.w3_sv.ref(),
+              scratch_.moe_lat.ref(), moe.w1_su.ref(),
+              scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+              scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+              scratch_.attn_out.ref(), moe.w2_su.ref()};
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup4_w1w3_situ_fwht_f16_w32soa4",
+                         H_MOE / 128, max_g, 1, d_w13_v22, 16, &da0, sizeof(da0));
+          struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
+          hrx_buffer_ref_t d_w2_v22[11] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_sv.ref(),
+                                           scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                           scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                           scratch_.vha_out.ref()};
+          ctx_->dispatch(mod_moe_v22_, "htr_k3_moe_gemv_dedup4_w2_bn128_f16in_w32soa4_bf16",
+                         H_MOE / 128, max_g, 1, d_w2_v22, 11, &da1, sizeof(da1));
         } else {
-          ctx_->dispatch(mod_p29_dspark_, "htr_k2_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
-                         H_MOE / 128, max_g, 1, d_w13, 15, &da0, sizeof(da0));
+          if (moe.expert_K == 3) {
+            ctx_->dispatch(mod_moe_dedup_, "htr_k3_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                           H_MOE / 128, max_g, 1, d_w13, 15, &da0, sizeof(da0));
+          } else {
+            ctx_->dispatch(mod_p29_dspark_, "htr_k2_moe_gemv_dedup4_w1w3_situ_w32soa4_bf16",
+                           H_MOE / 128, max_g, 1, d_w13, 15, &da0, sizeof(da0));
+          }
+          struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
+          hrx_buffer_ref_t d_w2[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                       scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                       scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                       scratch_.vha_out.ref()};
+          ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w2, 12, &da1, sizeof(da1));
         }
       } else {
         hrx_buffer_ref_t d_w1[12] = {moe.w1_qw.ref(), scratch_.moe_lat.ref(), moe.w1_sc.ref(), moe.w1_su.ref(), moe.w1_sv.ref(),
@@ -1608,13 +1749,13 @@ void Ernie55Engine::run_moe_layer(const MoeWeights& moe, const HrxBuffer& x_bf16
         ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w3, 12, &da0, sizeof(da0));
         if (use_dag) ctx_->graph_fork_join();
         run_situ_and_mul(scratch_.attn_out, scratch_.vha_out, scratch_.attn_out, T * TOPK * H_MOE);
+        struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
+        hrx_buffer_ref_t d_w2[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
+                                     scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
+                                     scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
+                                     scratch_.vha_out.ref()};
+        ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w2, 12, &da1, sizeof(da1));
       }
-      struct { int32_t M, N, ips; } da1{H_MOE, H_MOE, 1};
-      hrx_buffer_ref_t d_w2[12] = {moe.w2_qw.ref(), scratch_.attn_out.ref(), moe.w2_sc.ref(), moe.w2_su.ref(), moe.w2_sv.ref(),
-                                   scratch_.moe_grp_e.ref(), scratch_.moe_grp_off.ref(), scratch_.moe_grp_cnt.ref(),
-                                   scratch_.moe_sorted.ref(), scratch_.moe_sorted_tk.ref(), scratch_.moe_num_grp.ref(),
-                                   scratch_.vha_out.ref()};
-      ctx_->dispatch(mod_moe_dedup_, k_ded, H_MOE / 128, max_g, 1, d_w2, 12, &da1, sizeof(da1));
       }
     } else {
     // Decode path (fused su+FWHT128 prologue into 4 KiB LDS + fused epilogue!)
