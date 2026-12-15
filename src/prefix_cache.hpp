@@ -58,14 +58,16 @@ class Ernie55PrefixCache {
   // Restore exact KV state for prompt_ids[0..prefix_len) into kv[seq_id].
   // Pins immutable entry under lock and runs all H2D copies outside the mutex.
   bool restore(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
-               Ernie55KvCache& kv, int seq_id, int* out_draft_anchor_len = nullptr);
+               Ernie55KvCache& kv, int seq_id, int* out_draft_anchor_len = nullptr,
+               bool* out_is_photon = nullptr);
 
   // Save exact KV state for prompt_ids[0..prefix_len) from kv[seq_id] (prefix_len > 0 and % 128 == 0).
   // Reuses already-resident 128-token prefix blocks with zero allocation and zero D2H copy.
   // Checks admission budget before any allocation or D2H copy; performs copies outside the mutex.
   // Assumes caller has synced GPU writes to kv[seq_id] before calling.
   void save(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
-            const Ernie55KvCache& kv, int seq_id, int draft_anchor_len = 0);
+            const Ernie55KvCache& kv, int seq_id, int draft_anchor_len = 0,
+            bool is_photon = false);
 
   void set_max_bytes(size_t max_bytes);
   void clear();
@@ -151,6 +153,7 @@ class Ernie55PrefixCache {
     std::vector<int32_t> tokens;
     int prefix_len = 0;
     int draft_anchor_len = 0;
+    bool is_photon = false;
     size_t leaf_bytes = 0;
     size_t standalone_bytes = 0;
     std::vector<KvBlockPtr> blocks;

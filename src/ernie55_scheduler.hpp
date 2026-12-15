@@ -66,6 +66,13 @@ class Ernie55Scheduler {
     int think_limit = 0;
     int think_used = 0;
     std::vector<int32_t> forced_close_ids;
+    // PHOTON Mid-<think> Hop-2 Lazy Island Refresh state
+    bool is_photon = false;
+    bool photon_in_think = false;
+    int photon_hop2_budget = 0;
+    int photon_hop2_next_idx = 0;
+    std::vector<int> photon_hop2_triggers;
+    std::vector<int32_t> hop2_toks;
   };
 
   void worker_loop();

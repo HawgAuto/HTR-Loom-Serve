@@ -497,7 +497,8 @@ int Ernie55PrefixCache::lookup_longest(const std::vector<int32_t>& prompt_ids, i
 }
 
 void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
-                              const Ernie55KvCache& kv, int seq_id, int draft_anchor_len) {
+                              const Ernie55KvCache& kv, int seq_id, int draft_anchor_len,
+                              bool is_photon) {
   if (prefix_len < 128 || (prefix_len & 127) != 0) return;
   if (prefix_len > static_cast<int>(prompt_ids.size()) || prefix_len > kv.max_seq_len) return;
   if (seq_id < 0 || seq_id >= kv.max_seqs) return;
@@ -549,6 +550,7 @@ void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>&
   // Perform all allocations and D2H copies OUTSIDE mu_.
   auto e = std::make_shared<Entry>();
   e->prefix_len = prefix_len;
+  e->is_photon = is_photon;
   e->tokens.assign(prompt_ids.begin(), prompt_ids.begin() + prefix_len);
   e->key = PrefixKey{save_epoch, kStateVersion, prefix_len, block_hashes.back()};
   e->leaf_bytes = 0;
@@ -728,7 +730,8 @@ void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>&
 }
 
 bool Ernie55PrefixCache::restore(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
-                                 Ernie55KvCache& kv, int seq_id, int* out_draft_anchor_len) {
+                                 Ernie55KvCache& kv, int seq_id, int* out_draft_anchor_len,
+                                 bool* out_is_photon) {
   if (prefix_len < 128 || (prefix_len & 127) != 0) return false;
   if (prefix_len > static_cast<int>(prompt_ids.size()) || prefix_len > kv.max_seq_len) return false;
   if (seq_id < 0 || seq_id >= kv.max_seqs) return false;
@@ -838,6 +841,7 @@ bool Ernie55PrefixCache::restore(const HrxContext& ctx, const std::vector<int32_
     if (ok) restored_anc = e.draft_anchor_len;
   }
   if (out_draft_anchor_len) *out_draft_anchor_len = restored_anc;
+  if (out_is_photon) *out_is_photon = e.is_photon;
 
   stat_restore_hits_.fetch_add(1, std::memory_order_relaxed);
   return true;

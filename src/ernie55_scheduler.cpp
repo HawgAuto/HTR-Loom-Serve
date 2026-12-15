@@ -94,6 +94,14 @@ bool Ernie55Scheduler::emit_token(const std::shared_ptr<Job>& job, int32_t tok) 
       ++job->think_used;
     }
   }
+  if (job->is_photon && job->photon_in_think) {
+    if (eng_.tokenizer().think_end_id() >= 0 && tok == eng_.tokenizer().think_end_id()) {
+      job->photon_in_think = false;
+      eng_.set_photon_live_dsa_active(job->seq_id, false);
+    } else if (job->hop2_toks.size() < 2048) {
+      job->hop2_toks.push_back(tok);
+    }
+  }
   {
     auto& sm = ServeMetrics::get();
     const auto now = std::chrono::steady_clock::now();
@@ -270,6 +278,41 @@ void Ernie55Scheduler::worker_loop() {
         }
         job->cur_pos = job->stats.prompt_tokens;
         job->next_tok = first_tok;
+        job->is_photon = pf_cur.is_photon;
+        int hops = eng_.photon_hops();
+        if (const char* eh = std::getenv("HTR_PHOTON_HOPS")) hops = std::atoi(eh);
+        if (const char* e2 = std::getenv("HTR_PHOTON_HOP2")) {
+          if (std::atoi(e2) == 0) hops = std::min(hops, 1);
+          else if (hops < 2) hops = 2;
+        }
+        eng_.set_photon_live_dsa_active(job->seq_id, false);
+        if (job->is_photon && eng_.photon_enabled() && hops >= 2) {
+          job->photon_in_think = true;
+          job->photon_hop2_budget = 2560;
+          if (const char* hb = std::getenv("HTR_PHOTON_HOP2_BUDGET")) {
+            job->photon_hop2_budget = std::max(0, std::atoi(hb));
+          }
+          if (const char* ha = std::getenv("HTR_PHOTON_HOP2_AT")) {
+            std::string trig_s(ha);
+            size_t p0 = 0;
+            while (p0 < trig_s.size()) {
+              size_t comma = trig_s.find(',', p0);
+              std::string part = (comma == std::string::npos) ? trig_s.substr(p0) : trig_s.substr(p0, comma - p0);
+              int tv = std::atoi(part.c_str());
+              if (tv >= 32) job->photon_hop2_triggers.push_back(tv);
+              if (comma == std::string::npos) break;
+              p0 = comma + 1;
+            }
+          } else {
+            // hops=2 -> 1 mid-<think> hop (160); hops=3 -> 2 mid-<think> hops (160, 480); hops>=4 -> 3 (160, 480, 1024)
+            static constexpr int DEF_TRIGS[3] = {160, 480, 1024};
+            const int n_extra = std::min(3, hops - 1);
+            for (int ti = 0; ti < n_extra; ++ti) job->photon_hop2_triggers.push_back(DEF_TRIGS[ti]);
+          }
+          if (!job->photon_hop2_triggers.empty()) {
+            eng_.set_photon_live_dsa_active(job->seq_id, true);
+          }
+        }
         if (!std::getenv("HTR_DUAL_SAM") || std::atoi(std::getenv("HTR_DUAL_SAM")) != 0) {
           job->sam = std::make_unique<SuffixDraftMatcher>();
           job->sam->push_many(job->req.prompt_ids.data(), job->req.prompt_ids.size());
@@ -345,6 +388,20 @@ void Ernie55Scheduler::worker_loop() {
       }
       active.swap(still_alive);
       if (active.empty()) continue;
+      for (auto& j : active) {
+        if (j->is_photon && j->photon_in_think &&
+            j->photon_hop2_next_idx < static_cast<int>(j->photon_hop2_triggers.size())) {
+          const int trig = j->photon_hop2_triggers[static_cast<size_t>(j->photon_hop2_next_idx)];
+          if (static_cast<int>(j->hop2_toks.size()) >= trig) {
+            eng_.refresh_photon_hop2_islands(j->seq_id, j->req.prompt_ids, j->hop2_toks,
+                                             j->cur_pos, j->photon_hop2_budget);
+            ++j->photon_hop2_next_idx;
+            if (j->photon_hop2_next_idx >= static_cast<int>(j->photon_hop2_triggers.size())) {
+              eng_.set_photon_live_dsa_active(j->seq_id, false);
+            }
+          }
+        }
+      }
     }
 
     const int B = static_cast<int>(active.size());

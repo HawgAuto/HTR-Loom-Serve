@@ -36,7 +36,8 @@ struct EngineConfig {
   int dspark_k = 0;            // 0 = disabled, 5 = ERNIE-5.5 DSpark 3L K=2 speculation
   std::string photon_adapter_path;
   int photon_min_len = 8192;
-  int photon_dsa_budget = 1024;
+  int photon_dsa_budget = 0;   // 0 = auto-scale 1024..3072 (~3% n_mid), <0 = off, >0 = exact
+  int photon_hops = 1;         // 0=Stage 2a only, 1=Prefill islands, 2=+1 think hop, 3=+2 think hops (up to 4)
   bool dspark_shortlist = true; // Adaptive 65K draft lm_head+Markov shortlist (auto-full 201K on tok>=65536)
   int io_threads = 8;
 };
@@ -89,6 +90,8 @@ struct Ernie55Scratchpad {
   static constexpr int C128_MAX_SAVE_T = 64;
   static constexpr int IDX_SCORE_TILE = 512;
   HrxBuffer dsa_idx;       // [T, 2176] i32
+  HrxBuffer dsa_idx_l7;    // [8, 2176] i32 (L7 exact live demand-paging capture, 69 KiB)
+  HrxBuffer dsa_lens_l7;   // [8] i32
   // HCA c128 compressor scratch (37 target HCA layers)
   HrxBuffer comp_kv_in;        // [T, 512] bf16
   HrxBuffer comp_gate_in;      // [T, 512] bf16
@@ -190,11 +193,15 @@ struct BatchGraphKey {
 struct PhotonTeacherDoc {
   int n_front = 0;
   int n_mid = 0;
-  std::vector<uint16_t> h_l2;             // [n_mid, 4, 4096] BF16 (exact post-L2 mHC state)
-  std::vector<uint16_t> dsa_teacher[ERNIE_PHOTON_N_DSA];       // [n_mid, 704] BF16 (512 c_kv + 64 pre-RoPE k_pe + 128 pre-norm idx_k)
-  std::vector<uint16_t> dsa_coarse[ERNIE_PHOTON_N_DSA];        // [n_mid/8, 704] BF16 (Stage 2a coarse outputs)
-  std::vector<uint16_t> hca_teacher[ERNIE_PHOTON_N_HCA_DEEP];  // [n_mid/128, 512] BF16 (exact c128 comp_out)
-  std::vector<uint16_t> hca_coarse[ERNIE_PHOTON_N_HCA_DEEP];   // [n_mid/128, 512] BF16 (Stage 2a 16-coarse-tok comp_out)
+  int compress_factor = 4;
+  int stage1_layers = 3;
+  int num_dsa = 6;
+  int num_hca = 34;
+  std::vector<uint16_t> h_s1;                             // [n_mid, 4, 4096] BF16 (exact post-S1 mHC state)
+  std::vector<std::vector<uint16_t>> dsa_teacher;         // [num_dsa][n_mid * 704] BF16
+  std::vector<std::vector<uint16_t>> dsa_coarse;          // [num_dsa][(n_mid/C) * 704] BF16
+  std::vector<std::vector<uint16_t>> hca_teacher;         // [num_hca][(n_mid/128) * 512] BF16
+  std::vector<std::vector<uint16_t>> hca_coarse;          // [num_hca][(n_mid/128) * 512] BF16
 };
 
 class Ernie55Engine {
@@ -267,6 +274,7 @@ class Ernie55Engine {
     bool use_dspark = false;
     bool started = false;
     bool done = false;
+    bool is_photon = false;
     int start_pos = 0;
     int off = 0;
     int p_save = 0;
@@ -333,9 +341,13 @@ class Ernie55Engine {
   bool photon_enabled() const noexcept { return photon_ && photon_->loaded(); }
   const ErniePhotonTelemetry& photon_telemetry() const noexcept { return photon_->last_telemetry; }
   void set_photon_dsa_budget(int b) noexcept { cfg_.photon_dsa_budget = b; }
+  int photon_hops() const noexcept { return cfg_.photon_hops; }
+  void set_photon_live_dsa_active(int seq_id, bool active);
   bool dump_photon_teacher_doc(const std::vector<int32_t>& prompt_ids, int n_front, int n_mid,
-                               PhotonTeacherDoc& out);
+                               int compress_factor, int stage1_layers, PhotonTeacherDoc& out);
   int32_t prefill_photon(int seq_id, const std::vector<int32_t>& prompt_ids, bool use_dspark);
+  void refresh_photon_hop2_islands(int seq_id, const std::vector<int32_t>& prompt_ids,
+                                   const std::vector<int32_t>& think_toks, int cur_pos, int budget_toks);
   bool run_gpu_sparse_filter(int T, int V, const float* deltas, double* out_gpu_ms = nullptr) const;
   bool run_dspark_draft_step_filtered_gpu(const std::vector<int32_t>& prev_toks,
                                           int step, int K, int B, int V,
@@ -507,25 +519,56 @@ class Ernie55Engine {
   bool use_e25_moe_db_ = true;
   std::unique_ptr<ErniePhotonAdapter> photon_;
   // Active PHOTON hook state (zero overhead when photon_mode_ == 0)
-  int photon_mode_ = 0;  // 0=normal, 1=teacher_cap, 2=stage2_coarse, 3=stage2c_dsa_island
+  int photon_mode_ = 0;  // 0=normal, 1=teacher_cap, 2=stage2_coarse, 3=stage2c_dsa_island, 4=indexer_probe
+  std::vector<float>* photon_probe_fg_scores_ = nullptr;
+  std::vector<float>* photon_probe_bg_scores_ = nullptr;
+  float photon_probe_fg_wsum_ = 0.0f;
+  float photon_probe_bg_wsum_ = 0.0f;
+  int photon_probe_focus_off_ = 0;
+  int photon_probe_bg_start_ = 0;
+  int photon_probe_comp_start_ = 0;
+  int photon_probe_n_mid_ = 0;
+  // Per-seq Hop-1 state for Mid-<think> Hop-2 Lazy Island Refresh
+  std::vector<int> photon_n_mid_by_seq_;
+  std::vector<std::vector<uint8_t>> photon_refreshed_tiles_;
+  std::vector<std::vector<float>> photon_bg_tok_rate_;
+  // Live Demand-Paged L42 dsa_idx page-fault accumulator per seq_id (0 ms extra probe!)
+  std::vector<uint8_t> photon_live_dsa_active_;
+  std::vector<std::vector<float>> photon_live_dsa_hits_;
+  std::vector<float> photon_live_dsa_steps_;
+  void record_photon_live_dsa_hits(int seq_id, int idx_stride);
   int photon_comp_start_ = 0;
   int photon_n_mid_ = 0;
   int photon_chunk_tok_off_ = 0;
   int photon_max_k_end_ = 0;
+  int photon_c_ = 4;
+  int photon_s1_layers_ = 3;
   PhotonTeacherDoc* photon_tdoc_ = nullptr;
-  const float* photon_hbar_ = nullptr;
-  const float* photon_hmean_ = nullptr;
+  bool photon_rollout_write_ = false;
+  const uint16_t* photon_hl2_sc_ = nullptr;  // [3 + photon_sc_toks_, 4, 4096] BF16
+  int photon_sc_toks_ = 0;
   const float* photon_hblk_ = nullptr;
   HrxBuffer photon_skip_in_;
   HrxBuffer photon_skip_mid_;
   HrxBuffer photon_skip_out_;
-  void run_photon_stage1_l0_l2(int seq_id, const std::vector<int32_t>& prompt_ids,
-                               int comp_start, int n_mid, std::vector<uint16_t>& out_h_l2);
-  void run_photon_l3_l42_from_res(int seq_id, const uint16_t* h_l2_in, int T,
-                                  const std::vector<int32_t>& positions,
-                                  const std::vector<int32_t>& dsa_slots,
-                                  int max_k_end, int mode,
-                                  const std::vector<int32_t>* island_local_idx = nullptr);
+  void run_photon_stage1_chunk(int seq_id, const std::vector<int32_t>& prompt_ids,
+                               int start_pos, int T, int stage1_layers, uint16_t* out_h_s1_chunk);
+  void run_photon_deep_from_res(int seq_id, const uint16_t* h_s1_in, int T, int start_layer,
+                                const std::vector<int32_t>& positions,
+                                const std::vector<int32_t>& dsa_slots,
+                                int max_k_end, int mode,
+                                const std::vector<int32_t>* island_local_idx = nullptr,
+                                int swa_slot_base = 0);
+  std::vector<float> run_photon_indexer_probe(int seq_id, const std::vector<int32_t>& prompt_ids,
+                                              int comp_start, int n_mid, int swa_slot_base,
+                                              const std::vector<int32_t>* hop2_think_toks = nullptr,
+                                              int hop2_cur_pos = 0);
+  void gather_photon_island_hs1(int seq_id, const std::vector<int32_t>& prompt_ids, int S1,
+                                int swa_slot_base, const std::vector<ErniePhotonIsland>& islands,
+                                const std::vector<size_t>& isl_off, int total_sel_toks,
+                                std::vector<uint16_t>& island_hs1);
+  void refresh_photon_islands_on_prefix_hit(int seq_id, const std::vector<int32_t>& prompt_ids,
+                                            int prefix_len);
   bool has_p33_moe_ = false;
   bool has_p35_idx_ = false;
   int hca_layer_ord_[Ernie55Config::NUM_LAYERS]{};
