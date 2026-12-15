@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -30,6 +31,10 @@ struct PrefixCacheStats {
   uint64_t lookup_misses = 0;
   uint64_t blocks_reused = 0;
   uint64_t unique_blocks = 0;
+  uint64_t disk_restore_hits = 0;
+  uint64_t disk_saves = 0;
+  uint64_t disk_used_bytes = 0;
+  uint64_t disk_entries = 0;
 };
 
 // S6.2 PrefixRingCache: Block-128 BLAKE3-128 Chunked Deduplicated UMA Prefix Cache for ERNIE-5.5.
@@ -70,6 +75,11 @@ class Ernie55PrefixCache {
             bool is_photon = false);
 
   void set_max_bytes(size_t max_bytes);
+  // Spec v27.0 NVMe Tier-2 persistent KV prefix cache (survives restarts; zero RAM overhead until hit).
+  bool configure_disk_tier(const std::string& dir, size_t max_disk_bytes, uint64_t model_fingerprint);
+  size_t disk_max_bytes() const;
+  size_t disk_used_bytes() const;
+  size_t disk_num_entries() const;
   void clear();
 
   PrefixCacheStats stats() const;
@@ -200,6 +210,49 @@ class Ernie55PrefixCache {
   mutable std::atomic<uint64_t> stat_restore_hits_{0};
   mutable std::atomic<uint64_t> stat_lookup_misses_{0};
   mutable std::atomic<uint64_t> stat_blocks_reused_{0};
+  mutable std::atomic<uint64_t> stat_disk_restore_hits_{0};
+  mutable std::atomic<uint64_t> stat_disk_saves_{0};
+
+  // Spec v27.0 NVMe Tier-2 state (always hashed with epoch=0 for cross-restart persistence).
+  static constexpr uint64_t kDiskEpoch = 0;
+  struct DiskKey {
+    int32_t prefix_len = 0;
+    BlockHash digest;
+    bool operator==(const DiskKey& o) const noexcept {
+      return prefix_len == o.prefix_len && digest == o.digest;
+    }
+  };
+  struct DiskKeyHash {
+    size_t operator()(const DiskKey& k) const noexcept {
+      uint64_t h = k.digest.lo ^ (k.digest.hi * 0x9e3779b97f4a7c15ULL);
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.prefix_len)) * 0xbf58476d1ce4e5b9ULL;
+      return static_cast<size_t>(h ^ (h >> 32));
+    }
+  };
+  struct DiskMeta {
+    DiskKey key;
+    std::string path;
+    size_t file_bytes = 0;
+    int draft_anchor_len = 0;
+    bool is_photon = false;
+  };
+  using DiskLruList = std::list<DiskMeta>;
+  using DiskLruIt = DiskLruList::iterator;
+
+  void save_to_disk(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
+                    const Ernie55KvCache& kv, int seq_id, int draft_anchor_len, bool is_photon);
+  bool restore_from_disk(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
+                         Ernie55KvCache& kv, int seq_id, int* out_draft_anchor_len, bool* out_is_photon);
+  void remove_disk_entry_locked(DiskLruIt it, bool unlink_file);
+  void evict_disk_to_fit_locked(size_t needed);
+
+  std::string disk_dir_;
+  size_t disk_max_bytes_ = 0;
+  size_t disk_used_bytes_ = 0;
+  uint64_t disk_model_fp_ = 0;
+  DiskLruList disk_lru_;
+  std::unordered_map<DiskKey, DiskLruIt, DiskKeyHash> disk_index_;
+  std::map<int, size_t> disk_len_counts_;
 };
 
 }  // namespace htr

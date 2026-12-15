@@ -56,6 +56,7 @@ class Ernie55Scheduler {
     std::chrono::steady_clock::time_point t_last_emit;  // /metrics decode-time accounting
     std::unique_ptr<SuffixDraftMatcher> sam;
     int sam_cooldown = 0;
+    int sam_streak = 0;
     int hi_cooldown = 0;
     // S4.3 AdaptiveSpecController per-job EMA state (B=1 sampled)
     float ema_acc = 2.0f;
@@ -92,6 +93,8 @@ class Ernie55Scheduler {
   std::atomic<int> k_b2_{3};
   std::atomic<int> k_b4_{3};
   std::atomic<int> k_b8_{3};
+  std::atomic<int> k_b16_{1};
+  std::atomic<int> k_b32_{0};
   std::atomic<float> conf_head_tau_{0.35f};
   std::atomic<bool> prefill_yield_{false};
   std::atomic<bool> tree_enabled_{true};

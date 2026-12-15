@@ -45,6 +45,9 @@ int main(int argc, char** argv) {
     else if (arg("--photon-min-len")) cfg.photon_min_len = std::atoi(argv[++i]);
     else if (arg("--photon-dsa-budget")) cfg.photon_dsa_budget = std::atoi(argv[++i]);
     else if (arg("--photon-hops")) cfg.photon_hops = std::max(0, std::min(4, std::atoi(argv[++i])));
+    else if (arg("--prefix-cache-mb")) cfg.prefix_cache_mb = std::max(0, std::atoi(argv[++i]));
+    else if (arg("--kv-cache-dir")) cfg.kv_cache_dir = argv[++i];
+    else if (arg("--kv-cache-gb")) cfg.kv_cache_gb = std::max(0, std::atoi(argv[++i]));
   }
 
   if (!has_mbt_flag && cfg.mode == "strix-fullbox") cfg.max_batch_tokens = 4096;

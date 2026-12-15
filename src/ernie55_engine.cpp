@@ -82,8 +82,8 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.c128_b_off      = alloc(64ULL * 4ULL, true);
   s.c128_b_cnt      = alloc(64ULL * 4ULL, true);
   s.c128_tok_seq    = alloc(size_t(C128_MAX_SAVE_T) * 4ULL, true);
-  s.draft_ctx_pos   = alloc(512ULL * 4ULL, true);
-  s.draft_ctx_slots = alloc(512ULL * 4ULL, true);
+  s.draft_ctx_pos   = alloc(2176ULL * 4ULL, true);
+  s.draft_ctx_slots = alloc(2176ULL * 4ULL, true);
   s.draft_ctx_seq   = alloc(256ULL * 4ULL, true);
   s.idx_q           = alloc(size_t(T) * 64 * 128 * 2, false);
   s.idx_k           = alloc(size_t(T) * 128 * 2, false);
@@ -139,7 +139,7 @@ Ernie55Scratchpad Ernie55Scratchpad::allocate(const HrxContext& ctx, int T, int 
   s.out_tok       = alloc(size_t(T) * 4, true);
   s.dspark_aux_cat = alloc(size_t(T) * 3 * 4096 * 2, false);
   s.dspark_main_x  = alloc(size_t(T) * 4096 * 2, false);
-  s.dspark_tok_buf = alloc(256 * 4, true);
+  s.dspark_tok_buf = alloc(1024 * 4, true);
   s.sf_max_t       = std::max(T_dec, 64);
   s.sf_delta       = alloc(size_t(s.sf_max_t) * 4, true);
   s.sf_meta        = alloc(size_t(s.sf_max_t) * 8, true);
@@ -271,11 +271,44 @@ bool Ernie55Engine::init() {
   scratch_ = Ernie55Scratchpad::allocate(*ctx_, cfg_.max_batch_tokens, cfg_.max_seq_len);
 
   size_t pcache_mb = 1024;
-  if (const char* ev = std::getenv("HTR_PREFIX_CACHE_MB")) {
+  if (cfg_.prefix_cache_mb >= 0) {
+    pcache_mb = static_cast<size_t>(cfg_.prefix_cache_mb);
+  } else if (const char* ev = std::getenv("HTR_PREFIX_CACHE_MB")) {
     long long v = std::atoll(ev);
     pcache_mb = (v > 0) ? static_cast<size_t>(v) : 0;
   }
   prefix_cache_.set_max_bytes(pcache_mb * 1024ULL * 1024ULL);
+  std::string kv_dir = cfg_.kv_cache_dir;
+  if (kv_dir.empty()) {
+    if (const char* ev = std::getenv("HTR_KV_CACHE_DIR"); ev && *ev) kv_dir = ev;
+  }
+  if (!kv_dir.empty()) {
+    int kv_gb = cfg_.kv_cache_gb;
+    if (kv_gb <= 0) {
+      if (const char* ev = std::getenv("HTR_KV_CACHE_GB"); ev && *ev) kv_gb = std::atoi(ev);
+    }
+    if (kv_gb <= 0) kv_gb = 16;
+    // Stable 64-bit model fingerprint across restarts (FNV-1a over model dir basename + KV geometry).
+    auto fnv_mix = [](uint64_t h, const void* data, size_t n) {
+      const auto* b = static_cast<const uint8_t*>(data);
+      for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+      return h;
+    };
+    uint64_t fp = 14695981039346656037ULL;
+    std::string mbase = std::filesystem::path(cfg_.model_dir).filename().string();
+    if (mbase.empty()) mbase = cfg_.model_dir;
+    fp = fnv_mix(fp, mbase.data(), mbase.size());
+    uint32_t geom[6] = {
+        static_cast<uint32_t>(cfg_.max_layers),
+        static_cast<uint32_t>(kv_.hca_layers.size()),
+        static_cast<uint32_t>(kv_.dsa_layers.size()),
+        static_cast<uint32_t>(kv_.swa_cap),
+        static_cast<uint32_t>(draft_.loaded ? 1 : 0),
+        static_cast<uint32_t>(photon_enabled() ? 1 : 0),
+    };
+    fp = fnv_mix(fp, geom, sizeof(geom));
+    prefix_cache_.configure_disk_tier(kv_dir, static_cast<size_t>(kv_gb) * 1024ULL * 1024ULL * 1024ULL, fp);
+  }
   if (const char* ev = std::getenv("HTR_MHC_P14_MIN_T")) {
     int v = std::atoi(ev);
     if (v >= 1) mhc_p14_min_t_ = v;
@@ -2689,7 +2722,7 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
   // 3) HCA Core Attention + attn_sink + fused Inverse GPT-J RoPE -> attn_out [T, 64, 512]
   const uint32_t hca_scale_u32 = f32_bits(1.0f / 22.627416997969522f);  // 1/sqrt(512)
   const int32_t swa_mask = kv_.swa_cap - 1;  // 255
-  if (T >= 16 && !force_decode_path) {
+  if (T >= 16 && !force_decode_path && !ctx_->capturing_graph()) {
     struct { int32_t T_dim, pos_start, swa_mask; uint32_t scale_u32; int32_t do_inv_rope; } pargs{
         T, start_pos, swa_mask, hca_scale_u32, 1};
     static const bool use_p13_hca = (!std::getenv("HTR_P13") || std::atoi(std::getenv("HTR_P13")) != 0);
@@ -2738,7 +2771,7 @@ void Ernie55Engine::run_hca_layer(const HcaAttnWeights& hca, const HcaLayerKv& l
     }
   } else {
     static const bool use_e21_hca = (!std::getenv("HTR_E21_HCA_S1") || std::atoi(std::getenv("HTR_E21_HCA_S1")) != 0);
-    if (has_hca_s1_v21_ && use_e21_hca && ((T >= 12 && T <= 30) || photon_mode_ == 2 || photon_mode_ == 3 || photon_mode_ == 4)) {
+    if (has_hca_s1_v21_ && use_e21_hca && ((T >= 12 && T <= 64) || photon_mode_ == 2 || photon_mode_ == 3 || photon_mode_ == 4)) {
       struct { int32_t swa_mask; uint32_t scale_u32; int32_t do_inv_rope; } s1a{swa_mask, hca_scale_u32, 1};
       hrx_buffer_ref_t s1refs[10] = {scratch_.q_full.ref(), swa_ref, cmp_ref,
                                      scratch_.swa_beg.ref(), scratch_.swa_len.ref(), scratch_.comp_len.ref(),
@@ -3305,7 +3338,7 @@ void Ernie55Engine::run_dsa_full(int layer_idx, int seq_id, const HrxBuffer& x_b
       }
 
       const int n_tiles = (idx_max_keys + 15) / 16;
-      const bool use_top8 = (T_idx >= 16 && dsa.fi_gate_bf16.handle() != nullptr && dsa.fi_bias_bf16.handle() != nullptr);
+      const bool use_top8 = (!ctx_->capturing_graph() && T_idx >= 16 && dsa.fi_gate_bf16.handle() != nullptr && dsa.fi_bias_bf16.handle() != nullptr);
       if (use_top8) {
         hrx_buffer_ref_t fgr[3] = {xb_idx, dsa.fi_gate_bf16.ref(), fg_idx};
         if (T_idx >= 32 && has_bf16_wmma_) {
@@ -3636,13 +3669,14 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
 
   const int swa_mask = kv_.swa_cap - 1;
   const int max_pos_end = start_pos + T;
+  const bool use_t1_graph = (cfg_.use_decode_graph && T == 1 && seq_id == 0 && !capture_aux && !all_logits);
+  const bool use_verify_graph = (cfg_.use_decode_graph && T >= 1 && T <= 48 && seq_id == 0 && capture_aux && all_logits);
   const bool use_indexer = (has_c128_idx_ && max_pos_end > 2048);
   const int idx_max_keys = use_indexer
-      ? ((T >= 16) ? std::min(kv_.max_seq_len, ((max_pos_end + 15) / 16) * 16)
-                   : std::min(kv_.max_seq_len, ((max_pos_end + 4095) / 4096) * 4096))
+      ? ((!use_t1_graph && !use_verify_graph && T >= 16)
+             ? std::min(kv_.max_seq_len, ((max_pos_end + 15) / 16) * 16)
+             : std::min(kv_.max_seq_len, ((max_pos_end + 4095) / 4096) * 4096))
       : 0;
-  const bool use_t1_graph = (cfg_.use_decode_graph && T == 1 && seq_id == 0 && !capture_aux && !all_logits);
-  const bool use_verify_graph = (cfg_.use_decode_graph && T >= 1 && T <= 7 && seq_id == 0 && capture_aux && all_logits);
   const bool defer_c128 = (use_t1_graph || use_verify_graph || (all_logits && T <= Ernie55Scratchpad::C128_MAX_SAVE_T));
   const int idx_stride = (use_t1_graph || use_verify_graph || use_indexer)
       ? Ernie55Scratchpad::DSA_IDX_STRIDE
@@ -3963,7 +3997,7 @@ void Ernie55Engine::refresh_draft_anchor_comp_kv(int seq_id, int cur_pos, int K,
   if (n_anc <= 0 || n_anc > 32) return;
   // Disjoint offset 128 + batch_slot*32 ints inside draft_ctx_{pos,slots} (512 ints allocated)
   // so B<=12 concurrent sequences NEVER race with async precompute_draft_context_kv ([0..127]) or each other!
-  const size_t ANC_OFF_INTS = 128ULL + static_cast<size_t>(std::max(0, std::min(11, batch_slot))) * 32ULL;
+  const size_t ANC_OFF_INTS = 128ULL + static_cast<size_t>(std::max(0, std::min(63, batch_slot))) * 32ULL;
   const size_t ANC_OFF_BYTES = ANC_OFF_INTS * 4ULL;
   auto* pos_p = static_cast<int32_t*>(scratch_.draft_ctx_pos.host_ptr()) + ANC_OFF_INTS;
   auto* cp_sl = static_cast<int32_t*>(scratch_.draft_ctx_slots.host_ptr()) + ANC_OFF_INTS;

@@ -7,11 +7,72 @@
 
 namespace htr {
 
+namespace {
+// Spec v27.0 Deep-SAM Dynamic Escalation (100% lossless 0-TV / bit-exact):
+// Escalates suffix-matched draft length up to K in {K_base, 11, 15, 23, 31} (T in {<=6, 12, 16, 24, 32})
+// verified in a single HrxGraph pass, clamped strictly inside the current 128-token HCA c128 block.
+int propose_deep_sam_b1(SuffixDraftMatcher* sam, int K_base, int min_m, int room, int cur_pos,
+                        int streak, std::vector<int32_t>& out_draft) {
+  static const bool deep_on = (!std::getenv("HTR_DEEP_SAM") || std::atoi(std::getenv("HTR_DEEP_SAM")) != 0);
+  static const int deep_max_k = []() {
+    const char* ev = std::getenv("HTR_DEEP_SAM_MAX_K");
+    return ev ? std::max(5, std::min(47, std::atoi(ev))) : 47;
+  }();
+  if (!sam || room < 2) return 0;
+  const int c128_rem = 127 - (cur_pos & 127);
+  const int safe_room = deep_on ? std::min(room, c128_rem) : room;
+  if (safe_room < 2) return 0;
+  const int probe_k = deep_on ? std::min(deep_max_k, safe_room) : std::min(K_base, safe_room);
+  int mlen = 0;
+  const int n_sam = sam->propose(probe_k, min_m, out_draft, &mlen);
+  if (n_sam < 2) return 0;
+  if (!deep_on || n_sam <= K_base) {
+    const int k_use = std::min(n_sam, K_base);
+    out_draft.resize(static_cast<size_t>(k_use));
+    return k_use;
+  }
+  // Strict cold-start gate (streak==0 requires mlen>=6) prevents false-positive stalls on free-form text;
+  // once a verbatim copy streak is confirmed (streak>=1), escalate straight to T=32 / T=48!
+  int k_want = K_base;
+  if (streak >= 2 && n_sam >= 47)                      k_want = 47;
+  else if ((streak >= 1 || mlen >= 10) && n_sam >= 31) k_want = 31;
+  else if ((streak >= 1 || mlen >= 8) && n_sam >= 23)  k_want = 23;
+  else if ((streak >= 1 || mlen >= 7) && n_sam >= 15)  k_want = 15;
+  else if (mlen >= 6 && n_sam >= 11)                   k_want = 11;
+  // Snap down to fixed graph-friendly rungs {47, 31, 23, 15, 11, K_base}
+  const int cap = std::min({k_want, n_sam, safe_room, deep_max_k});
+  int k_snap = std::min(n_sam, K_base);
+  for (int rung : {47, 31, 23, 15, 11}) {
+    if (rung <= cap && rung > K_base) { k_snap = rung; break; }
+  }
+  out_draft.resize(static_cast<size_t>(k_snap));
+  return k_snap;
+}
+
+inline void update_deep_sam_state(bool used_sam, int k_eff, int n_acc, int& streak, int& cooldown) {
+  if (used_sam) {
+    if (n_acc >= 5 || (n_acc == k_eff && k_eff >= 4)) {
+      streak = std::min(streak + 1, 4);
+    } else if (n_acc >= 2) {
+      streak = 0;
+    } else {
+      streak = 0;
+      cooldown = (k_eff >= 11) ? 3 : 2;
+    }
+  } else {
+    streak = 0;
+    if (cooldown > 0) --cooldown;
+  }
+}
+}  // namespace
+
 Ernie55Scheduler::Ernie55Scheduler(Ernie55Engine& engine, int max_seqs)
     : eng_(engine), max_seqs_(std::max(1, max_seqs)) {
   if (const char* ev = std::getenv("HTR_K_B2")) k_b2_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_K_B4")) k_b4_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_K_B8")) k_b8_.store(std::atoi(ev), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_K_B16")) k_b16_.store(std::atoi(ev), std::memory_order_relaxed);
+  if (const char* ev = std::getenv("HTR_K_B32")) k_b32_.store(std::atoi(ev), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_CONF_HEAD_TAU")) conf_head_tau_.store(std::strtof(ev, nullptr), std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_TREE")) tree_enabled_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
   if (const char* ev = std::getenv("HTR_DSPARK_ADAPT_K")) adapt_k_enabled_.store(std::atoi(ev) != 0, std::memory_order_relaxed);
@@ -411,7 +472,11 @@ void Ernie55Scheduler::worker_loop() {
       if (B == 1) K = 5;
       else if (B <= 2) K = k_b2_.load(std::memory_order_relaxed);
       else if (B <= 4) K = k_b4_.load(std::memory_order_relaxed);
-      else K = k_b8_.load(std::memory_order_relaxed);
+      else if (B <= 8) K = k_b8_.load(std::memory_order_relaxed);
+      else if (B <= 16) K = k_b16_.load(std::memory_order_relaxed);
+      else K = k_b32_.load(std::memory_order_relaxed);
+      // Spec v27.0: keep B*(K+1) <= 50 so every multi-seq step stays inside 43L HrxGraph & T_dec(64)!
+      while (K > 0 && B * (K + 1) > 50) --K;
       // E0 hard pre-draft clamp: keep BOTH draft [cur_pos..cur_pos+K-1] and verify [cur_pos..cur_pos+K] strictly < max_seq!
       int min_room = K;
       for (int b = 0; b < B; ++b) {
@@ -444,9 +509,15 @@ void Ernie55Scheduler::worker_loop() {
         std::vector<int32_t> draft_toks, target_pred;
         int k_eff = K;
         bool used_sam = false;
+        const int b1g_troom_pre = (job->in_think && job->think_limit > 0)
+                                      ? std::max(0, job->think_limit - job->think_used - 1)
+                                      : std::numeric_limits<int>::max();
+        const int b1g_room_pre = std::max(0, std::min({max_seq - 1 - job->cur_pos,
+                                                       job->req.max_tokens - job->stats.completion_tokens - 1,
+                                                       b1g_troom_pre}));
         static const int sam_min_m = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
         if (job->sam && job->sam_cooldown == 0) {
-          int n_sam = job->sam->propose(K, sam_min_m, draft_toks);
+          int n_sam = propose_deep_sam_b1(job->sam.get(), K, sam_min_m, b1g_room_pre, job->cur_pos, job->sam_streak, draft_toks);
           if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
         }
         float conf0 = 1.0f;
@@ -615,8 +686,11 @@ void Ernie55Scheduler::worker_loop() {
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);
           job->sam->push(bonus);
-          if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
-          else if (job->sam_cooldown > 0) --job->sam_cooldown;
+          update_deep_sam_state(used_sam, k_eff, n_acc, job->sam_streak, job->sam_cooldown);
+          if (used_sam && k_eff >= 11 && std::getenv("HTR_DEEP_SAM_PROF")) {
+            std::printf("  [DEEP-SAM] pos=%d K=%d acc=%d/%d streak=%d\n", job->cur_pos, k_eff, n_acc, k_eff, job->sam_streak);
+            std::fflush(stdout);
+          }
         }
         if (bonus >= 65536) job->hi_cooldown = 32;
         else if (job->hi_cooldown > 0) job->hi_cooldown = std::max(0, job->hi_cooldown - (n_acc + 1));
@@ -646,9 +720,15 @@ void Ernie55Scheduler::worker_loop() {
         w_b1_target_pred.clear();
         int k_eff = 0;
         bool used_sam = false;
+        const int b1p_troom_pre = (job->in_think && job->think_limit > 0)
+                                      ? std::max(0, job->think_limit - job->think_used - 1)
+                                      : std::numeric_limits<int>::max();
+        const int b1p_room_pre = std::max(0, std::min({max_seq - 1 - job->cur_pos,
+                                                       job->req.max_tokens - job->stats.completion_tokens - 1,
+                                                       b1p_troom_pre}));
         static const int sam_min_mp = std::getenv("HTR_DUAL_SAM_MIN") ? std::max(4, std::atoi(std::getenv("HTR_DUAL_SAM_MIN"))) : 4;
         if (job->sam && job->sam_cooldown == 0) {
-          int n_sam = job->sam->propose(K, sam_min_mp, w_b1_draft_toks);
+          int n_sam = propose_deep_sam_b1(job->sam.get(), K, sam_min_mp, b1p_room_pre, job->cur_pos, job->sam_streak, w_b1_draft_toks);
           if (n_sam >= 2) { k_eff = n_sam; used_sam = true; }
         }
         // S4.3 AdaptiveSpecController: dynamic K ladder {K, 3, 2, 0(M=1)} from per-job EMA acceptance
@@ -899,8 +979,11 @@ void Ernie55Scheduler::worker_loop() {
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);
           job->sam->push(bonus);
-          if (used_sam) { if (n_acc < 2) job->sam_cooldown = 2; }
-          else if (job->sam_cooldown > 0) --job->sam_cooldown;
+          update_deep_sam_state(used_sam, k_eff, n_acc, job->sam_streak, job->sam_cooldown);
+          if (used_sam && k_eff >= 11 && std::getenv("HTR_DEEP_SAM_PROF")) {
+            std::printf("  [DEEP-SAM] pos=%d K=%d acc=%d/%d streak=%d\n", job->cur_pos, k_eff, n_acc, k_eff, job->sam_streak);
+            std::fflush(stdout);
+          }
         }
         if (bonus >= 65536) job->hi_cooldown = 32;
         else if (job->hi_cooldown > 0) job->hi_cooldown = std::max(0, job->hi_cooldown - (n_acc + 1));
@@ -965,7 +1048,7 @@ void Ernie55Scheduler::worker_loop() {
         batch[b].tokens = {active[b]->next_tok};
       }
       std::vector<int32_t> out_toks;
-      eng_.forward_batch_step(batch, false, true, out_toks);
+      eng_.forward_batch_step(batch, use_ds, true, out_toks);
       if (any_prob) {
         eng_.copy_target_logits_f32(B, w_t_logits);
         for (int b = 0; b < B; ++b) {
@@ -978,9 +1061,11 @@ void Ernie55Scheduler::worker_loop() {
       }
       std::vector<int> ones(B, 1);
       eng_.commit_c128_batch(batch, ones);
+      if (use_ds) eng_.precompute_draft_context_kv_batch(batch, ones);
       std::vector<std::shared_ptr<Job>> next_active;
       for (int b = 0; b < B; ++b) {
         int32_t tok = out_toks[batch[b].tok_off];
+        if (active[b]->sam) active[b]->sam->push(tok);
         active[b]->cur_pos += 1;
         active[b]->next_tok = tok;
         if (emit_token(active[b], tok) &&

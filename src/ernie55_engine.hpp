@@ -39,6 +39,9 @@ struct EngineConfig {
   int photon_dsa_budget = 0;   // 0 = auto-scale 1024..3072 (~3% n_mid), <0 = off, >0 = exact
   int photon_hops = 1;         // 0=Stage 2a only, 1=Prefill islands, 2=+1 think hop, 3=+2 think hops (up to 4)
   bool dspark_shortlist = true; // Adaptive 65K draft lm_head+Markov shortlist (auto-full 201K on tok>=65536)
+  int prefix_cache_mb = -1;     // -1 = env HTR_PREFIX_CACHE_MB or default 1024 MiB
+  std::string kv_cache_dir;     // Spec v27.0 NVMe Tier-2 persistent KV cache directory (empty = off)
+  int kv_cache_gb = 0;          // Spec v27.0 NVMe Tier-2 budget in GiB (default 16 when kv_cache_dir set)
   int io_threads = 8;
 };
 
@@ -589,7 +592,7 @@ class Ernie55Engine {
     VerifyGraphKey key;
     std::unique_ptr<HrxGraph> graph;
   };
-  static constexpr size_t MAX_CACHED_VERIFY_GRAPHS = 24;
+  static constexpr size_t MAX_CACHED_VERIFY_GRAPHS = 32;
   std::vector<VerifyGraphEntry> verify_graph_cache_;
   struct DraftGraphSlot {
     HrxGraph graph;

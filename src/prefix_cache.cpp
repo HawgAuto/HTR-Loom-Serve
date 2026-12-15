@@ -17,8 +17,12 @@ inline void advise_nohugepage_if_large(void* ptr, size_t bytes) {
 #endif
 }
 }  // namespace
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <unistd.h>
 #include <utility>
 
 namespace htr {
@@ -29,6 +33,49 @@ constexpr size_t DSA_KV_SLOT_BYTES = 352;
 constexpr size_t DSA_IDX_SLOT_BYTES = 132;
 constexpr size_t COMP_ACC_BYTES = 512 * sizeof(float);
 constexpr size_t DRAFT_ANCHOR_ROW_BYTES = 512 * 2;  // BF16 [n_anc, 512]
+constexpr uint64_t kDiskMagic = 0x31564B525448584BULL;  // "KBHTRKV1"
+constexpr uint32_t kDiskVersion = 1;
+
+struct DiskHeader {
+  uint64_t magic = 0;
+  uint32_t disk_version = 0;
+  uint32_t state_version = 0;
+  uint64_t model_fp = 0;
+  uint64_t digest_lo = 0;
+  uint64_t digest_hi = 0;
+  int32_t prefix_len = 0;
+  int32_t draft_anchor_len = 0;
+  uint32_t is_photon = 0;
+  uint32_t n_hca_active = 0;
+  uint32_t n_dsa_active = 0;
+  uint32_t n_draft_active = 0;
+  uint32_t hca_layer_count = 0;
+  uint32_t dsa_layer_count = 0;
+  uint32_t swa_cap = 0;
+  uint32_t reserved = 0;
+  uint64_t payload_bytes = 0;
+  uint64_t header_crc = 0;
+};
+static_assert(sizeof(DiskHeader) == 96, "DiskHeader size must stay 96 bytes");
+
+inline uint64_t compute_disk_header_crc(const DiskHeader& h) noexcept {
+  const auto* bytes = reinterpret_cast<const uint8_t*>(&h);
+  const size_t n = sizeof(DiskHeader) - sizeof(uint64_t);
+  uint64_t crc = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; ++i) {
+    crc ^= bytes[i];
+    crc *= 1099511628211ULL;
+  }
+  return crc;
+}
+
+inline bool write_exact(std::FILE* f, const void* buf, size_t n) noexcept {
+  return n == 0 || std::fwrite(buf, 1, n, f) == n;
+}
+
+inline bool read_exact(std::FILE* f, void* buf, size_t n) noexcept {
+  return n == 0 || std::fread(buf, 1, n, f) == n;
+}
 
 // -----------------------------------------------------------------------------
 // Pure C++20 7-round BLAKE3 compression for chained Block-128 BLAKE3-128 hashing
@@ -128,7 +175,22 @@ Ernie55PrefixCache::Ernie55PrefixCache(size_t max_bytes) : max_bytes_(max_bytes)
 
 bool Ernie55PrefixCache::enabled() const {
   std::lock_guard<std::mutex> lk(mu_);
-  return max_bytes_ > 0;
+  return max_bytes_ > 0 || disk_max_bytes_ > 0;
+}
+
+size_t Ernie55PrefixCache::disk_max_bytes() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return disk_max_bytes_;
+}
+
+size_t Ernie55PrefixCache::disk_used_bytes() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return disk_used_bytes_;
+}
+
+size_t Ernie55PrefixCache::disk_num_entries() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return disk_lru_.size();
 }
 
 size_t Ernie55PrefixCache::max_bytes() const {
@@ -154,9 +216,13 @@ PrefixCacheStats Ernie55PrefixCache::stats() const {
   s.restore_hits = stat_restore_hits_.load(std::memory_order_relaxed);
   s.lookup_misses = stat_lookup_misses_.load(std::memory_order_relaxed);
   s.blocks_reused = stat_blocks_reused_.load(std::memory_order_relaxed);
+  s.disk_restore_hits = stat_disk_restore_hits_.load(std::memory_order_relaxed);
+  s.disk_saves = stat_disk_saves_.load(std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lk(mu_);
     s.unique_blocks = unique_blocks_;
+    s.disk_used_bytes = disk_used_bytes_;
+    s.disk_entries = disk_lru_.size();
   }
   return s;
 }
@@ -168,6 +234,8 @@ void Ernie55PrefixCache::reset_stats() {
   stat_restore_hits_.store(0, std::memory_order_relaxed);
   stat_lookup_misses_.store(0, std::memory_order_relaxed);
   stat_blocks_reused_.store(0, std::memory_order_relaxed);
+  stat_disk_restore_hits_.store(0, std::memory_order_relaxed);
+  stat_disk_saves_.store(0, std::memory_order_relaxed);
 }
 
 void Ernie55PrefixCache::set_hash_mask_for_test(uint64_t mask) {
@@ -261,11 +329,13 @@ PrefixEntryEstimate Ernie55PrefixCache::estimate_entry(const Ernie55KvCache& kv,
                                                        int draft_anchor_len) const {
   PrefixEntryEstimate est;
   size_t cap = 0;
+  size_t dcap = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     cap = max_bytes_;
+    dcap = disk_max_bytes_;
   }
-  if (cap == 0 || prefix_len < 128 || (prefix_len & 127) != 0 || prefix_len > kv.max_seq_len) {
+  if ((cap == 0 && dcap == 0) || prefix_len < 128 || (prefix_len & 127) != 0 || prefix_len > kv.max_seq_len) {
     return est;
   }
   if (kv.swa_cap < 128 || (kv.swa_cap & (kv.swa_cap - 1)) != 0) {
@@ -322,7 +392,9 @@ PrefixEntryEstimate Ernie55PrefixCache::estimate_entry(const Ernie55KvCache& kv,
   est.payload_bytes = payload;
   est.token_bytes = tok_bytes;
   est.owned_bytes = owned;
-  est.eligible = (payload > 0 && payload <= cap);
+  const bool ram_ok = (cap > 0 && payload > 0 && payload <= cap);
+  const bool disk_ok = (dcap > 0 && owned > 0 && owned + 4096ULL <= dcap);
+  est.eligible = (ram_ok || disk_ok);
   return est;
 }
 
@@ -445,55 +517,97 @@ int Ernie55PrefixCache::lookup_longest(const std::vector<int32_t>& prompt_ids, i
   if (upper_limit < 128) return 0;
 
   std::vector<int> cand_lens;
+  std::vector<int> disk_cand_lens;
   uint64_t snap_epoch = 0;
   uint64_t snap_mask = ~0ULL;
+  bool has_ram = false;
+  bool has_disk = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (max_bytes_ == 0 || len_counts_.empty()) return 0;
     snap_epoch = epoch_;
     snap_mask = hash_mask_;
-    for (const auto& [len, cnt] : len_counts_) {
-      if (len > upper_limit) break;
-      if (cnt > 0) cand_lens.push_back(len);
+    has_ram = (max_bytes_ > 0 && !len_counts_.empty());
+    has_disk = (disk_max_bytes_ > 0 && !disk_len_counts_.empty());
+    if (!has_ram && !has_disk) return 0;
+    if (has_ram) {
+      for (const auto& [len, cnt] : len_counts_) {
+        if (len > upper_limit) break;
+        if (cnt > 0) cand_lens.push_back(len);
+      }
     }
-  }
-  if (cand_lens.empty()) {
-    stat_lookup_misses_.fetch_add(1, std::memory_order_relaxed);
-    return 0;
-  }
-
-  // Single linear BLAKE3-128 block-chain pass outside lock up to the longest eligible resident length.
-  const int scan_limit = cand_lens.back();
-  const int num_blocks = scan_limit / 128;
-  std::vector<BlockHash> block_hashes;
-  hash_prefix_blocks(prompt_ids.data(), num_blocks, snap_epoch, snap_mask, block_hashes, &stat_hash_updates_);
-
-  std::vector<std::pair<int, BlockHash>> probes;
-  probes.reserve(cand_lens.size());
-  for (int len : cand_lens) {
-    probes.emplace_back(len, block_hashes[static_cast<size_t>(len / 128 - 1)]);
-  }
-
-  // Probe longest-first under lock with collision chain + exact token comparison.
-  std::lock_guard<std::mutex> lk(mu_);
-  if (max_bytes_ == 0 || epoch_ != snap_epoch || hash_mask_ != snap_mask) {
-    stat_lookup_misses_.fetch_add(1, std::memory_order_relaxed);
-    return 0;
-  }
-  for (auto pit = probes.rbegin(); pit != probes.rend(); ++pit) {
-    PrefixKey key{snap_epoch, kStateVersion, pit->first, pit->second};
-    auto it = index_.find(key);
-    if (it == index_.end()) continue;
-    for (LruIt lru_it : it->second) {
-      const Entry& e = **lru_it;
-      if (e.prefix_len == pit->first &&
-          std::memcmp(e.tokens.data(), prompt_ids.data(), static_cast<size_t>(pit->first) * sizeof(int32_t)) == 0) {
-        return pit->first;
+    if (has_disk) {
+      for (const auto& [len, cnt] : disk_len_counts_) {
+        if (len > upper_limit) break;
+        if (cnt > 0) disk_cand_lens.push_back(len);
       }
     }
   }
-  stat_lookup_misses_.fetch_add(1, std::memory_order_relaxed);
-  return 0;
+  if (cand_lens.empty() && disk_cand_lens.empty()) {
+    stat_lookup_misses_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  int best_ram = 0;
+  if (!cand_lens.empty()) {
+    const int scan_limit = cand_lens.back();
+    const int num_blocks = scan_limit / 128;
+    std::vector<BlockHash> block_hashes;
+    hash_prefix_blocks(prompt_ids.data(), num_blocks, snap_epoch, snap_mask, block_hashes, &stat_hash_updates_);
+
+    std::vector<std::pair<int, BlockHash>> probes;
+    probes.reserve(cand_lens.size());
+    for (int len : cand_lens) {
+      probes.emplace_back(len, block_hashes[static_cast<size_t>(len / 128 - 1)]);
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (max_bytes_ > 0 && epoch_ == snap_epoch && hash_mask_ == snap_mask) {
+      for (auto pit = probes.rbegin(); pit != probes.rend(); ++pit) {
+        PrefixKey key{snap_epoch, kStateVersion, pit->first, pit->second};
+        auto it = index_.find(key);
+        if (it == index_.end()) continue;
+        for (LruIt lru_it : it->second) {
+          const Entry& e = **lru_it;
+          if (e.prefix_len == pit->first &&
+              std::memcmp(e.tokens.data(), prompt_ids.data(), static_cast<size_t>(pit->first) * sizeof(int32_t)) == 0) {
+            best_ram = pit->first;
+            break;
+          }
+        }
+        if (best_ram > 0) break;
+      }
+    }
+  }
+
+  // Check NVMe Tier-2 only for candidate lengths strictly longer than best_ram!
+  int best_disk = 0;
+  std::vector<int> longer_disk_lens;
+  for (int len : disk_cand_lens) {
+    if (len > best_ram) longer_disk_lens.push_back(len);
+  }
+  if (!longer_disk_lens.empty()) {
+    const int d_scan = longer_disk_lens.back();
+    const int d_blocks = d_scan / 128;
+    std::vector<BlockHash> d_hashes;
+    hash_prefix_blocks(prompt_ids.data(), d_blocks, kDiskEpoch, snap_mask, d_hashes, &stat_hash_updates_);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disk_max_bytes_ > 0 && hash_mask_ == snap_mask) {
+      for (auto lit = longer_disk_lens.rbegin(); lit != longer_disk_lens.rend(); ++lit) {
+        const int len = *lit;
+        DiskKey dk{len, d_hashes[static_cast<size_t>(len / 128 - 1)]};
+        if (disk_index_.find(dk) != disk_index_.end()) {
+          best_disk = len;
+          break;
+        }
+      }
+    }
+  }
+
+  const int best = std::max(best_ram, best_disk);
+  if (best == 0) {
+    stat_lookup_misses_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return best;
 }
 
 void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids, int prefix_len,
@@ -511,12 +625,15 @@ void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>&
     return;
   }
 
-  const int num_blocks = prefix_len / 128;
+  bool want_ram = false;
+  bool want_disk = false;
   uint64_t save_epoch = 0;
   uint64_t save_mask = ~0ULL;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (max_bytes_ == 0 || est.payload_bytes > max_bytes_) {
+    want_ram = (max_bytes_ > 0 && est.payload_bytes <= max_bytes_);
+    want_disk = (disk_max_bytes_ > 0 && est.owned_bytes + 4096ULL <= disk_max_bytes_);
+    if (!want_ram && !want_disk) {
       if (max_bytes_ > 0 && est.payload_bytes > max_bytes_) {
         stat_save_skipped_oversize_.fetch_add(1, std::memory_order_relaxed);
       }
@@ -525,6 +642,12 @@ void Ernie55PrefixCache::save(const HrxContext& ctx, const std::vector<int32_t>&
     save_epoch = epoch_;
     save_mask = hash_mask_;
   }
+  if (want_disk) {
+    save_to_disk(ctx, prompt_ids, prefix_len, kv, seq_id, draft_anchor_len, is_photon);
+  }
+  if (!want_ram) return;
+
+  const int num_blocks = prefix_len / 128;
 
   // Compute all chained BLAKE3-128 block hashes outside mu_.
   std::vector<BlockHash> block_hashes;
@@ -738,34 +861,43 @@ bool Ernie55PrefixCache::restore(const HrxContext& ctx, const std::vector<int32_
 
   uint64_t snap_epoch = 0;
   uint64_t snap_mask = ~0ULL;
+  bool ram_cand = false;
+  bool disk_cand = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (max_bytes_ == 0 || len_counts_.find(prefix_len) == len_counts_.end()) return false;
+    ram_cand = (max_bytes_ > 0 && len_counts_.find(prefix_len) != len_counts_.end());
+    disk_cand = (disk_max_bytes_ > 0 && disk_len_counts_.find(prefix_len) != disk_len_counts_.end());
+    if (!ram_cand && !disk_cand) return false;
     snap_epoch = epoch_;
     snap_mask = hash_mask_;
   }
 
-  const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, snap_epoch, snap_mask, &stat_hash_updates_);
-
-  // Pin immutable entry under lock and update LRU; release lock before H2D copies.
   EntryPtr pinned;
-  {
+  if (ram_cand) {
+    const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, snap_epoch, snap_mask, &stat_hash_updates_);
     std::lock_guard<std::mutex> lk(mu_);
-    if (max_bytes_ == 0 || epoch_ != snap_epoch || hash_mask_ != snap_mask) return false;
-    PrefixKey key{snap_epoch, kStateVersion, prefix_len, digest};
-    auto it = index_.find(key);
-    if (it == index_.end()) return false;
-    for (LruIt lru_it : it->second) {
-      const Entry& cand = **lru_it;
-      if (cand.prefix_len == prefix_len &&
-          std::memcmp(cand.tokens.data(), prompt_ids.data(), static_cast<size_t>(prefix_len) * sizeof(int32_t)) == 0) {
-        pinned = *lru_it;
-        lru_.splice(lru_.begin(), lru_, lru_it);
-        break;
+    if (max_bytes_ > 0 && epoch_ == snap_epoch && hash_mask_ == snap_mask) {
+      PrefixKey key{snap_epoch, kStateVersion, prefix_len, digest};
+      auto it = index_.find(key);
+      if (it != index_.end()) {
+        for (LruIt lru_it : it->second) {
+          const Entry& cand = **lru_it;
+          if (cand.prefix_len == prefix_len &&
+              std::memcmp(cand.tokens.data(), prompt_ids.data(), static_cast<size_t>(prefix_len) * sizeof(int32_t)) == 0) {
+            pinned = *lru_it;
+            lru_.splice(lru_.begin(), lru_, lru_it);
+            break;
+          }
+        }
       }
     }
   }
-  if (!pinned) return false;
+  if (!pinned) {
+    if (disk_cand) {
+      return restore_from_disk(ctx, prompt_ids, prefix_len, kv, seq_id, out_draft_anchor_len, out_is_photon);
+    }
+    return false;
+  }
 
   const Entry& e = *pinned;
   const int num_blocks = static_cast<int>(e.blocks.size());
@@ -844,6 +976,469 @@ bool Ernie55PrefixCache::restore(const HrxContext& ctx, const std::vector<int32_
   if (out_is_photon) *out_is_photon = e.is_photon;
 
   stat_restore_hits_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+
+// -----------------------------------------------------------------------------
+// Spec v27.0 NVMe Tier-2 Persistent KV Prefix Cache
+// -----------------------------------------------------------------------------
+
+void Ernie55PrefixCache::remove_disk_entry_locked(DiskLruIt it, bool unlink_file) {
+  const DiskMeta meta = *it;
+  disk_index_.erase(meta.key);
+  auto lcit = disk_len_counts_.find(meta.key.prefix_len);
+  if (lcit != disk_len_counts_.end()) {
+    if (lcit->second <= 1) disk_len_counts_.erase(lcit);
+    else --lcit->second;
+  }
+  if (disk_used_bytes_ >= meta.file_bytes) disk_used_bytes_ -= meta.file_bytes;
+  else disk_used_bytes_ = 0;
+  disk_lru_.erase(it);
+  if (unlink_file && !meta.path.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(meta.path, ec);
+  }
+}
+
+void Ernie55PrefixCache::evict_disk_to_fit_locked(size_t needed) {
+  while (!disk_lru_.empty() && disk_used_bytes_ + needed > disk_max_bytes_) {
+    remove_disk_entry_locked(std::prev(disk_lru_.end()), /*unlink_file=*/true);
+  }
+}
+
+bool Ernie55PrefixCache::configure_disk_tier(const std::string& dir, size_t max_disk_bytes,
+                                             uint64_t model_fingerprint) {
+  std::lock_guard<std::mutex> lk(mu_);
+  disk_lru_.clear();
+  disk_index_.clear();
+  disk_len_counts_.clear();
+  disk_used_bytes_ = 0;
+  disk_dir_.clear();
+  disk_max_bytes_ = 0;
+  disk_model_fp_ = model_fingerprint;
+  if (dir.empty() || max_disk_bytes == 0) return true;
+
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    std::fprintf(stderr, "[PrefixCache] Failed to create NVMe Tier-2 dir %s: %s\n",
+                 dir.c_str(), ec.message().c_str());
+    return false;
+  }
+  disk_dir_ = dir;
+  disk_max_bytes_ = max_disk_bytes;
+
+  struct Scanned {
+    std::filesystem::file_time_type mtime;
+    DiskMeta meta;
+  };
+  std::vector<Scanned> found;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const auto p = entry.path();
+    const std::string fname = p.filename().string();
+    if (fname.find(".tmp.") != std::string::npos) {
+      std::error_code rm_ec;
+      std::filesystem::remove(p, rm_ec);
+      continue;
+    }
+    if (p.extension() != ".htrkv") continue;
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) continue;
+    DiskHeader hdr{};
+    const bool hdr_ok = read_exact(f, &hdr, sizeof(hdr));
+    std::fclose(f);
+    if (!hdr_ok) continue;
+    if (hdr.magic != kDiskMagic || hdr.disk_version != kDiskVersion ||
+        hdr.state_version != kStateVersion || hdr.model_fp != model_fingerprint ||
+        hdr.header_crc != compute_disk_header_crc(hdr) ||
+        hdr.prefix_len < 128 || (hdr.prefix_len & 127) != 0) {
+      continue;
+    }
+    std::error_code sz_ec;
+    const uint64_t fsz = std::filesystem::file_size(p, sz_ec);
+    if (sz_ec || fsz != sizeof(DiskHeader) + hdr.payload_bytes) continue;
+
+    DiskMeta dm;
+    dm.key = DiskKey{hdr.prefix_len, BlockHash{hdr.digest_lo, hdr.digest_hi}};
+    dm.path = p.string();
+    dm.file_bytes = static_cast<size_t>(fsz);
+    dm.draft_anchor_len = hdr.draft_anchor_len;
+    dm.is_photon = (hdr.is_photon != 0);
+    std::error_code mt_ec;
+    auto mt = std::filesystem::last_write_time(p, mt_ec);
+    found.push_back(Scanned{mt, std::move(dm)});
+  }
+
+  std::sort(found.begin(), found.end(), [](const Scanned& a, const Scanned& b) {
+    return a.mtime > b.mtime;
+  });
+  for (auto& sc : found) {
+    if (disk_index_.find(sc.meta.key) != disk_index_.end()) continue;
+    disk_used_bytes_ += sc.meta.file_bytes;
+    disk_lru_.push_back(std::move(sc.meta));
+    DiskLruIt it = std::prev(disk_lru_.end());
+    disk_index_[it->key] = it;
+    ++disk_len_counts_[it->key.prefix_len];
+  }
+  evict_disk_to_fit_locked(0);
+  std::printf("[PrefixCache] NVMe Tier-2 ready: dir=%s entries=%zu used=%.1f MiB / %.1f GiB\n",
+              disk_dir_.c_str(), disk_lru_.size(),
+              static_cast<double>(disk_used_bytes_) / (1024.0 * 1024.0),
+              static_cast<double>(disk_max_bytes_) / (1024.0 * 1024.0 * 1024.0));
+  return true;
+}
+
+void Ernie55PrefixCache::save_to_disk(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids,
+                                      int prefix_len, const Ernie55KvCache& kv, int seq_id,
+                                      int draft_anchor_len, bool is_photon) {
+  std::string dir;
+  uint64_t fp = 0;
+  uint64_t mask = ~0ULL;
+  size_t dcap = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disk_dir_.empty() || disk_max_bytes_ == 0) return;
+    dir = disk_dir_;
+    fp = disk_model_fp_;
+    mask = hash_mask_;
+    dcap = disk_max_bytes_;
+  }
+
+  const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, kDiskEpoch, mask, &stat_hash_updates_);
+  const DiskKey dkey{prefix_len, digest};
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = disk_index_.find(dkey);
+    if (it != disk_index_.end()) {
+      disk_lru_.splice(disk_lru_.begin(), disk_lru_, it->second);
+      return;
+    }
+  }
+
+  const int num_blocks = prefix_len / 128;
+  const size_t swa_seq_stride = static_cast<size_t>(kv.swa_cap) * HCA_SLOT_BYTES;
+  const size_t swa_slot_off = static_cast<size_t>((prefix_len - 128) & (kv.swa_cap - 1)) * HCA_SLOT_BYTES;
+  const size_t swa_bytes = static_cast<size_t>(128) * HCA_SLOT_BYTES;
+  const size_t comp_bytes = static_cast<size_t>(num_blocks) * HCA_SLOT_BYTES;
+  const size_t seq_comp_stride = static_cast<size_t>(kv.max_comp) * HCA_SLOT_BYTES;
+  const size_t dsa_kv_bytes = static_cast<size_t>(prefix_len) * DSA_KV_SLOT_BYTES;
+  const size_t dsa_idx_bytes = static_cast<size_t>(prefix_len) * DSA_IDX_SLOT_BYTES;
+  const size_t seq_kv_stride = static_cast<size_t>(kv.max_seq_len) * DSA_KV_SLOT_BYTES;
+  const size_t seq_idx_stride = static_cast<size_t>(kv.max_seq_len) * DSA_IDX_SLOT_BYTES;
+
+  std::vector<uint8_t> hca_mask(kv.hca_layers.size(), 0);
+  uint32_t n_hca = 0;
+  for (size_t l = 0; l < kv.hca_layers.size(); ++l) {
+    if (kv.hca_layers[l].swa_kv) { hca_mask[l] = 1; ++n_hca; }
+  }
+  std::vector<uint8_t> dsa_mask(kv.dsa_layers.size(), 0);
+  uint32_t n_dsa = 0;
+  for (size_t l = 0; l < kv.dsa_layers.size(); ++l) {
+    if (kv.dsa_layers[l].kv_nvfp4) { dsa_mask[l] = 1; ++n_dsa; }
+  }
+  std::vector<uint8_t> draft_mask(3, 0);
+  uint32_t n_draft = 0;
+  for (size_t d = 0; d < std::min<size_t>(3, kv.draft_hca_layers.size()); ++d) {
+    if (kv.draft_hca_layers[d].swa_kv) { draft_mask[d] = 1; ++n_draft; }
+  }
+  int anc_save = 0;
+  const size_t anc_base = static_cast<size_t>(seq_id) * 3ULL;
+  if (draft_anchor_len > 0 && draft_anchor_len <= 32 && anc_base + 3ULL <= kv.draft_anchor_kvc.size() &&
+      kv.draft_anchor_kvc[anc_base] && kv.draft_anchor_kvc[anc_base + 1] && kv.draft_anchor_kvc[anc_base + 2]) {
+    anc_save = draft_anchor_len;
+  }
+  const size_t anc_bytes = static_cast<size_t>(anc_save) * DRAFT_ANCHOR_ROW_BYTES;
+
+  const uint64_t payload_bytes =
+      static_cast<uint64_t>(prefix_len) * sizeof(int32_t) +
+      static_cast<uint64_t>(hca_mask.size() + dsa_mask.size() + draft_mask.size()) +
+      static_cast<uint64_t>(n_hca) * (swa_bytes + comp_bytes) +
+      static_cast<uint64_t>(n_draft) * swa_bytes +
+      static_cast<uint64_t>(anc_save > 0 ? 3ULL * anc_bytes : 0ULL) +
+      static_cast<uint64_t>(n_dsa) * (dsa_kv_bytes + dsa_idx_bytes);
+  const size_t total_file_bytes = sizeof(DiskHeader) + static_cast<size_t>(payload_bytes);
+  if (total_file_bytes > dcap) return;
+
+  DiskHeader hdr{};
+  hdr.magic = kDiskMagic;
+  hdr.disk_version = kDiskVersion;
+  hdr.state_version = kStateVersion;
+  hdr.model_fp = fp;
+  hdr.digest_lo = digest.lo;
+  hdr.digest_hi = digest.hi;
+  hdr.prefix_len = prefix_len;
+  hdr.draft_anchor_len = anc_save;
+  hdr.is_photon = is_photon ? 1U : 0U;
+  hdr.n_hca_active = n_hca;
+  hdr.n_dsa_active = n_dsa;
+  hdr.n_draft_active = n_draft;
+  hdr.hca_layer_count = static_cast<uint32_t>(kv.hca_layers.size());
+  hdr.dsa_layer_count = static_cast<uint32_t>(kv.dsa_layers.size());
+  hdr.swa_cap = static_cast<uint32_t>(kv.swa_cap);
+  hdr.payload_bytes = payload_bytes;
+  hdr.header_crc = compute_disk_header_crc(hdr);
+
+  char fname[128];
+  std::snprintf(fname, sizeof(fname), "htrkv_%016llx_p%d_%016llx%016llx.htrkv",
+                static_cast<unsigned long long>(fp), prefix_len,
+                static_cast<unsigned long long>(digest.hi),
+                static_cast<unsigned long long>(digest.lo));
+  const std::string final_path = (std::filesystem::path(dir) / fname).string();
+  const std::string tmp_path = final_path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+  if (!f) return;
+
+  std::vector<char> io_buf(1024 * 1024);
+  std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+
+  bool ok = write_exact(f, &hdr, sizeof(hdr)) &&
+            write_exact(f, prompt_ids.data(), static_cast<size_t>(prefix_len) * sizeof(int32_t)) &&
+            write_exact(f, hca_mask.data(), hca_mask.size()) &&
+            write_exact(f, dsa_mask.data(), dsa_mask.size()) &&
+            write_exact(f, draft_mask.data(), draft_mask.size());
+
+  std::vector<uint8_t> tmp_buf;
+  if (ok) {
+    tmp_buf.resize(std::max(swa_bytes, comp_bytes));
+    for (size_t l = 0; l < kv.hca_layers.size() && ok; ++l) {
+      if (!hca_mask[l]) continue;
+      ctx.copy_d2h(kv.hca_layers[l].swa_kv, static_cast<size_t>(seq_id) * swa_seq_stride + swa_slot_off,
+                   tmp_buf.data(), swa_bytes);
+      ok = write_exact(f, tmp_buf.data(), swa_bytes);
+      if (!ok) break;
+      ctx.copy_d2h(kv.hca_layers[l].comp_kv, static_cast<size_t>(seq_id) * seq_comp_stride,
+                   tmp_buf.data(), comp_bytes);
+      ok = write_exact(f, tmp_buf.data(), comp_bytes);
+    }
+  }
+  if (ok && n_draft > 0) {
+    tmp_buf.resize(swa_bytes);
+    for (size_t d = 0; d < 3 && ok; ++d) {
+      if (!draft_mask[d]) continue;
+      ctx.copy_d2h(kv.draft_hca_layers[d].swa_kv, static_cast<size_t>(seq_id) * swa_seq_stride + swa_slot_off,
+                   tmp_buf.data(), swa_bytes);
+      ok = write_exact(f, tmp_buf.data(), swa_bytes);
+    }
+  }
+  if (ok && anc_save > 0) {
+    tmp_buf.resize(anc_bytes);
+    for (size_t d = 0; d < 3 && ok; ++d) {
+      ctx.copy_d2h(kv.draft_anchor_kvc[anc_base + d], 0, tmp_buf.data(), anc_bytes);
+      ok = write_exact(f, tmp_buf.data(), anc_bytes);
+    }
+  }
+  if (ok && n_dsa > 0) {
+    tmp_buf.resize(std::max(dsa_kv_bytes, dsa_idx_bytes));
+    advise_nohugepage_if_large(tmp_buf.data(), tmp_buf.size());
+    for (size_t l = 0; l < kv.dsa_layers.size() && ok; ++l) {
+      if (!dsa_mask[l]) continue;
+      ctx.copy_d2h(kv.dsa_layers[l].kv_nvfp4, static_cast<size_t>(seq_id) * seq_kv_stride,
+                   tmp_buf.data(), dsa_kv_bytes);
+      ok = write_exact(f, tmp_buf.data(), dsa_kv_bytes);
+      if (!ok) break;
+      ctx.copy_d2h(kv.dsa_layers[l].idx_k_fp8, static_cast<size_t>(seq_id) * seq_idx_stride,
+                   tmp_buf.data(), dsa_idx_bytes);
+      ok = write_exact(f, tmp_buf.data(), dsa_idx_bytes);
+    }
+  }
+
+  if (std::fflush(f) != 0) ok = false;
+  if (std::fclose(f) != 0) ok = false;
+
+  if (!ok) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    return;
+  }
+
+  std::error_code ren_ec;
+  std::filesystem::rename(tmp_path, final_path, ren_ec);
+  if (ren_ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    return;
+  }
+
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disk_max_bytes_ == 0 || disk_dir_ != dir) return;
+    auto old_it = disk_index_.find(dkey);
+    if (old_it != disk_index_.end()) {
+      remove_disk_entry_locked(old_it->second, /*unlink_file=*/false);
+    }
+    evict_disk_to_fit_locked(total_file_bytes);
+    DiskMeta dm;
+    dm.key = dkey;
+    dm.path = final_path;
+    dm.file_bytes = total_file_bytes;
+    dm.draft_anchor_len = anc_save;
+    dm.is_photon = is_photon;
+    disk_lru_.push_front(std::move(dm));
+    DiskLruIt it = disk_lru_.begin();
+    disk_index_[dkey] = it;
+    ++disk_len_counts_[prefix_len];
+    disk_used_bytes_ += total_file_bytes;
+  }
+  stat_disk_saves_.fetch_add(1, std::memory_order_relaxed);
+  const double mib = static_cast<double>(total_file_bytes) / (1024.0 * 1024.0);
+  std::printf("[PrefixCache] NVMe Tier-2 SAVE: prefix_len=%d (%.1f MiB in %.1f ms, %.2f GiB/s)\n",
+              prefix_len, mib, ms, ms > 0.01 ? (mib / 1024.0) / (ms / 1000.0) : 0.0);
+}
+
+bool Ernie55PrefixCache::restore_from_disk(const HrxContext& ctx, const std::vector<int32_t>& prompt_ids,
+                                           int prefix_len, Ernie55KvCache& kv, int seq_id,
+                                           int* out_draft_anchor_len, bool* out_is_photon) {
+  uint64_t fp = 0;
+  uint64_t mask = ~0ULL;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disk_max_bytes_ == 0 || disk_len_counts_.find(prefix_len) == disk_len_counts_.end()) return false;
+    fp = disk_model_fp_;
+    mask = hash_mask_;
+  }
+  const BlockHash digest = hash_prefix_final(prompt_ids.data(), prefix_len, kDiskEpoch, mask, &stat_hash_updates_);
+  const DiskKey dkey{prefix_len, digest};
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = disk_index_.find(dkey);
+    if (it == disk_index_.end()) return false;
+    path = it->second->path;
+    disk_lru_.splice(disk_lru_.begin(), disk_lru_, it->second);
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = disk_index_.find(dkey);
+    if (it != disk_index_.end()) remove_disk_entry_locked(it->second, /*unlink_file=*/false);
+    return false;
+  }
+  std::vector<char> io_buf(1024 * 1024);
+  std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+
+  DiskHeader hdr{};
+  bool ok = read_exact(f, &hdr, sizeof(hdr)) &&
+            hdr.magic == kDiskMagic &&
+            hdr.disk_version == kDiskVersion &&
+            hdr.state_version == kStateVersion &&
+            hdr.model_fp == fp &&
+            hdr.header_crc == compute_disk_header_crc(hdr) &&
+            hdr.prefix_len == prefix_len &&
+            hdr.hca_layer_count == kv.hca_layers.size() &&
+            hdr.dsa_layer_count == kv.dsa_layers.size() &&
+            hdr.swa_cap == static_cast<uint32_t>(kv.swa_cap);
+  if (!ok) { std::fclose(f); return false; }
+
+  std::vector<int32_t> file_toks(static_cast<size_t>(prefix_len));
+  if (!read_exact(f, file_toks.data(), static_cast<size_t>(prefix_len) * sizeof(int32_t)) ||
+      std::memcmp(file_toks.data(), prompt_ids.data(), static_cast<size_t>(prefix_len) * sizeof(int32_t)) != 0) {
+    std::fclose(f);
+    return false;
+  }
+
+  std::vector<uint8_t> hca_mask(hdr.hca_layer_count);
+  std::vector<uint8_t> dsa_mask(hdr.dsa_layer_count);
+  std::vector<uint8_t> draft_mask(3);
+  if (!read_exact(f, hca_mask.data(), hca_mask.size()) ||
+      !read_exact(f, dsa_mask.data(), dsa_mask.size()) ||
+      !read_exact(f, draft_mask.data(), draft_mask.size())) {
+    std::fclose(f);
+    return false;
+  }
+
+  const int num_blocks = prefix_len / 128;
+  const size_t swa_seq_stride = static_cast<size_t>(kv.swa_cap) * HCA_SLOT_BYTES;
+  const size_t swa_slot_off = static_cast<size_t>((prefix_len - 128) & (kv.swa_cap - 1)) * HCA_SLOT_BYTES;
+  const size_t swa_bytes = static_cast<size_t>(128) * HCA_SLOT_BYTES;
+  const size_t comp_bytes = static_cast<size_t>(num_blocks) * HCA_SLOT_BYTES;
+  const size_t seq_comp_stride = static_cast<size_t>(kv.max_comp) * HCA_SLOT_BYTES;
+  const size_t dsa_kv_bytes = static_cast<size_t>(prefix_len) * DSA_KV_SLOT_BYTES;
+  const size_t dsa_idx_bytes = static_cast<size_t>(prefix_len) * DSA_IDX_SLOT_BYTES;
+  const size_t seq_kv_stride = static_cast<size_t>(kv.max_seq_len) * DSA_KV_SLOT_BYTES;
+  const size_t seq_idx_stride = static_cast<size_t>(kv.max_seq_len) * DSA_IDX_SLOT_BYTES;
+  static const std::vector<uint8_t> zeros(COMP_ACC_BYTES, 0);
+
+  std::vector<uint8_t> tmp_buf(std::max(swa_bytes, comp_bytes));
+  for (size_t l = 0; l < kv.hca_layers.size(); ++l) {
+    if (!hca_mask[l]) continue;
+    if (!read_exact(f, tmp_buf.data(), swa_bytes)) { std::fclose(f); return false; }
+    if (kv.hca_layers[l].swa_kv) {
+      ctx.copy_h2d(tmp_buf.data(), kv.hca_layers[l].swa_kv,
+                   static_cast<size_t>(seq_id) * swa_seq_stride + swa_slot_off, swa_bytes);
+    }
+    if (!read_exact(f, tmp_buf.data(), comp_bytes)) { std::fclose(f); return false; }
+    if (kv.hca_layers[l].comp_kv) {
+      ctx.copy_h2d(tmp_buf.data(), kv.hca_layers[l].comp_kv,
+                   static_cast<size_t>(seq_id) * seq_comp_stride, comp_bytes);
+    }
+    if (kv.hca_layers[l].comp_accum) {
+      ctx.copy_h2d(zeros.data(), kv.hca_layers[l].comp_accum, static_cast<size_t>(seq_id) * COMP_ACC_BYTES, COMP_ACC_BYTES);
+      ctx.copy_h2d(zeros.data(), kv.hca_layers[l].comp_gate, static_cast<size_t>(seq_id) * COMP_ACC_BYTES, COMP_ACC_BYTES);
+      ctx.copy_h2d(zeros.data(), kv.hca_layers[l].comp_max, static_cast<size_t>(seq_id) * COMP_ACC_BYTES, COMP_ACC_BYTES);
+    }
+  }
+
+  tmp_buf.resize(swa_bytes);
+  for (size_t d = 0; d < 3; ++d) {
+    if (!draft_mask[d]) continue;
+    if (!read_exact(f, tmp_buf.data(), swa_bytes)) { std::fclose(f); return false; }
+    if (d < kv.draft_hca_layers.size() && kv.draft_hca_layers[d].swa_kv) {
+      ctx.copy_h2d(tmp_buf.data(), kv.draft_hca_layers[d].swa_kv,
+                   static_cast<size_t>(seq_id) * swa_seq_stride + swa_slot_off, swa_bytes);
+    }
+  }
+
+  int restored_anc = 0;
+  if (hdr.draft_anchor_len > 0 && hdr.draft_anchor_len <= 32) {
+    const size_t anc_bytes = static_cast<size_t>(hdr.draft_anchor_len) * DRAFT_ANCHOR_ROW_BYTES;
+    const size_t anc_base = static_cast<size_t>(seq_id) * 3ULL;
+    tmp_buf.resize(anc_bytes);
+    bool anc_ok = (anc_base + 3ULL <= kv.draft_anchor_kvc.size());
+    for (size_t d = 0; d < 3; ++d) {
+      if (!read_exact(f, tmp_buf.data(), anc_bytes)) { std::fclose(f); return false; }
+      if (anc_ok && kv.draft_anchor_kvc[anc_base + d]) {
+        ctx.copy_h2d(tmp_buf.data(), kv.draft_anchor_kvc[anc_base + d], 0, anc_bytes);
+      } else {
+        anc_ok = false;
+      }
+    }
+    if (anc_ok) restored_anc = hdr.draft_anchor_len;
+  }
+
+  if (hdr.n_dsa_active > 0) {
+    tmp_buf.resize(std::max(dsa_kv_bytes, dsa_idx_bytes));
+    advise_nohugepage_if_large(tmp_buf.data(), tmp_buf.size());
+    for (size_t l = 0; l < kv.dsa_layers.size(); ++l) {
+      if (!dsa_mask[l]) continue;
+      if (!read_exact(f, tmp_buf.data(), dsa_kv_bytes)) { std::fclose(f); return false; }
+      if (kv.dsa_layers[l].kv_nvfp4) {
+        ctx.copy_h2d(tmp_buf.data(), kv.dsa_layers[l].kv_nvfp4,
+                     static_cast<size_t>(seq_id) * seq_kv_stride, dsa_kv_bytes);
+      }
+      if (!read_exact(f, tmp_buf.data(), dsa_idx_bytes)) { std::fclose(f); return false; }
+      if (kv.dsa_layers[l].idx_k_fp8) {
+        ctx.copy_h2d(tmp_buf.data(), kv.dsa_layers[l].idx_k_fp8,
+                     static_cast<size_t>(seq_id) * seq_idx_stride, dsa_idx_bytes);
+      }
+    }
+  }
+  std::fclose(f);
+
+  if (out_draft_anchor_len) *out_draft_anchor_len = restored_anc;
+  if (out_is_photon) *out_is_photon = (hdr.is_photon != 0);
+  stat_restore_hits_.fetch_add(1, std::memory_order_relaxed);
+  stat_disk_restore_hits_.fetch_add(1, std::memory_order_relaxed);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const double mib = static_cast<double>(sizeof(DiskHeader) + hdr.payload_bytes) / (1024.0 * 1024.0);
+  std::printf("[PrefixCache] NVMe Tier-2 HIT: prefix_len=%d (%.1f MiB restored in %.1f ms, %.2f GiB/s)\n",
+              prefix_len, mib, ms, ms > 0.01 ? (mib / 1024.0) / (ms / 1000.0) : 0.0);
   return true;
 }
 

@@ -13,9 +13,9 @@ namespace htr {
 // Works for both greedy (bit-exact) and T > 0 sampling (exact 0-TV Dirac rejection sampling).
 class SuffixDraftMatcher {
  public:
-  static constexpr uint32_t RING_CAP = 65536;
+  static constexpr uint32_t RING_CAP = 131072;
   static constexpr uint32_t RING_MASK = RING_CAP - 1;
-  static constexpr uint32_t HT_CAP = 131072;
+  static constexpr uint32_t HT_CAP = 262144;
   static constexpr uint32_t HT_MASK = HT_CAP - 1;
   static constexpr int MAX_CHAIN_PROBES = 16;
 
@@ -51,7 +51,8 @@ class SuffixDraftMatcher {
 
   // Query the most recent suffix match (preferring longer match up to 8 tokens, minimum 4-gram).
   // Returns number of drafted tokens written to out_draft (0 if no confident match).
-  int propose(int K, int min_match_len, std::vector<int32_t>& out_draft) const {
+  int propose(int K, int min_match_len, std::vector<int32_t>& out_draft, int* out_match_len = nullptr) const {
+    if (out_match_len) *out_match_len = 0;
     if (len_ < 4 || K <= 0) return 0;
     const int32_t cur_end = static_cast<int32_t>(len_ - 1);
     const int32_t t0 = tokens_[(len_ - 4) & RING_MASK];
@@ -72,7 +73,7 @@ class SuffixDraftMatcher {
             tokens_[static_cast<uint32_t>(cand - 2) & RING_MASK] == t1 &&
             tokens_[static_cast<uint32_t>(cand - 3) & RING_MASK] == t0) {
           int mlen = 4;
-          const int max_ext = std::min(12, cand - min_valid);
+          const int max_ext = std::min(24, cand - min_valid);
           while (mlen < max_ext && mlen < static_cast<int>(len_) &&
                  tokens_[static_cast<uint32_t>(cand - mlen) & RING_MASK] ==
                      tokens_[static_cast<uint32_t>(cur_end - mlen) & RING_MASK]) {
@@ -83,7 +84,7 @@ class SuffixDraftMatcher {
           if (mlen >= min_match_len && avail >= 2 && mlen > best_mlen) {
             best_mlen = mlen;
             best_pos = cand;
-            if (best_mlen >= 8) break;  // strong recent match found
+            if (best_mlen >= 16) break;  // strong recent match found
           }
         }
       }
@@ -93,6 +94,7 @@ class SuffixDraftMatcher {
     }
 
     if (best_pos < 0) return 0;
+    if (out_match_len) *out_match_len = best_mlen;
     const int n_out = std::min(K, cur_end - best_pos);
     out_draft.resize(static_cast<size_t>(n_out));
     for (int i = 0; i < n_out; ++i) {
