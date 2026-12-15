@@ -112,8 +112,12 @@ Silicon is shared: do not run two instances, or benchmarks alongside a server, o
 - `tools/` EFP3 PHOTON teacher/DAgger rollout dumper & PyTorch distiller
 - `configs/` device-pool profiles
 - `scratch/` kernel generator scripts
-- `docs/` research references & attributions
+- `docs/` research references and architecture notes ([`docs/REFERENCES.md`](docs/REFERENCES.md))
 
 ## Status
 
 Active bare-host production/research server for AMD Strix Halo. API surface and flags may evolve.
+
+## References and acknowledgments
+
+See [`docs/REFERENCES.md`](docs/REFERENCES.md) for the research papers, hardware manuals, and open-source projects incorporated into `HTR-Loom-Serve` (including `ROCm/hrx-system`, `HawgAuto/HTR-HaloTrellis-Quantizer`, `Halogen`, `CIRU`, `StreamingLLM`, `ALDRISE` `Dual-SAM`, `Virtual Head Attention`, and `FlashAttention-2`).
