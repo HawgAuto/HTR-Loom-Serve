@@ -5,7 +5,7 @@ Bare-host, native C++20 OpenAI-compatible server for **ERNIE-5.5 (280B MoE, HTR-
 No Docker, no PyTorch, no ROCm userspace. The binary links only `libhrx.so` (from [`hrx-system`](https://github.com/ROCm/hrx-system)) plus libc/libstdc++. All GPU kernels are written in Loom Low-IR (`kernels/*.loom`) and compiled to `gfx1151` code objects with `loom-compile`.
 
 > **Successor to [`HTR-vllm`](https://github.com/HawgAuto/HTR-vllm)**, which is deprecated.
-> Through **Specs v1–v27.0**, `htr-loom-serve` delivers **`1.6×` faster 100K exact prefill** (`724 tok/s`, **`85/100` AA-LCR** lossless), **~4× faster cold boot**, lower RAM, **1M-context (`--max-seq-len 1048576`)**, **NVMe-persistent Tier-2 `PrefixRingCache`** (`--kv-cache-dir`, `112×–124×` faster TTFT across restarts), **Deep-SAM `T<=48` single-pass `HrxGraph` lossless decode** (`105–140 tok/s` `B=1` on code/RAG), **high-concurrency `B=16/32/48` continuous batching** (`111–159 tok/s` aggregate lossless), DSpark `DDTree+SMART` exact 0-TV speculation, `--think-budget`, Prometheus `/metrics`, and opt-in **1M-context EFP3 PHOTON** (`--photon-adapter`, `--photon-hops {0,1,2,3}`).
+> Through **Specs v1–v28.0**, `htr-loom-serve` delivers **`1.6×` faster 100K exact prefill** (`724 tok/s`, **`85/100` AA-LCR** lossless), **~4× faster cold boot**, lower RAM, **1M-context (`--max-seq-len 1048576`)**, **NVMe-persistent Tier-2 `PrefixRingCache`** (`--kv-cache-dir`, `112×–124×` faster TTFT across restarts), **Deep-SAM `T<=48` single-pass `HrxGraph` lossless decode** (`105–140 tok/s` `B=1` on code/RAG), **high-concurrency `B=16/32/48` continuous batching** (`111–159 tok/s` aggregate lossless), DSpark `DDTree+SMART` exact 0-TV speculation, `--think-budget`, Prometheus `/metrics`, and opt-in **1M-context EFP3 PHOTON** (`--photon-adapter`, `--photon-hops {0,1,2,3}`).
 
 ## Modes
 
@@ -35,6 +35,7 @@ Measured on AMD Strix Halo (`gfx1151`, 40 CU, 128 GB LPDDR5X-8000, XDNA2 NPU) at
 | Decode `B=1`, **Deep-SAM (`T<=48`)** code / RAG | `~65 tok/s` | **`105.5–140.3 tok/s`** (**`4.4×–5.9×` vs `T=1`**) | Spec v27.0: 100% lossless (`0-TV` / bit-exact) dynamic suffix escalation in 1 `HrxGraph` pass |
 | Prefill `33.6K`, **NVMe Tier-2 KV Cache** (`--kv-cache-dir`) | `~45 s` cold | **`363–400 ms` TTFT** (**`112×–124×`**) | Spec v27.0: `101.3 MiB` `.htrkv` restored in `17.7–38.7 ms` (`2.6–5.6 GiB/s`) across full restarts |
 | Decode `B=16` / `B=32` / `B=48` concurrent | — | **`111.1`** / **`149.1`** / **`158.9 tok/s`** | Spec v27.0: `32/32` exact math pass, `T<=48` `HrxGraph`, **`5.5×–6.6×`** aggregate lossless decode |
+| Decode `B=1` Roofline Kernels (`T=1` & `T=6`) | — | **Router `226.4 GB/s` (`+28.5%`)**, **`q_up` `207.8 GB/s` (`+14.0%`)** | Spec v28.0: `ernie_ops_dec_v28.hsaco` cyclic-stagger NT Router (`T<=8`) & 1-wave/128-row zero-epilogue-barrier `K=1024` K5 GEMV (`0` diffs, `+2.34%` DSpark math, `+0.68%` `T=1`) |
 
 ### Opt-In 1M-Context EFP3 PHOTON Long-Context Prefill (Spec v26.1)
 

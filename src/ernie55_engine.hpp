@@ -435,6 +435,7 @@ class Ernie55Engine {
   HrxModule mod_moe_v22_;
   HrxModule mod_moe_k2_v23_;
   HrxModule mod_k5_splitk_v22_;
+  HrxModule mod_dec_v28_;
   HrxModule mod_router_v21_;
   HrxModule mod_mhc_v21_;
   HrxModule mod_hca_s1_v21_;
@@ -483,6 +484,7 @@ class Ernie55Engine {
   bool has_moe_v22_ = false;
   bool has_moe_k2_v23_ = false;
   bool has_k5_splitk_v22_ = false;
+  bool has_dec_v28_ = false;
   bool has_router_v21_ = false;
   bool has_mhc_v21_ = false;
   bool has_hca_s1_v21_ = false;

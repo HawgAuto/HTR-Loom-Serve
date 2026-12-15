@@ -184,6 +184,7 @@ bool Ernie55Engine::init() {
   has_moe_v22_     = try_load_module("ernie_ops_moe_v22.hsaco", mod_moe_v22_);
   has_moe_k2_v23_  = try_load_module("ernie_ops_moe_k2_v23.hsaco", mod_moe_k2_v23_);
   has_k5_splitk_v22_ = try_load_module("htr_k5_splitk_v22.hsaco", mod_k5_splitk_v22_);
+  has_dec_v28_       = try_load_module("ernie_ops_dec_v28.hsaco", mod_dec_v28_);
   has_router_v21_  = try_load_module("ernie_ops_router_v21.hsaco", mod_router_v21_);
   has_mhc_v21_     = try_load_module("ernie_mhc_v21.hsaco", mod_mhc_v21_);
   has_hca_s1_v21_  = try_load_module("ernie_hca_s1_v21.hsaco", mod_hca_s1_v21_);
@@ -603,6 +604,28 @@ void Ernie55Engine::run_htr_k5_linear_ref(const HtrLinearWeight& w, hrx_buffer_r
     }
   }
 
+  // Spec v28.0: T==1 K=1024 1-wave-per-128-rows zero-epilogue-barrier K5 GEMV (q_up +14.0%, o_gate +4.2%, 0 diffs!)
+  static const bool use_dec_v28 = (!std::getenv("HTR_DEC_V28") || std::atoi(std::getenv("HTR_DEC_V28")) != 0);
+  static const bool use_dec_v28_k1024 = (use_dec_v28 && (!std::getenv("HTR_DEC_V28_K1024") || std::atoi(std::getenv("HTR_DEC_V28_K1024")) != 0));
+  if (cfg_.repack_b128 && has_dec_v28_ && use_dec_v28_k1024 && T == 1 && w.N_in == 1024) {
+    if (M_eff >= 16384 && (M_eff % 1024) == 0) {
+      struct { int32_t M, N, add; } gargs{M_eff, w.N_in, add_out ? 1 : 0};
+      hrx_buffer_ref_t grefs[5] = {w.qweight.ref(), xt_buf.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+      ctx_->dispatch(mod_dec_v28_, "htr_k5_gemv_k1024_w1_8w_bf16",
+                     static_cast<uint32_t>(M_eff / 1024), 1u, 1u,
+                     grefs, 5, &gargs, sizeof(gargs));
+      return;
+    }
+    if (M_eff >= 4096 && (M_eff % 256) == 0) {
+      struct { int32_t M, N, add; } gargs{M_eff, w.N_in, add_out ? 1 : 0};
+      hrx_buffer_ref_t grefs[5] = {w.qweight.ref(), xt_buf.ref(), w.scales.ref(), w.sv.ref(), out_bf16};
+      ctx_->dispatch(mod_dec_v28_, "htr_k5_gemv_k1024_pf_2w_bf16",
+                     static_cast<uint32_t>(M_eff / 256), 1u, 1u,
+                     grefs, 5, &gargs, sizeof(gargs));
+      return;
+    }
+  }
+
   // 2a) Low-M Split-K (K1b): saturate 40 CUs on M<=1536 (M=512: S=4 -> 16 WGs, M=1024..1536: S=2 -> 16..24 WGs)
   static const int k5_sk_max_m = []() {
     const char* ev = std::getenv("HTR_K5_SPLITK");
@@ -763,7 +786,21 @@ void Ernie55Engine::run_router_w(const MoeWeights& moe, const HrxBuffer& x_bf16,
   hrx_buffer_ref_t grefs[3] = {x_bf16.ref(), moe.gate_bf16.ref(), scratch_.router_logits.ref()};
   static const bool use_bf16_v2_rt = (!std::getenv("HTR_BF16_V2") || std::atoi(std::getenv("HTR_BF16_V2")) != 0);
   static const bool use_e19_wmma_rt = (!std::getenv("HTR_E19_WMMA") || std::atoi(std::getenv("HTR_E19_WMMA")) != 0);
-  if (T <= 32 && has_bf16_mt_ && use_e19_wmma_rt) {
+  static const bool use_dec_v28_rt = ((!std::getenv("HTR_DEC_V28") || std::atoi(std::getenv("HTR_DEC_V28")) != 0) &&
+                                      (!std::getenv("HTR_DEC_V28_RT") || std::atoi(std::getenv("HTR_DEC_V28_RT")) != 0));
+  if (T == 1 && has_dec_v28_ && use_dec_v28_rt) {
+    struct { int32_t m_dim, k_bytes; } gargs{1024, 4096 * 2};
+    ctx_->dispatch(mod_dec_v28_, "bf16_gemv_nt_v28_f32", 1024 / 8, 1, 1,
+                   grefs, 3, &gargs, sizeof(gargs));
+  } else if (T >= 2 && T <= 6 && has_dec_v28_ && use_dec_v28_rt) {
+    struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
+    ctx_->dispatch(mod_dec_v28_, "bf16_gemv_nt_mt6_v28_f32", 1024 / 8, 1, 1,
+                   grefs, 3, &gargs, sizeof(gargs));
+  } else if (T >= 7 && T <= 8 && has_dec_v28_ && use_dec_v28_rt) {
+    struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
+    ctx_->dispatch(mod_dec_v28_, "bf16_gemv_nt_mt8_v28_f32", 1024 / 8, 1, 1,
+                   grefs, 3, &gargs, sizeof(gargs));
+  } else if (T <= 32 && has_bf16_mt_ && use_e19_wmma_rt) {
     struct { int32_t T_d, m_dim, k_bytes; } gargs{T, 1024, 4096 * 2};
     ctx_->dispatch(mod_bf16_mt_, "bf16_wmma_t32_bm16_f32", 1024 / 16, 1, 1,
                    grefs, 3, &gargs, sizeof(gargs));
@@ -3863,7 +3900,11 @@ int32_t Ernie55Engine::forward_step_ex(int seq_id, const std::vector<int32_t>& t
     ctx_->sync();
   } else {
     static const bool want_xray = (std::getenv("HTR_XRAY_PREFILL") && std::atoi(std::getenv("HTR_XRAY_PREFILL")) != 0);
-    const bool do_xray = want_xray && T == 4096 && (start_pos == 0 || start_pos == 16384 || start_pos == 28672);
+    static const int want_xray_dec = std::getenv("HTR_XRAY_DECODE") ? std::atoi(std::getenv("HTR_XRAY_DECODE")) : 0;
+    static int xray_dec_hits = 0;
+    const bool do_xray_dec = (want_xray_dec > 0 && T == want_xray_dec && start_pos >= 64 && xray_dec_hits < 2);
+    if (do_xray_dec) ++xray_dec_hits;
+    const bool do_xray = (want_xray && T == 4096 && (start_pos == 0 || start_pos == 16384 || start_pos == 28672)) || do_xray_dec;
     if (do_xray) ctx_->xray_begin();
     emit_all_layers();
     if (do_xray) {
