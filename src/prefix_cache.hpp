@@ -164,6 +164,7 @@ class Ernie55PrefixCache {
     int prefix_len = 0;
     int draft_anchor_len = 0;
     bool is_photon = false;
+    mutable uint32_t hits = 0;
     size_t leaf_bytes = 0;
     size_t standalone_bytes = 0;
     std::vector<KvBlockPtr> blocks;
@@ -190,6 +191,7 @@ class Ernie55PrefixCache {
   void attach_blocks_locked(const Entry& e);
   void detach_blocks_locked(const Entry& e);
   void remove_entry_locked(LruIt it);
+  LruIt pick_evict_victim_locked();
   void evict_to_fit_locked(size_t needed);
   void evict_for_entry_locked(const Entry& e);
 

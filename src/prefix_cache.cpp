@@ -498,15 +498,25 @@ void Ernie55PrefixCache::remove_entry_locked(LruIt it) {
   lru_.erase(it);
 }
 
+// Nefon a36288c transfer: 2Q LRU eviction — evict oldest probationary (hits == 0) entry first
+// so one-shot long documents never displace hot multi-turn / system-prompt prefixes (hits >= 1).
+Ernie55PrefixCache::LruIt Ernie55PrefixCache::pick_evict_victim_locked() {
+  for (auto it = lru_.end(); it != lru_.begin(); ) {
+    --it;
+    if ((*it)->hits == 0) return it;
+  }
+  return std::prev(lru_.end());
+}
+
 void Ernie55PrefixCache::evict_to_fit_locked(size_t needed) {
   while (!lru_.empty() && used_bytes_ + needed > max_bytes_) {
-    remove_entry_locked(std::prev(lru_.end()));
+    remove_entry_locked(pick_evict_victim_locked());
   }
 }
 
 void Ernie55PrefixCache::evict_for_entry_locked(const Entry& e) {
   while (!lru_.empty() && used_bytes_ + incremental_bytes_locked(e) > max_bytes_) {
-    remove_entry_locked(std::prev(lru_.end()));
+    remove_entry_locked(pick_evict_victim_locked());
   }
 }
 
@@ -885,6 +895,7 @@ bool Ernie55PrefixCache::restore(const HrxContext& ctx, const std::vector<int32_
           if (cand.prefix_len == prefix_len &&
               std::memcmp(cand.tokens.data(), prompt_ids.data(), static_cast<size_t>(prefix_len) * sizeof(int32_t)) == 0) {
             pinned = *lru_it;
+            if (pinned->hits < UINT32_MAX) ++pinned->hits;
             lru_.splice(lru_.begin(), lru_, lru_it);
             break;
           }

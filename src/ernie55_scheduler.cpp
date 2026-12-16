@@ -524,11 +524,17 @@ void Ernie55Scheduler::worker_loop() {
         const bool do_g_sl = (eng_.dspark_shortlist_enabled() && job->hi_cooldown == 0 && job->next_tok < 65536);
         const bool use_adapt_g = adapt_k_enabled_.load(std::memory_order_relaxed);
         int k_cap_g = K;
+        const int g_ctx_bkt = Job::context_bucket(job->cur_pos);
+        const auto t_step_g0 = std::chrono::steady_clock::now();
         if (use_adapt_g && !used_sam && job->adapt_steps >= 4) {
           if (job->ema_acc >= 1.35f)      k_cap_g = K;
           else if (job->ema_acc >= 0.85f) k_cap_g = std::min(K, 3);
           else if (job->ema_acc >= 0.50f) k_cap_g = std::min(K, 2);
           else                            k_cap_g = std::min(K, 1);
+          const float m1_ref = calibrated_m1_ms_[g_ctx_bkt];
+          if (m1_ref > 0.0f && job->ema_spec_ms_per_tok > m1_ref * 1.06f && k_cap_g > 1) {
+            k_cap_g = std::max(1, k_cap_g - 1);
+          }
         }
         if (!used_sam) {
           k_eff = k_cap_g;
@@ -678,10 +684,23 @@ void Ernie55Scheduler::worker_loop() {
           bonus = target_pred[static_cast<size_t>(n_acc)];
         }
         ServeMetrics::get().note_draft(forked_g ? (k_a + k_b) : k_eff, n_acc);
-        if (!used_sam && k_eff > 0) {
-          if (job->adapt_steps == 0) job->ema_acc = static_cast<float>(n_acc);
-          else job->ema_acc = 0.8f * job->ema_acc + 0.2f * static_cast<float>(n_acc);
-          ++job->adapt_steps;
+        {
+          const float step_ms = static_cast<float>(std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_step_g0).count());
+          const float ms_per_tok = step_ms / static_cast<float>(std::max(1, n_acc + 1));
+          if (!used_sam && k_eff == 0) {
+            calibrated_m1_ms_[g_ctx_bkt] = (calibrated_m1_ms_[g_ctx_bkt] <= 0.0f)
+                ? ms_per_tok : (0.85f * calibrated_m1_ms_[g_ctx_bkt] + 0.15f * ms_per_tok);
+          } else if (!used_sam && k_eff > 0) {
+            if (job->adapt_steps == 0) {
+              job->ema_acc = static_cast<float>(n_acc);
+              job->ema_spec_ms_per_tok = ms_per_tok;
+            } else {
+              job->ema_acc = 0.8f * job->ema_acc + 0.2f * static_cast<float>(n_acc);
+              job->ema_spec_ms_per_tok = 0.8f * job->ema_spec_ms_per_tok + 0.2f * ms_per_tok;
+            }
+            ++job->adapt_steps;
+          }
         }
         if (job->sam) {
           for (int i = 0; i < n_acc; ++i) job->sam->push(acc_toks[static_cast<size_t>(i)]);
@@ -733,6 +752,8 @@ void Ernie55Scheduler::worker_loop() {
         }
         // S4.3 AdaptiveSpecController: dynamic K ladder {K, 3, 2, 0(M=1)} from per-job EMA acceptance
         const bool use_adapt_k = adapt_k_enabled_.load(std::memory_order_relaxed);
+        const int p_ctx_bkt = Job::context_bucket(job->cur_pos);
+        const auto t_step_p0 = std::chrono::steady_clock::now();
         int k_cap = K;
         if (use_adapt_k && !used_sam && job->adapt_steps >= 4) {
           if (job->ema_acc >= 1.35f) {
@@ -749,6 +770,12 @@ void Ernie55Scheduler::worker_loop() {
               k_cap = std::min(K, 2);
               job->adapt_m1_probe = 16;
             }
+          }
+          const float m1_ref = calibrated_m1_ms_[p_ctx_bkt];
+          if (m1_ref > 0.0f && job->ema_spec_ms_per_tok > m1_ref * 1.06f && k_cap > 0) {
+            if (k_cap > 2) k_cap = std::max(2, k_cap - 1);
+            else if (job->adapt_m1_probe > 0) { --job->adapt_m1_probe; k_cap = 0; }
+            else { job->adapt_m1_probe = 16; }
           }
         }
         if (!used_sam && k_cap > 0) {
@@ -970,10 +997,24 @@ void Ernie55Scheduler::worker_loop() {
           }
         }
         ServeMetrics::get().note_draft(forked_s ? (k_a + k_b) : k_eff, n_acc);
-        if (!used_sam && k_cap > 0 && k_eff > 0) {
-          const float obs = (n_acc >= k_cap && k_cap < K) ? static_cast<float>(k_cap + 1) : static_cast<float>(n_acc);
-          job->ema_acc = 0.75f * job->ema_acc + 0.25f * obs;
-          ++job->adapt_steps;
+        {
+          const float step_ms = static_cast<float>(std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_step_p0).count());
+          const float ms_per_tok = step_ms / static_cast<float>(std::max(1, n_acc + 1));
+          if (!used_sam && k_eff == 0) {
+            calibrated_m1_ms_[p_ctx_bkt] = (calibrated_m1_ms_[p_ctx_bkt] <= 0.0f)
+                ? ms_per_tok : (0.85f * calibrated_m1_ms_[p_ctx_bkt] + 0.15f * ms_per_tok);
+          } else if (!used_sam && k_cap > 0 && k_eff > 0) {
+            const float obs = (n_acc >= k_cap && k_cap < K) ? static_cast<float>(k_cap + 1) : static_cast<float>(n_acc);
+            if (job->adapt_steps == 0) {
+              job->ema_acc = obs;
+              job->ema_spec_ms_per_tok = ms_per_tok;
+            } else {
+              job->ema_acc = 0.75f * job->ema_acc + 0.25f * obs;
+              job->ema_spec_ms_per_tok = 0.8f * job->ema_spec_ms_per_tok + 0.2f * ms_per_tok;
+            }
+            ++job->adapt_steps;
+          }
         }
 
         if (job->sam) {

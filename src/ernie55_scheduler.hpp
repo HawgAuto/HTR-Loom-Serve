@@ -62,6 +62,13 @@ class Ernie55Scheduler {
     float ema_acc = 2.0f;
     int adapt_steps = 0;
     int adapt_m1_probe = 0;
+    float ema_spec_ms_per_tok = 0.0f;
+    static int context_bucket(int pos) {
+      if (pos < 2048) return 0;
+      if (pos < 32768) return 1;
+      if (pos < 131072) return 2;
+      return 3;
+    }
     // S6.1 --think-budget per-job state
     bool in_think = false;
     int think_limit = 0;
@@ -84,6 +91,7 @@ class Ernie55Scheduler {
                                SamplerScratch& w_scratch);
 
   Ernie55Engine& eng_;
+  float calibrated_m1_ms_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   int max_seqs_ = 8;
   std::atomic<bool> running_{false};
   std::thread worker_;
